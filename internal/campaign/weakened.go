@@ -98,7 +98,7 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 	}
 	defer os.RemoveAll(dir)
 	prior := *s
-	prior.scratch, prior.consumers, prior.testOverlays, prior.journal, prior.coverage = dir, nil, files, nil, coverageIndex{}
+	prior.scratch, prior.consumers, prior.testOverlays, prior.journal, prior.coverage, prior.testPkgsForTarget = dir, nil, files, nil, coverageIndex{}, nil
 	baselineOverlay, err := makeOverlay(dir, files)
 	if err != nil {
 		return err
@@ -116,7 +116,7 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 	if err := prior.setVirtualDirs(ctx, files); err != nil {
 		return err
 	}
-	base := prior.goTest(ctx, baselineOverlay, s.testPatterns()...)
+	base := prior.goTest(ctx, baselineOverlay, prior.testPatterns()...)
 	report.PreviousRuns++
 	if base.kind != "passed" {
 		if err := ctx.Err(); err != nil {

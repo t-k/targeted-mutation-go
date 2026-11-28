@@ -184,7 +184,7 @@ func runCommandGrace(ctx context.Context, limit, grace time.Duration, dir string
 		} else if errors.As(err, &exit) && output.isCrashAfterTestStart() {
 			result.kind = "failed"
 			result.crashed = true
-			result.crashReason = output.crashReason
+			result.crashReason = output.failedCrashReason()
 			result.failed = output.inflightTests()
 		} else {
 			result.kind = "error"
@@ -257,9 +257,10 @@ type commandOutput struct {
 	packages        map[string]string
 	buildFailed     bool
 	timedOut        bool
-	crashed         bool
-	crashReason     string
-	crashedByPkg    map[string]bool
+	crashed          bool
+	crashReason      string
+	crashedByPkg     map[string]bool
+	crashReasonByPkg map[string]string
 	startedTests    []string
 	startedByPkg    map[string][]string
 	finishedTests   map[string]bool
@@ -335,8 +336,25 @@ func (o *commandOutput) noteCrash(pkg, text string) {
 				o.crashedByPkg = make(map[string]bool)
 			}
 			o.crashedByPkg[pkg] = true
+			if o.crashReasonByPkg == nil {
+				o.crashReasonByPkg = make(map[string]string)
+			}
+			if _, exists := o.crashReasonByPkg[pkg]; !exists {
+				o.crashReasonByPkg[pkg] = reason
+			}
 		}
 	}
+}
+
+func (o *commandOutput) failedCrashReason() string {
+	for pkg, state := range o.packages {
+		if state == "fail" {
+			if reason := o.crashReasonByPkg[pkg]; reason != "" {
+				return reason
+			}
+		}
+	}
+	return o.crashReason
 }
 
 func (o *commandOutput) Write(data []byte) (int, error) {

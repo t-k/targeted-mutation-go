@@ -792,6 +792,7 @@ func (s *session) prepare(ctx context.Context, base commandResult, report *Repor
 		var trace string
 		var traceErr error
 		run := s.runWithInfraRetries(ctx, "instrumented baseline "+bin.pkg, func() commandResult {
+			traceErr = nil
 			if trace != "" {
 				_ = os.Remove(trace)
 				trace = ""
@@ -989,21 +990,24 @@ func gitStatusSnapshot(ctx context.Context, dir, ignoreAbsPath string) map[strin
 	if resolved, evalErr := filepath.EvalSymlinks(repoRoot); evalErr == nil {
 		repoRoot = resolved
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain", "-uall")
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain=v1", "-z", "-uall")
 	cmd.Env = cleanEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}
 	snap := make(map[string][32]byte)
-	for line := range strings.SplitSeq(string(out), "\n") {
-		trimmed := strings.TrimRight(line, "\r")
-		if len(trimmed) <= 3 {
+	records := bytes.Split(out, []byte{0})
+	for i := 0; i < len(records); i++ {
+		rec := string(records[i])
+		if len(rec) <= 3 {
 			continue
 		}
-		rel := strings.TrimSpace(trimmed[3:])
-		if _, after, renamed := strings.Cut(rel, " -> "); renamed {
-			rel = after
+		status := rec[:2]
+		rel := rec[3:]
+		// In -z mode, rename/copy entries are followed by a second NUL-terminated original path.
+		if strings.ContainsAny(status, "RC") && i+1 < len(records) {
+			i++
 		}
 		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
 		if ignoreAbsPath != "" && filepath.Clean(full) == filepath.Clean(ignoreAbsPath) {
@@ -1234,6 +1238,7 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 		var trace string
 		var traceErr error
 		run := s.runWithInfraRetries(ctx, "probe replay "+bin.pkg, func() commandResult {
+			traceErr = nil
 			if trace != "" {
 				_ = os.Remove(trace)
 				trace = ""
