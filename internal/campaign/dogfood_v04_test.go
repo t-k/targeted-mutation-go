@@ -594,3 +594,98 @@ func TestFetchLoopback(t *testing.T) {
 		t.Fatalf("expected endpoint override removal mutant to be killed under --network none, got %+v", report)
 	}
 }
+
+func TestMatchFileGlob(t *testing.T) {
+	cases := []struct {
+		pattern string
+		path    string
+		want    bool
+		wantErr bool
+	}{
+		{"sample.go", "internal/features/auth/sample.go", true, false},
+		{"*_mock.go", "pkg/store/repo_mock.go", true, false},
+		{"*_mock.go", "pkg/store/repo.go", false, false},
+		{"internal/testdb/**", "internal/testdb/pg.go", true, false},
+		{"internal/testdb/**", "internal/testdb/sub/helper.go", true, false},
+		{"internal/testdb/**", "internal/engine/pg.go", false, false},
+		{"**/sample.go", "sample.go", true, false},
+		{"**/sample.go", "a/b/c/sample.go", true, false},
+		{"**/sample.go", "a/b/c/other.go", false, false},
+		{"./internal/*/sample.go", "internal/auth/sample.go", true, false},
+		{"internal/*/sample.go", "internal/a/b/sample.go", false, false},
+		{"", "a.go", false, true},
+		{"   ", "a.go", false, true},
+		{"[unterminated", "a.go", false, true},
+		{"a/[unterminated/b.go", "a/x/b.go", false, true},
+	}
+	for _, tc := range cases {
+		got, err := matchFileGlob(tc.pattern, tc.path)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("matchFileGlob(%q, %q) err=%v, wantErr=%v", tc.pattern, tc.path, err, tc.wantErr)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("matchFileGlob(%q, %q) = %v, want %v", tc.pattern, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestExcludeFilesSkipsMutationsWhileKeepingImports(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/exfile\n\ngo 1.26.0\n")
+	fixture(t, dir, "sample/sample.go", `package sample
+const SampleDate = "06-03 14:02"
+func DefaultLimit() int { return 50 }
+`)
+	fixture(t, dir, "app/app.go", `package app
+import "example.org/exfile/sample"
+func Allowed(x int) bool {
+	return x >= sample.DefaultLimit()
+}
+`)
+	fixture(t, dir, "app/app_test.go", `package app
+import "testing"
+func TestAllowed(t *testing.T) {
+	if Allowed(49) || !Allowed(50) {
+		t.Fatal("fail")
+	}
+}
+`)
+	// Verify --list excludes sample/**
+	listed, err := Run(t.Context(), Config{
+		Dir:          dir,
+		Patterns:     []string{"./..."},
+		Full:         true,
+		List:         true,
+		ExcludeFiles: []string{"sample/**"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range listed.Findings {
+		if strings.HasPrefix(f.File, "sample/") {
+			t.Fatalf("--list included excluded file: %+v", f)
+		}
+	}
+
+	// Verify full campaign compiles & tests app importing sample, while producing 0 findings for sample.go.
+	report, err := Run(t.Context(), Config{
+		Dir:          dir,
+		Patterns:     []string{"./..."},
+		Full:         true,
+		ExcludeFiles: []string{"**/sample.go"},
+		Jobs:         1,
+		Timeout:      15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range report.Findings {
+		if strings.HasPrefix(f.File, "sample/") {
+			t.Fatalf("full run included excluded file: %+v", f)
+		}
+	}
+	if report.Killed == 0 {
+		t.Fatalf("expected non-excluded app mutations to be evaluated and killed, got %+v", report)
+	}
+}

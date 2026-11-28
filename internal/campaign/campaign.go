@@ -32,6 +32,7 @@ type Config struct {
 	Lines             []string
 	TestRun           string
 	ExcludeRules      []string
+	ExcludeFiles      []string
 	List              bool
 	Shard             string
 	Checkpoint        string
@@ -143,6 +144,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if cfg.Network != "inherit" && cfg.Network != "none" {
 		return report, fmt.Errorf("network must be inherit or none")
+	}
+	if err := validateExcludeFilePatterns(cfg.ExcludeFiles); err != nil {
+		return report, err
 	}
 	if cfg.Network == "none" && !cfg.List {
 		setup, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -720,6 +724,9 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 		hasSites := false
 		for _, file := range pkg.Files {
 			rel := s.rel(file.Path)
+			if s.isExcludedFile(rel) {
+				continue
+			}
 			s.anchors[rel] = sourceAnchors(file.Data, file.Owners)
 			if len(file.Ignored) != 0 {
 				s.ignored[rel] = file.Ignored
@@ -755,6 +762,9 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 				continue
 			}
 			rel := s.rel(entry.Path)
+			if s.isExcludedFile(rel) {
+				continue
+			}
 			if _, loaded := s.ignored[rel]; !loaded {
 				if data, err := os.ReadFile(entry.Path); err == nil {
 					fset := token.NewFileSet()

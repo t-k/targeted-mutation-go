@@ -16,6 +16,7 @@ type fileConfig struct {
 	TestPatterns      []string
 	Lines             []string
 	ExcludeRules      []string
+	ExcludeFiles      []string
 	TestRun           *string
 	Comparison        *string
 	Tags              *string
@@ -49,6 +50,7 @@ type fileConfig struct {
 	hasTestPatterns  bool
 	hasLines         bool
 	hasExcludeRules  bool
+	hasExcludeFiles  bool
 	dir              string
 }
 
@@ -157,6 +159,12 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		cfg.ExcludeRules, cfg.hasExcludeRules = list, true
+	case "exclude_files":
+		list, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.ExcludeFiles, cfg.hasExcludeFiles = list, true
 	case "test":
 		s, err := parseTOMLString(val)
 		if err != nil {
@@ -358,6 +366,9 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	}
 	if fc.hasExcludeRules && !setFlags["exclude-rule"] {
 		cfg.ExcludeRules = fc.ExcludeRules
+	}
+	if fc.hasExcludeFiles && !setFlags["exclude-file"] {
+		cfg.ExcludeFiles = fc.ExcludeFiles
 	}
 	if fc.TestRun != nil && !setFlags["test"] {
 		cfg.TestRun = *fc.TestRun

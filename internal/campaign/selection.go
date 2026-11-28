@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -297,4 +298,87 @@ func intersectScope(a, b target.Scope) target.Scope {
 		}
 	}
 	return result
+}
+
+func validateExcludeFilePatterns(patterns []string) error {
+	for _, raw := range patterns {
+		if _, err := matchFileGlob(raw, "a.go"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *session) isExcludedFile(relPath string) bool {
+	if len(s.cfg.ExcludeFiles) == 0 {
+		return false
+	}
+	normalized := normalizeGlobPath(relPath)
+	for _, pattern := range s.cfg.ExcludeFiles {
+		if matched, err := matchFileGlob(pattern, normalized); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeGlobPath(p string) string {
+	p = filepath.ToSlash(p)
+	for strings.HasPrefix(p, "./") {
+		p = p[2:]
+	}
+	return p
+}
+
+// matchFileGlob matches a slash-normalized relative path against pattern.
+// Patterns without '/' match against the file's basename; patterns with '/'
+// match the full relative path with '**' matching zero or more path segments.
+func matchFileGlob(rawPattern, relPath string) (bool, error) {
+	pattern := strings.TrimSpace(rawPattern)
+	if pattern == "" {
+		return false, fmt.Errorf("invalid --exclude-file %q: pattern must not be empty", rawPattern)
+	}
+	pattern = normalizeGlobPath(pattern)
+	relPath = normalizeGlobPath(relPath)
+	if !strings.Contains(pattern, "/") {
+		matched, err := path.Match(pattern, path.Base(relPath))
+		if err != nil {
+			return false, fmt.Errorf("invalid --exclude-file %q: %w", rawPattern, err)
+		}
+		return matched, nil
+	}
+	patSegs := strings.Split(pattern, "/")
+	for _, seg := range patSegs {
+		if seg == "**" {
+			continue
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return false, fmt.Errorf("invalid --exclude-file %q: %w", rawPattern, err)
+		}
+	}
+	pathSegs := strings.Split(relPath, "/")
+	// Bottom-up DP over segments prevents exponential backtracking with multiple '**'.
+	m, n := len(patSegs), len(pathSegs)
+	dp := make([]bool, n+1)
+	dp[0] = true
+	for i := 1; i <= m; i++ {
+		next := make([]bool, n+1)
+		seg := patSegs[i-1]
+		if seg == "**" {
+			next[0] = dp[0]
+			for j := 1; j <= n; j++ {
+				next[j] = dp[j] || next[j-1]
+			}
+		} else {
+			for j := 1; j <= n; j++ {
+				if dp[j-1] {
+					if ok, _ := path.Match(seg, pathSegs[j-1]); ok {
+						next[j] = true
+					}
+				}
+			}
+		}
+		dp = next
+	}
+	return dp[n], nil
 }

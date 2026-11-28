@@ -401,3 +401,43 @@ checkpoint_reset_on_mismatch = true
 		t.Fatalf("expected exit 1 for invalid --network, got %d", code)
 	}
 }
+
+func TestCLIExcludeFilesConfigAndOverride(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.org/cliex\n\ngo 1.26.0\n",
+		".tmt.toml": `[analyze]
+exclude_files = ["sample.go"]
+`,
+		"sample.go":   "package cliex\nconst Tag = \"sample\"\n",
+		"lib.go":      "package cliex\nfunc Ok(x int) bool { return x >= 1 }\n",
+		"lib_test.go": "package cliex\nimport \"testing\"\nfunc TestOk(t *testing.T) { if !Ok(1) || Ok(0) { t.Fatal(\"fail\") } }\n",
+	}
+	for path, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--list", "--full", "--format", "json", "."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected exit 0 with exclude_files in .tmt.toml, got %d: %s", code, &stderr)
+	}
+	if strings.Contains(stdout.String(), "sample.go") {
+		t.Fatalf("expected sample.go to be excluded by .tmt.toml, got %s", stdout.String())
+	}
+	// CLI --exclude-file overrides .tmt.toml exclude_files
+	stdout.Reset()
+	stderr.Reset()
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--list", "--full", "--format", "json", "--exclude-file", "lib.go", "."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected exit 0 with CLI --exclude-file override, got %d: %s", code, &stderr)
+	}
+	if strings.Contains(stdout.String(), `"file": "lib.go"`) || !strings.Contains(stdout.String(), `"file": "sample.go"`) {
+		t.Fatalf("expected CLI --exclude-file to override .tmt.toml, got %s", stdout.String())
+	}
+	// Invalid glob pattern fails with exit 1
+	stdout.Reset()
+	stderr.Reset()
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--list", "--exclude-file", "[bad", "."}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for invalid --exclude-file glob, got %d", code)
+	}
+}

@@ -96,6 +96,10 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 		cfg.ExcludeRules = append(cfg.ExcludeRules, value)
 		return nil
 	})
+	options.Func("exclude-file", "skip mutations in files matching this glob pattern (supports **; repeatable)", func(value string) error {
+		cfg.ExcludeFiles = append(cfg.ExcludeFiles, value)
+		return nil
+	})
 	format := options.String("format", "text", "report format (text, json, jsonl, or sarif)")
 	baselinePath := options.String("baseline", "", "suppress known findings from this baseline file")
 	writeBaselinePath := options.String("write-baseline", "", "save findings from a complete campaign as a baseline")
