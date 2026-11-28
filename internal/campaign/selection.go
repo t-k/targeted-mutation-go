@@ -330,17 +330,22 @@ func normalizeGlobPath(p string) string {
 	return p
 }
 
-// matchFileGlob matches a slash-normalized relative path against pattern.
-// Patterns without '/' match against the file's basename; patterns with '/'
-// match the full relative path with '**' matching zero or more path segments.
+// matchFileGlob matches a slash-normalized --dir-relative path against pattern.
+// Patterns without '/' match against the file's basename; patterns containing '/'
+// (including leading './') match the full --dir-relative path with '**' path segments
+// matching zero or more directories.
 func matchFileGlob(rawPattern, relPath string) (bool, error) {
-	pattern := strings.TrimSpace(rawPattern)
-	if pattern == "" {
+	if strings.TrimSpace(rawPattern) == "" {
 		return false, fmt.Errorf("invalid --exclude-file %q: pattern must not be empty", rawPattern)
 	}
-	pattern = normalizeGlobPath(pattern)
+	slashed := filepath.ToSlash(rawPattern)
+	hasSlash := strings.Contains(slashed, "/")
+	pattern := normalizeGlobPath(slashed)
+	if strings.TrimSpace(pattern) == "" {
+		return false, fmt.Errorf("invalid --exclude-file %q: pattern must not be empty", rawPattern)
+	}
 	relPath = normalizeGlobPath(relPath)
-	if !strings.Contains(pattern, "/") {
+	if !hasSlash {
 		matched, err := path.Match(pattern, path.Base(relPath))
 		if err != nil {
 			return false, fmt.Errorf("invalid --exclude-file %q: %w", rawPattern, err)

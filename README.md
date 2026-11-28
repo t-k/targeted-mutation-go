@@ -301,7 +301,7 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | `--conventional` | `false` | Disable threshold/margin synthesis and predicted-survivor whole-mutant skipping (incompatible with `--verify-witnesses`) |
 | `--comparison <KIND>` | `all` | Filter comparison probe candidates (`all`, `boundary`, or `negation`) |
 | `--exclude-rule <RULE>` | — | Exclude a specific rule name such as `negation`, `margin`, `empty-block`, `integer-step`, or `string-literal:messages` (error/log/panic message literals only) (repeatable) |
-| `--exclude-file <GLOB>` | — | Skip mutations in files matching `<GLOB>` (basename match without `/`, repo-relative path match with `/` and `**` support; excluded files still compile and run in tests; repeatable; `.tmt.toml`: `exclude_files`) |
+| `--exclude-file <GLOB>` | — | Skip mutations in files matching `<GLOB>` (basename match without `/`; `--dir`-relative path match when `/` is present, including leading `./`, with `**` path segments matching zero or more directories; excluded files still compile and run in tests; repeatable; `.tmt.toml`: `exclude_files`) |
 | `--list` | `false` | Preview candidate mutations without compiling or running tests (incompatible with `--baseline`, `--write-baseline`, `--checkpoint`, and `--audit`) |
 
 #### Verification & Suggestions

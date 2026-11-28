@@ -634,6 +634,9 @@ func (s *session) warnNoSites(ctx context.Context, scope target.Scope) {
 			fullEdits := 0
 			for _, pkg := range fullPkgs {
 				for _, file := range pkg.Files {
+					if s.isExcludedFile(s.rel(file.Path)) {
+						continue
+					}
 					fullEdits += len(file.Edits)
 				}
 			}
