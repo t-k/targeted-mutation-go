@@ -39,6 +39,7 @@ type fileConfig struct {
 	KilledFindings    *bool
 	ShowNonViable     *bool
 	RequireTests      *bool
+	RequireReached    *bool
 	Audit             *int
 	Format            *string
 	Baseline          *string
@@ -46,12 +47,12 @@ type fileConfig struct {
 	CheckpointReset   *bool
 	WitnessPackage    *string
 
-	hasPatterns      bool
-	hasTestPatterns  bool
-	hasLines         bool
-	hasExcludeRules  bool
-	hasExcludeFiles  bool
-	dir              string
+	hasPatterns     bool
+	hasTestPatterns bool
+	hasLines        bool
+	hasExcludeRules bool
+	hasExcludeFiles bool
+	dir             string
 }
 
 func loadConfigFile(path string) (fileConfig, error) {
@@ -345,6 +346,12 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		cfg.RequireTests = &b
+	case "require_reached":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.RequireReached = &b
 	default:
 		return fmt.Errorf("unknown config key %q", key)
 	}
@@ -440,6 +447,9 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	}
 	if fc.RequireTests != nil && !setFlags["require-tests"] {
 		cfg.RequireTests = *fc.RequireTests
+	}
+	if fc.RequireReached != nil && !setFlags["require-reached"] {
+		cfg.RequireReached = *fc.RequireReached
 	}
 	if fc.Audit != nil && !setFlags["audit"] {
 		cfg.Audit = *fc.Audit

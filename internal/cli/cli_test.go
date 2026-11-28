@@ -364,6 +364,61 @@ func TestWriteTextGroupsDistinctMutantValues(t *testing.T) {
 	}
 }
 
+func TestWriteTextMergesSameSuggestedWitnessFileAndWeakenedPreview(t *testing.T) {
+	report := campaign.Report{
+		Findings: []campaign.Finding{
+			{
+				Status: "source-survivor", File: "checkout.go", Line: 8, Column: 10,
+				Expression: "100", Mutation: "99", Evidence: "source-replay",
+				SourceWitness: &campaign.SourceWitness{
+					Call: "Discount(10, 10)", Original: "9", Mutated: "10", Verified: true,
+					SuggestedFile: "checkout_witness_test.go",
+					Code:          "package checkout\n\nimport \"testing\"\n\nfunc TestWitnessA(t *testing.T) {\n\tif got := Discount(10, 10); got != 9 {\n\t\tt.Fatalf(\"got %v, want 9\", got)\n\t}\n}\n",
+				},
+			},
+			{
+				Status: "source-survivor", File: "checkout.go", Line: 8, Column: 15,
+				Expression: "100", Mutation: "101", Evidence: "source-replay",
+				SourceWitness: &campaign.SourceWitness{
+					Call: "Discount(100, 100)", Original: "0", Mutated: "100", Verified: true,
+					SuggestedFile: "checkout_witness_test.go",
+					Code:          "package checkout\n\nimport \"testing\"\n\nfunc TestWitnessB(t *testing.T) {\n\tif got := Discount(100, 100); got != 0 {\n\t\tt.Fatalf(\"got %v, want 0\", got)\n\t}\n}\n",
+				},
+			},
+		},
+	}
+	var out bytes.Buffer
+	if err := writeText(&out, report, false); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if strings.Count(got, "package checkout") != 1 {
+		t.Fatalf("expected merged text output to contain exactly one package declaration, got:\n%s", got)
+	}
+	if !strings.Contains(got, "SUGGESTED TEST FILE checkout_witness_test.go") ||
+		!strings.Contains(got, "TestWitnessA") || !strings.Contains(got, "TestWitnessB") {
+		t.Fatalf("expected merged suggested test file with both functions, got:\n%s", got)
+	}
+
+	listed := campaign.Report{
+		Evaluation: "listed",
+		Sites:      1,
+		WeakenedCheck: &campaign.WeakenedCheckPreview{
+			Note:             "test files changed since HEAD; analysis will also check unchanged code for weakened tests",
+			ChangedTestFiles: []string{"app/checkout/checkout_test.go"},
+			TestPackages:     []string{"example.org/app/checkout"},
+		},
+	}
+	var listOut bytes.Buffer
+	if err := writeText(&listOut, listed, false); err != nil {
+		t.Fatal(err)
+	}
+	listText := listOut.String()
+	if !strings.Contains(listText, "weakened tests") || !strings.Contains(listText, "app/checkout/checkout_test.go") {
+		t.Fatalf("expected weakened preview note in listed text output, got:\n%s", listText)
+	}
+}
+
 func TestCLIV04FlagsAndConfig(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{

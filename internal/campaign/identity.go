@@ -1,11 +1,14 @@
 package campaign
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,6 +50,65 @@ func sourceAnchors(data []byte, owners []target.Declaration) []sourceAnchor {
 	return anchors
 }
 
+func resolveIdentityRoot(ctx context.Context, dir string, env goEnvironment) string {
+	if filepath.IsAbs(env.GOWORK) {
+		root := filepath.Dir(env.GOWORK)
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			root = resolved
+		}
+		if isDirWithinOrEqual(root, dir) {
+			return root
+		}
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel")
+	cmd.Env = cleanEnv()
+	if out, err := cmd.Output(); err == nil {
+		root := strings.TrimSpace(string(out))
+		if root != "" {
+			if resolved, evalErr := filepath.EvalSymlinks(root); evalErr == nil {
+				root = resolved
+			}
+			if isDirWithinOrEqual(root, dir) {
+				return root
+			}
+		}
+	}
+	return dir
+}
+
+func isDirWithinOrEqual(root, dir string) bool {
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		return false
+	}
+	clean := filepath.Clean(rel)
+	return clean == "." || filepath.IsLocal(clean)
+}
+
+func (s *session) identityPath(relFile string) string {
+	if s.idRoot == "" || s.idRoot == s.cfg.Dir {
+		return relFile
+	}
+	abs := relFile
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(s.cfg.Dir, filepath.FromSlash(relFile))
+	}
+	if rel, err := filepath.Rel(s.idRoot, abs); err == nil {
+		clean := filepath.Clean(rel)
+		if filepath.IsLocal(clean) {
+			return filepath.ToSlash(clean)
+		}
+	}
+	return relFile
+}
+
+func computeFindingID(file string, f Finding, anchor sourceAnchor) string {
+	data, _ := json.Marshal([]any{file, f.Rule, f.Expression, f.Mutation, anchor.key,
+		anchor.occurrence, max(0, f.Column-anchor.indent)})
+	hash := sha256.Sum256(data)
+	return hex.EncodeToString(hash[:16])
+}
+
 func (s *session) identify(f *Finding) {
 	var anchor sourceAnchor
 	if lines := s.anchors[f.File]; f.Line > 0 && f.Line <= len(lines) {
@@ -54,10 +116,113 @@ func (s *session) identify(f *Finding) {
 	} else {
 		anchor.occurrence = f.Line
 	}
-	data, _ := json.Marshal([]any{f.File, f.Rule, f.Expression, f.Mutation, anchor.key,
-		anchor.occurrence, max(0, f.Column-anchor.indent)})
-	hash := sha256.Sum256(data)
-	f.ID = hex.EncodeToString(hash[:16])
+	idPath := s.identityPath(f.File)
+	f.ID = computeFindingID(idPath, *f, anchor)
+	if idPath != f.File {
+		f.LegacyID = computeFindingID(f.File, *f, anchor)
+	} else {
+		f.LegacyID = ""
+	}
+}
+
+var knownRules = []string{
+	"affix-contains",
+	"affix-end",
+	"boolean-literal",
+	"boolean-operand",
+	"boundary",
+	"condition-constant",
+	"condition-negation",
+	"discard-assignment",
+	"empty-block",
+	"empty-case",
+	"error-check",
+	"errorf-unwrap",
+	"float-step",
+	"integer-rounding-order",
+	"integer-step",
+	"margin",
+	"min-max",
+	"negation",
+	"operator-grouping",
+	"range-break",
+	"remove-not",
+	"replacement-count",
+	"return-boolean",
+	"return-nil",
+	"return-zero",
+	"revert",
+	"rounding-mode",
+	"search-direction",
+	"slice-element-remove",
+	"source-operator",
+	"statement-remove",
+	"string-literal",
+	"threshold",
+	"weakened-test",
+}
+
+var knownRuleCategories = map[string][]string{
+	"string-literal": {"messages"},
+}
+
+func validateExcludeRules(rules []string) error {
+	for _, raw := range rules {
+		if strings.TrimSpace(raw) == "" {
+			return fmt.Errorf("invalid --exclude-rule %q: rule name must not be empty", raw)
+		}
+		base, cat, hasCat := strings.Cut(raw, ":")
+		if !slices.Contains(knownRules, base) {
+			if suggestion := closestString(base, knownRules); suggestion != "" {
+				return fmt.Errorf("unknown --exclude-rule %q; did you mean %q?", raw, suggestion)
+			}
+			return fmt.Errorf("unknown --exclude-rule %q", raw)
+		}
+		if hasCat {
+			cats := knownRuleCategories[base]
+			if !slices.Contains(cats, cat) {
+				if len(cats) > 0 {
+					return fmt.Errorf("unknown category %q for --exclude-rule %q (supported: %s)", cat, base, strings.Join(cats, ", "))
+				}
+				return fmt.Errorf("rule %q does not support categories in --exclude-rule %q", base, raw)
+			}
+		}
+	}
+	return nil
+}
+
+func closestString(input string, candidates []string) string {
+	best := ""
+	bestDist := 4 // suggest only within edit distance <= 3
+	for _, cand := range candidates {
+		d := editDistance(input, cand)
+		if d < bestDist {
+			bestDist = d
+			best = cand
+		}
+	}
+	return best
+}
+
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	prev := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr := make([]int, len(rb)+1)
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			curr[j] = min(curr[j-1]+1, min(prev[j]+1, prev[j-1]+cost))
+		}
+		prev = curr
+	}
+	return prev[len(rb)]
 }
 
 type shardSelection struct{ index, total uint64 }

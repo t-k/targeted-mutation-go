@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -85,6 +86,7 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	options.BoolVar(&cfg.UndoChanges, "undo-changes", false, "run tests with each edited Go hunk restored to --since")
 	options.BoolVar(&cfg.KilledFindings, "show-killed", false, "include killed mutants in the report")
 	options.BoolVar(&cfg.RequireTests, "require-tests", false, "fail with exit code 1 if target sites exist but 0 tests run")
+	options.BoolVar(&cfg.RequireReached, "require-reached", false, "fail with exit code 1 if 0 tests run, 0 candidates are selected, or 0 target sites are reached")
 	options.StringVar(&cfg.WitnessPackage, "witness-package", "", "target test package for formatted witness code")
 	showNonViable := options.Bool("show-non-viable", false, "include non-viable candidates in text output")
 	options.BoolVar(&cfg.List, "list", false, "preview mutation candidates without running tests")
@@ -228,6 +230,10 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 			fmt.Fprintln(safeErr, err)
 			return 1
 		}
+		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, *baselinePath)
+	}
+	if *writeBaselinePath != "" {
+		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, *writeBaselinePath)
 	}
 	report, err := campaign.Run(ctx, cfg)
 	if err != nil {
@@ -237,11 +243,26 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if *writeBaselinePath != "" {
 		if report.Incomplete != 0 {
 			fmt.Fprintln(safeErr, "cannot write a baseline from an incomplete campaign")
-		} else if count, err := reporting.WriteBaselineCount(*writeBaselinePath, report, findingID); err != nil {
-			fmt.Fprintln(safeErr, err)
-			return 1
 		} else {
-			fmt.Fprintf(safeErr, "wrote baseline %s (%d findings)\n", *writeBaselinePath, count)
+			explicitNarrowPatterns := len(cfg.Patterns) > 0 && !slices.Equal(cfg.Patterns, []string{"./..."})
+			scoped := report.Scoped || explicitNarrowPatterns || len(cfg.Lines) > 0 || cfg.Since != "" || cfg.Shard != "" || len(cfg.ExcludeFiles) > 0 || len(cfg.ExcludeRules) > 0 || cfg.TestRun != ""
+			res, err := reporting.WriteBaselineWithOptions(*writeBaselinePath, report, findingID, reporting.WriteBaselineOptions{Scoped: scoped})
+			if err != nil {
+				fmt.Fprintln(safeErr, err)
+				return 1
+			}
+			var details []string
+			if res.Preserved > 0 {
+				details = append(details, fmt.Sprintf("%d out-of-scope preserved", res.Preserved))
+			}
+			if res.Removed > 0 {
+				details = append(details, fmt.Sprintf("%d removed", res.Removed))
+			}
+			if len(details) > 0 {
+				fmt.Fprintf(safeErr, "wrote baseline %s (%d findings; %s)\n", *writeBaselinePath, res.Count, strings.Join(details, ", "))
+			} else {
+				fmt.Fprintf(safeErr, "wrote baseline %s (%d findings)\n", *writeBaselinePath, res.Count)
+			}
 		}
 	}
 	if *baselinePath != "" {
@@ -254,6 +275,9 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 			}
 		}
 		report.Findings = filtered
+		if len(report.WitnessFiles) > 0 {
+			report.WitnessFiles = campaign.MergeSourceWitnessFiles(report.Findings)
+		}
 		report.Reconcile()
 	}
 	switch *format {
@@ -334,7 +358,7 @@ func verifiedCheckKey(f campaign.Finding) (string, bool) {
 	return "", false
 }
 
-func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix string, includeWitness bool) {
+func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix string, includeWitness bool, mergedFiles map[string]bool) {
 	label := strings.ToUpper(strings.ReplaceAll(SanitizeInline(finding.Status), "-", " "))
 	fmt.Fprintf(text, "%s%s %s:%d:%d\n", prefix, label, SanitizeInline(finding.File), finding.Line, finding.Column)
 	if finding.Expression != "" {
@@ -369,7 +393,9 @@ func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix st
 			if witness.SuggestedFile != "" {
 				fmt.Fprintf(text, "  suggested file: %s\n", SanitizeInline(witness.SuggestedFile))
 			}
-			writeSuggestion(text, witness.Code)
+			if !mergedFiles[witness.SuggestedFile] {
+				writeSuggestion(text, witness.Code)
+			}
 		}
 	}
 	if len(finding.Packages) != 0 {
@@ -412,6 +438,21 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 			groups[key] = append(groups[key], i)
 		}
 	}
+	fileDistinctChecks := make(map[string]map[string]bool)
+	for _, finding := range visible {
+		if w := finding.SourceWitness; w != nil && w.Verified && w.SuggestedFile != "" && w.Code != "" {
+			if fileDistinctChecks[w.SuggestedFile] == nil {
+				fileDistinctChecks[w.SuggestedFile] = make(map[string]bool)
+			}
+			fileDistinctChecks[w.SuggestedFile][w.Call+"\x00"+w.Original] = true
+		}
+	}
+	mergedFiles := make(map[string]bool)
+	for file, checks := range fileDistinctChecks {
+		if len(checks) > 1 {
+			mergedFiles[file] = true
+		}
+	}
 	emitted := make([]bool, len(visible))
 	for i, finding := range visible {
 		if emitted[i] {
@@ -420,7 +461,7 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 		key, ok := verifiedCheckKey(finding)
 		if !ok || len(groups[key]) < 2 {
 			emitted[i] = true
-			writeFindingBody(&text, finding, "", true)
+			writeFindingBody(&text, finding, "", true, mergedFiles)
 			text.WriteByte('\n')
 			continue
 		}
@@ -444,7 +485,7 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 			if idx > 0 {
 				prefix = "+ "
 			}
-			writeFindingBody(&text, member, prefix, false)
+			writeFindingBody(&text, member, prefix, false, mergedFiles)
 			if !sameMutant {
 				if member.Witness != nil && member.Witness.Verified {
 					fmt.Fprintf(&text, "  mutant returns: %t\n", member.Witness.Mutant)
@@ -479,11 +520,54 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 			if repSource.SuggestedFile != "" {
 				fmt.Fprintf(&text, "  suggested file: %s\n", SanitizeInline(repSource.SuggestedFile))
 			}
-			writeSuggestion(&text, repSource.Code)
+			if !mergedFiles[repSource.SuggestedFile] {
+				writeSuggestion(&text, repSource.Code)
+			}
 		}
 		text.WriteByte('\n')
 	}
+	if len(mergedFiles) > 0 {
+		witnessFiles := campaign.MergeSourceWitnessFiles(visible)
+		for _, wf := range witnessFiles {
+			if !mergedFiles[wf.File] && !mergedFiles[strings.TrimSuffix(wf.File, "_test.go")+"_test.go"] {
+				// Emit all files produced from merged destinations (including collision-split files).
+				matchedOrigin := false
+				for orig := range mergedFiles {
+					prefix := strings.TrimSuffix(orig, "_test.go") + "_"
+					if strings.HasPrefix(wf.File, prefix) {
+						matchedOrigin = true
+						break
+					}
+				}
+				if !matchedOrigin {
+					continue
+				}
+			}
+			fmt.Fprintf(&text, "SUGGESTED TEST FILE %s\n", SanitizeInline(wf.File))
+			writeSuggestion(&text, wf.Code)
+			text.WriteByte('\n')
+		}
+	}
 	if report.Evaluation == "listed" {
+		if wc := report.WeakenedCheck; wc != nil {
+			if wc.Note != "" {
+				fmt.Fprintf(&text, "note: %s\n", SanitizeInline(wc.Note))
+			}
+			if len(wc.ChangedTestFiles) > 0 {
+				files := make([]string, len(wc.ChangedTestFiles))
+				for i, f := range wc.ChangedTestFiles {
+					files[i] = SanitizeInline(f)
+				}
+				fmt.Fprintf(&text, "  changed test files: %s\n", strings.Join(files, ", "))
+			}
+			if len(wc.TestPackages) > 0 {
+				pkgs := make([]string, len(wc.TestPackages))
+				for i, p := range wc.TestPackages {
+					pkgs[i] = SanitizeInline(p)
+				}
+				fmt.Fprintf(&text, "  test packages: %s\n", strings.Join(pkgs, ", "))
+			}
+		}
 		fmt.Fprintf(&text, "%d sites, %d candidates", report.Sites, len(report.Findings))
 		if report.Suppressed > 0 {
 			fmt.Fprintf(&text, ", %d suppressed", report.Suppressed)

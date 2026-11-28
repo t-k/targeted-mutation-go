@@ -229,9 +229,9 @@ func TestMulti(t *testing.T) {
 func TestCLICheckpointResumesUnderParallelSubtestsAndSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
-		"go.mod":  "module example.org/parcheck\n\ngo 1.26.0\n",
-		"sub/x":   "fixture",
-		"par.go":  "package parcheck\nfunc Check(x int) bool { return x >= 10 }\n",
+		"go.mod": "module example.org/parcheck\n\ngo 1.26.0\n",
+		"sub/x":  "fixture",
+		"par.go": "package parcheck\nfunc Check(x int) bool { return x >= 10 }\n",
 		"par_test.go": `package parcheck
 
 import (
@@ -664,11 +664,11 @@ func TestCheck(t *testing.T) {
 	// 3. Unimported --test-package must compile-check without executing excluded package's TestMain.
 	unimpDir := t.TempDir()
 	writeFiles(t, unimpDir, map[string]string{
-		"go.mod":            "module example.org/unimp\n\ngo 1.26.0\n",
-		"lib/lib.go":        "package lib\n\nfunc Double(x int) int { return x + x }\n",
-		"lib/lib_test.go":   "package lib\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) {\n\tos.Exit(99)\n}\n",
-		"app/app.go":        "package app\n\nfunc Ok() bool { return true }\n",
-		"app/app_test.go":   "package app\n\nimport \"testing\"\n\nfunc TestOk(t *testing.T) { if !Ok() { t.Fatal() } }\n",
+		"go.mod":          "module example.org/unimp\n\ngo 1.26.0\n",
+		"lib/lib.go":      "package lib\n\nfunc Double(x int) int { return x + x }\n",
+		"lib/lib_test.go": "package lib\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) {\n\tos.Exit(99)\n}\n",
+		"app/app.go":      "package app\n\nfunc Ok() bool { return true }\n",
+		"app/app_test.go": "package app\n\nimport \"testing\"\n\nfunc TestOk(t *testing.T) { if !Ok() { t.Fatal() } }\n",
 	})
 	unimpReport, unimpCode := analyzeJSON(t, unimpDir, "--source-only", "--test-package", "./app", "./lib")
 	if unimpCode != 2 || unimpReport.Incomplete != 0 {

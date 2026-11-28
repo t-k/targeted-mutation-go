@@ -9,10 +9,14 @@ import (
 	"fmt"
 	"go/ast"
 	"go/format"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/t-k/targeted-mutation-go/internal/target"
@@ -124,7 +128,11 @@ func (s *session) formatSourceWitnessForTarget(witness *SourceWitness, trial sou
 		gotVar = "tmtGot"
 	}
 	var body strings.Builder
-	fmt.Fprintf(&body, "package %s\n\nimport (\n%s\n\t%q\n)\n\n", pkgName, testingImport, trial.pkg.Path)
+	pkgImport := fmt.Sprintf("\t%q\n", trial.pkg.Path)
+	if path.Base(trial.pkg.Path) != trial.pkg.Name {
+		pkgImport = fmt.Sprintf("\t%s %q\n", trial.pkg.Name, trial.pkg.Path)
+	}
+	fmt.Fprintf(&body, "package %s\n\nimport (\n%s\n%s)\n\n", pkgName, testingImport, pkgImport)
 	fmt.Fprintf(&body, "func %s(%s *%s) {\n\tif %s := %s; %s != %s {\n\t\t%s.Fatalf(%q, %s)\n\t}\n}\n",
 		trial.test, param, testingType, gotVar, qualifiedCall, gotVar, witness.Original, param, "got %v, want "+strings.ReplaceAll(witness.Original, "%", "%%"), gotVar)
 	if formatted, err := format.Source([]byte(body.String())); err == nil {
@@ -347,4 +355,206 @@ func (trial sourceWitnessTrial) literalFunction() string {
 	return ""
 }
 `
+}
+
+// MergeSourceWitnessFiles combines verified SourceWitness snippets targeting the
+// same SuggestedFile into a single compilable Go test file per destination.
+func MergeSourceWitnessFiles(findings []Finding) []WitnessFile {
+	type fileGroup struct {
+		file    string
+		entries []*SourceWitness
+	}
+	byFile := make(map[string]*fileGroup)
+	var order []string
+	for i := range findings {
+		w := findings[i].SourceWitness
+		if w == nil || !w.Verified || w.Code == "" || w.SuggestedFile == "" {
+			continue
+		}
+		g, ok := byFile[w.SuggestedFile]
+		if !ok {
+			g = &fileGroup{file: w.SuggestedFile}
+			byFile[w.SuggestedFile] = g
+			order = append(order, w.SuggestedFile)
+		}
+		g.entries = append(g.entries, w)
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	out := make([]WitnessFile, 0, len(order))
+	for _, file := range order {
+		g := byFile[file]
+		merged := mergeGoWitnessSnippets(file, g.entries)
+		out = append(out, merged...)
+	}
+	return out
+}
+
+func importLocalName(alias, quotedPath string) string {
+	if alias != "" {
+		return alias
+	}
+	unquoted, err := strconv.Unquote(quotedPath)
+	if err != nil {
+		unquoted = strings.Trim(quotedPath, `"`)
+	}
+	return path.Base(unquoted)
+}
+
+func mergeGoWitnessSnippets(baseFile string, entries []*SourceWitness) []WitnessFile {
+	type checkKey struct{ call, original, imports string }
+	seenChecks := make(map[checkKey]bool)
+	var unique []*SourceWitness
+	for _, w := range entries {
+		var impPaths []string
+		fset := token.NewFileSet()
+		if parsed, err := parser.ParseFile(fset, "", w.Code, 0); err == nil {
+			for _, imp := range parsed.Imports {
+				impPaths = append(impPaths, imp.Path.Value)
+			}
+			slices.Sort(impPaths)
+		}
+		key := checkKey{call: w.Call, original: w.Original, imports: strings.Join(impPaths, ",")}
+		if key.call != "" && seenChecks[key] {
+			continue
+		}
+		seenChecks[key] = true
+		unique = append(unique, w)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	if len(unique) == 1 {
+		return []WitnessFile{{File: baseFile, Code: unique[0].Code}}
+	}
+	type importKey struct{ alias, path string }
+	type fileBucket struct {
+		pkgName     string
+		seenImports map[importKey]bool
+		localNames  map[string]string // localName -> quotedPath
+		imports     []importKey
+		seenFuncs   map[string]bool
+		funcs       []string
+	}
+	var buckets []*fileBucket
+	for _, w := range unique {
+		fset := token.NewFileSet()
+		parsed, err := parser.ParseFile(fset, "", w.Code, 0)
+		if err != nil {
+			continue
+		}
+		var target *fileBucket
+		for _, b := range buckets {
+			if b.pkgName != parsed.Name.Name {
+				continue
+			}
+			conflict := false
+			for _, imp := range parsed.Imports {
+				alias := ""
+				if imp.Name != nil {
+					alias = imp.Name.Name
+				}
+				local := importLocalName(alias, imp.Path.Value)
+				if existingPath, exists := b.localNames[local]; exists && existingPath != imp.Path.Value {
+					conflict = true
+					break
+				}
+			}
+			if !conflict {
+				target = b
+				break
+			}
+		}
+		if target == nil {
+			target = &fileBucket{
+				pkgName:     parsed.Name.Name,
+				seenImports: make(map[importKey]bool),
+				localNames:  make(map[string]string),
+				seenFuncs:   make(map[string]bool),
+			}
+			buckets = append(buckets, target)
+		}
+		for _, imp := range parsed.Imports {
+			alias := ""
+			if imp.Name != nil {
+				alias = imp.Name.Name
+			}
+			key := importKey{alias: alias, path: imp.Path.Value}
+			if !target.seenImports[key] {
+				target.seenImports[key] = true
+				target.imports = append(target.imports, key)
+				target.localNames[importLocalName(alias, imp.Path.Value)] = imp.Path.Value
+			}
+		}
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			origName := fn.Name.Name
+			if target.seenFuncs[origName] {
+				for suffix := 2; ; suffix++ {
+					cand := fmt.Sprintf("%s_%d", origName, suffix)
+					if !target.seenFuncs[cand] {
+						fn.Name.Name = cand
+						break
+					}
+				}
+			}
+			target.seenFuncs[fn.Name.Name] = true
+			var fnBuf bytes.Buffer
+			if err := format.Node(&fnBuf, fset, fn); err == nil {
+				target.funcs = append(target.funcs, fnBuf.String())
+			}
+		}
+	}
+	var out []WitnessFile
+	for idx, target := range buckets {
+		if target.pkgName == "" || len(target.funcs) == 0 {
+			continue
+		}
+		slices.SortFunc(target.imports, func(a, b importKey) int {
+			if c := strings.Compare(a.path, b.path); c != 0 {
+				return c
+			}
+			return strings.Compare(a.alias, b.alias)
+		})
+		var b strings.Builder
+		fmt.Fprintf(&b, "package %s\n\n", target.pkgName)
+		if len(target.imports) == 1 {
+			if target.imports[0].alias != "" {
+				fmt.Fprintf(&b, "import %s %s\n\n", target.imports[0].alias, target.imports[0].path)
+			} else {
+				fmt.Fprintf(&b, "import %s\n\n", target.imports[0].path)
+			}
+		} else if len(target.imports) > 1 {
+			b.WriteString("import (\n")
+			for _, imp := range target.imports {
+				if imp.alias != "" {
+					fmt.Fprintf(&b, "\t%s %s\n", imp.alias, imp.path)
+				} else {
+					fmt.Fprintf(&b, "\t%s\n", imp.path)
+				}
+			}
+			b.WriteString(")\n\n")
+		}
+		for i, fn := range target.funcs {
+			if i > 0 {
+				b.WriteString("\n\n")
+			}
+			b.WriteString(fn)
+		}
+		b.WriteByte('\n')
+		code := b.String()
+		if formatted, err := format.Source([]byte(code)); err == nil {
+			code = string(formatted)
+		}
+		dest := baseFile
+		if idx > 0 {
+			dest = strings.TrimSuffix(baseFile, "_test.go") + fmt.Sprintf("_%d_test.go", idx+1)
+		}
+		out = append(out, WitnessFile{File: dest, Code: code})
+	}
+	return out
 }

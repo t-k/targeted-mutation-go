@@ -86,8 +86,8 @@ func (s *session) findingInScope(changed target.Scope, f Finding) bool {
 	return changed.Contains(filepath.Join(s.cfg.Dir, filepath.FromSlash(f.File)), start, end)
 }
 
-func (s *session) comparePrevious(ctx context.Context, report *Report, changed target.Scope, files []target.Replacement, reached [][]*consumer, allObserved []Finding) error {
-	candidates := s.previousCandidates(allObserved, changed, reached)
+func (s *session) comparePrevious(ctx context.Context, report *Report, changed target.Scope, files []target.Replacement, reached [][]*consumer, allObserved []Finding, noCurrentTests bool) error {
+	candidates := s.previousCandidates(allObserved, changed, reached, noCurrentTests)
 	s.resetReportToScope(report, changed, reached, allObserved)
 	if len(candidates) == 0 {
 		return nil
@@ -190,6 +190,7 @@ func (s *session) resetReportToScope(report *Report, changed target.Scope, reach
 	report.Incomplete = 0
 	report.Suppressed = 0
 	report.Findings = report.Findings[:0]
+	report.EvaluatedIDs = nil
 	for _, site := range s.sites {
 		if site.IsSchemata() {
 			continue
@@ -445,7 +446,7 @@ func (s *session) uncheckedPrevious(report *Report, file, detail string) {
 	s.recordFinding(report, f, false)
 }
 
-func (s *session) previousCandidates(allObserved []Finding, changed target.Scope, reached [][]*consumer) []previousCandidate {
+func (s *session) previousCandidates(allObserved []Finding, changed target.Scope, reached [][]*consumer, noCurrentTests bool) []previousCandidate {
 	survivors := make(map[string]Finding)
 	for _, f := range allObserved {
 		switch f.Status {
@@ -479,10 +480,28 @@ func (s *session) previousCandidates(allObserved []Finding, changed target.Scope
 			result = append(result, previousCandidate{finding: f, probe: &job})
 		}
 	}
+	seenSource := make(map[string]bool)
 	for i := range s.sources {
 		job := &s.sources[i]
-		if f, ok := survivors[job.finding.ID]; ok && job.edit != nil {
+		if job.edit == nil {
+			continue
+		}
+		if f, ok := survivors[job.finding.ID]; ok {
+			seenSource[job.finding.ID] = true
 			result = append(result, previousCandidate{finding: f, source: job})
+		} else if noCurrentTests && !s.findingInScope(changed, job.finding) && !s.isIgnored(job.finding) && s.enabled(job.finding) {
+			seenSource[job.finding.ID] = true
+			result = append(result, previousCandidate{finding: job.finding, source: job})
+		}
+	}
+	for i := range s.untestedSources {
+		job := &s.untestedSources[i]
+		if job.edit == nil || seenSource[job.finding.ID] {
+			continue
+		}
+		if !s.findingInScope(changed, job.finding) && !s.isIgnored(job.finding) && s.enabled(job.finding) {
+			seenSource[job.finding.ID] = true
+			result = append(result, previousCandidate{finding: job.finding, source: job})
 		}
 	}
 	return result

@@ -1,0 +1,12 @@
+Mode	TestsState	Scope	BaselineOp	CheckpointChange
+default	normal	whole	none	none
+full	deleted-all	since-pr	none	none
+source-only	deleted-all	since-pr	none	none
+default	subtest-typo	lines	none	none
+default	all-skipped	whole	none	none
+default	normal	lines	apply-from-module	none
+default	normal	lines	write-partial	none
+default	normal	all-excluded	write-empty	none
+default	normal	whole	none	jobs-and-display
+default	normal	whole	none	test-filter
+full	normal	lines	write-partial	own-baseline-write

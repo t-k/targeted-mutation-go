@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -26,42 +27,44 @@ import (
 )
 
 type Config struct {
-	Dir               string
-	Patterns          []string
-	TestPatterns      []string
-	Lines             []string
-	TestRun           string
-	ExcludeRules      []string
-	ExcludeFiles      []string
-	List              bool
-	Shard             string
-	Checkpoint        string
-	CheckpointReset   bool
-	Audit             int
-	Tags, Since       string
-	Comparison        string
-	Jobs              int
-	Timeout           time.Duration
-	TimeoutExplicit   bool
-	TimeoutRecheck    string
-	BuildTimeout      time.Duration
-	KillGrace         time.Duration
-	KillGraceExplicit bool
-	InfraRetries      int
-	Network           string
-	Full              bool
-	SourceOnly        bool
-	IncludeGenerated  bool
-	Conventional      bool
-	VerifySurvivors   bool
-	VerifyWitnesses   bool
-	SuggestAssertions bool
-	ShowUnreached     bool
-	UndoChanges       bool
-	KilledFindings    bool
-	RequireTests      bool
-	WitnessPackage    string
-	Warn              io.Writer `json:"-"`
+	Dir                    string
+	Patterns               []string
+	TestPatterns           []string
+	Lines                  []string
+	TestRun                string
+	ExcludeRules           []string
+	ExcludeFiles           []string
+	List                   bool
+	Shard                  string
+	Checkpoint             string
+	CheckpointReset        bool
+	Audit                  int
+	Tags, Since            string
+	Comparison             string
+	Jobs                   int
+	Timeout                time.Duration
+	TimeoutExplicit        bool
+	TimeoutRecheck         string
+	BuildTimeout           time.Duration
+	KillGrace              time.Duration
+	KillGraceExplicit      bool
+	InfraRetries           int
+	Network                string
+	Full                   bool
+	SourceOnly             bool
+	IncludeGenerated       bool
+	Conventional           bool
+	VerifySurvivors        bool
+	VerifyWitnesses        bool
+	SuggestAssertions      bool
+	ShowUnreached          bool
+	UndoChanges            bool
+	KilledFindings         bool
+	RequireTests           bool
+	RequireReached         bool
+	WitnessPackage         string
+	ExcludeCheckpointPaths []string  `json:"-"`
+	Warn                   io.Writer `json:"-"`
 }
 
 type consumer struct {
@@ -96,11 +99,14 @@ type session struct {
 	resolvedTestPatterns []string
 	sites                []*target.Site
 	sources              []sourceJob
+	untestedSources      []sourceJob
 	consumers            []consumer
 	overlay              string
 	replacements         []target.Replacement
 	anchors              map[string][]sourceAnchor
 	ignored              map[string]map[int]target.IgnoreDirective
+	idRoot               string
+	excludedFileCount    int
 	shard                shardSelection
 	journal              *checkpoint.Journal[Finding]
 	baselineKey          string
@@ -148,6 +154,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err := validateExcludeFilePatterns(cfg.ExcludeFiles); err != nil {
 		return report, err
 	}
+	if err := validateExcludeRules(cfg.ExcludeRules); err != nil {
+		return report, err
+	}
 	if cfg.Network == "none" && !cfg.List {
 		setup, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err := checkNetworkIsolation(setup)
@@ -156,9 +165,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			return report, err
 		}
 	}
-	if len(cfg.Patterns) == 0 {
-		cfg.Patterns = []string{"./..."}
-	}
+	defaultPatterns := len(cfg.Patterns) == 0
 	var err error
 	cfg.Dir, err = filepath.Abs(cfg.Dir)
 	if err != nil {
@@ -184,11 +191,19 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err != nil {
 		return report, err
 	}
+	if shard.total > 0 {
+		report.Shard = &ShardInfo{Index: shard.index, Total: shard.total}
+	}
 	setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
 	env, err := environment(setup, cfg.Dir)
 	cancel()
 	if err != nil {
 		return report, err
+	}
+	if defaultPatterns {
+		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
+		cfg.Patterns = defaultWorkspacePatterns(setup, cfg.Dir, env)
+		cancel()
 	}
 	scope, reversions, err := gitScope(ctx, cfg.Dir, cfg.Since, cfg.UndoChanges)
 	if err != nil {
@@ -210,14 +225,14 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	productionScope := scope
 	var previous []target.Replacement
 	var testPackages []target.Package
-	if cfg.Since != "" && !cfg.List {
+	if cfg.Since != "" {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
 		previous, testPackages, err = previousTestSelection(setup, cfg)
 		cancel()
 		if err != nil {
 			return report, err
 		}
-		if len(previous) != 0 {
+		if len(previous) != 0 && !cfg.List {
 			scope = selected
 		}
 	}
@@ -226,7 +241,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		target.Discovery{Full: cfg.Full, SourceOnly: cfg.SourceOnly, IncludeGenerated: cfg.IncludeGenerated})
 	cancel()
 	if err != nil {
-		return report, err
+		return report, annotateWorkspaceDiscoverError(ctx, cfg.Dir, env, err)
 	}
 	rawScratch, err := os.MkdirTemp("", "targeted-mutation-go-")
 	if err != nil {
@@ -245,6 +260,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		workerProcs = max(1, runtime.GOMAXPROCS(0)/cfg.Jobs)
 	}
 	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs}
+	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
 	if testPackages != nil {
 		s.testPackages = testPackages
 		if slices.Contains(cfg.TestPatterns, "importers") {
@@ -263,6 +279,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	report.WorkspaceDirs = s.collectWorkspaceDirs()
+	report.Scoped = (s.idRoot != "" && filepath.Clean(s.idRoot) != filepath.Clean(s.cfg.Dir)) || len(s.cfg.TestPatterns) > 0
 	s.replacements = s.collect(reversions)
 	for _, site := range s.sites {
 		if !site.IsSchemata() {
@@ -277,6 +294,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			return report, fmt.Errorf("checkpoint applies to evaluated mutations")
 		}
 		s.preview(&report)
+		if len(previous) != 0 {
+			report.WeakenedCheck = s.weakenedCheckPreview(previous, testPackages)
+		}
 		return report, ctx.Err()
 	}
 	var beforeDirty map[string][32]byte
@@ -318,7 +338,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	var coverPath string
 	var coverPkgs []string
-	if len(s.sources) > 0 && !s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional && len(s.virtualDirs) == 0 {
+	if len(s.sources) > 0 && (!s.cfg.SourceOnly || s.cfg.RequireReached) && !s.cfg.VerifySurvivors && !s.cfg.Conventional && len(s.virtualDirs) == 0 {
 		for _, pkg := range s.packages {
 			if pkg.Path != "" {
 				coverPkgs = append(coverPkgs, pkg.Path)
@@ -341,8 +361,20 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if coverPath != "" {
 		s.coverage = parseCoverProfile(coverPath)
 	}
-	if s.cfg.TestRun != "" && countRunEvents(base.inventory) == 0 {
-		return report, fmt.Errorf("no tests matched --test %q", s.cfg.TestRun)
+	if s.cfg.TestRun != "" {
+		if err := validateTestRunMatch(s.cfg.TestRun, base.inventory); err != nil {
+			return report, err
+		}
+	}
+	ranTests, passedLeafTests, skippedLeafTests := countTestOutcomes(base.inventory)
+	allSkipped := ranTests > 0 && passedLeafTests == 0 && skippedLeafTests > 0
+	if allSkipped {
+		if s.cfg.RequireTests || s.cfg.RequireReached {
+			return report, fmt.Errorf("0 runnable tests ran (%d skipped)", skippedLeafTests)
+		}
+		if s.cfg.Warn != nil {
+			fmt.Fprintf(s.cfg.Warn, "warning: 0 runnable tests ran (%d skipped)\n", skippedLeafTests)
+		}
 	}
 	baselineTestElapsed := base.maxTestElapsed
 	if !base.hasTestElapsed {
@@ -364,20 +396,28 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.warnNoSites(ctx, scope)
 		report.Evaluation = "no-sites"
 		report.Reconcile()
+		if s.cfg.RequireReached {
+			if s.excludedFileCount > 0 {
+				return report, fmt.Errorf("0 mutation candidates selected (%d file(s) excluded by --exclude-file)", s.excludedFileCount)
+			}
+			return report, fmt.Errorf("0 mutation candidates selected in the target scope")
+		}
 		return report, nil
 	}
-	if countRunEvents(base.inventory) == 0 {
+	if countRunEvents(base.inventory) == 0 || allSkipped {
 		targetCount := report.Sites
 		if targetCount == 0 {
 			targetCount = len(s.sources)
 		}
-		if s.cfg.RequireTests {
-			return report, fmt.Errorf("0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package", targetCount)
+		if !allSkipped {
+			if s.cfg.RequireTests || s.cfg.RequireReached {
+				return report, fmt.Errorf("0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package", targetCount)
+			}
+			if s.cfg.Warn != nil {
+				fmt.Fprintf(s.cfg.Warn, "warning: 0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package\n", targetCount)
+			}
 		}
-		if s.cfg.Warn != nil {
-			fmt.Fprintf(s.cfg.Warn, "warning: 0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package\n", targetCount)
-		}
-		if len(s.sources) > 0 {
+		if len(s.sources) > 0 || allSkipped {
 			for _, site := range s.sites {
 				if site.IsSchemata() {
 					continue
@@ -392,7 +432,24 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					}
 				}
 			}
-			s.appendUntestedPackageFindings(&report, s.sources)
+			if len(s.sources) > 0 {
+				s.appendUntestedPackageFindings(&report, s.sources)
+			}
+			if len(previous) != 0 {
+				reached := make([][]*consumer, len(s.sites))
+				if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, nil, true); err != nil {
+					return report, err
+				}
+				if err := s.validateSnapshots(); err != nil {
+					return report, err
+				}
+				slices.SortStableFunc(report.Findings, compareFindings)
+				report.Reconcile()
+				if len(report.Findings) == 0 && report.Incomplete == 0 {
+					report.Evaluation = "no-tests"
+				}
+				return report, ctx.Err()
+			}
 			report.Evaluation = "no-tests"
 			slices.SortStableFunc(report.Findings, compareFindings)
 			report.Reconcile()
@@ -497,6 +554,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		if len(untested) > 0 {
 			s.appendUntestedPackageFindings(&report, untested)
+			s.untestedSources = append(s.untestedSources, untested...)
 			s.sources = runnable
 		}
 	}
@@ -602,7 +660,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	if len(previous) != 0 {
-		if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, allObserved); err != nil {
+		if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, allObserved, false); err != nil {
 			return report, err
 		}
 	}
@@ -612,17 +670,33 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.VerifyWitnesses || cfg.SuggestAssertions {
 		s.verifyWitnesses(ctx, &report, probeJobs)
 		s.verifySourceWitnesses(ctx, &report)
+		report.WitnessFiles = MergeSourceWitnessFiles(report.Findings)
 	}
 	if err := s.validateSnapshots(); err != nil {
 		return report, err
 	}
 	slices.SortStableFunc(report.Findings, compareFindings)
 	report.Reconcile()
+	if s.cfg.RequireReached {
+		if len(probeJobs)+len(s.sources) == 0 && report.Unreached == 0 {
+			return report, fmt.Errorf("0 mutation candidates selected in the target scope")
+		}
+		if s.reachedCandidateCount(probeJobs, reached, sourceResults) == 0 {
+			return report, fmt.Errorf("0 target sites reached by tests (%d unreached across %d site(s))", report.Unreached, report.Sites)
+		}
+	}
 	return report, ctx.Err()
 }
 
 func (s *session) warnNoSites(ctx context.Context, scope target.Scope) {
-	if len(s.cfg.Lines) == 0 || s.cfg.Warn == nil {
+	if s.cfg.Warn == nil {
+		return
+	}
+	if s.excludedFileCount > 0 {
+		fmt.Fprintf(s.cfg.Warn, "note: all %d candidate file(s) were excluded by --exclude-file\n", s.excludedFileCount)
+		return
+	}
+	if len(s.cfg.Lines) == 0 {
 		return
 	}
 	if !s.cfg.Full && !s.cfg.SourceOnly {
@@ -647,6 +721,311 @@ func (s *session) warnNoSites(ctx context.Context, scope target.Scope) {
 		}
 	}
 	fmt.Fprintln(s.cfg.Warn, "note: no mutation candidates matched --lines")
+}
+
+func (s *session) reachedCandidateCount(probeJobs []probeJob, reached [][]*consumer, sourceResults []sourceResult) int {
+	count := 0
+	for _, job := range probeJobs {
+		if job.site != nil && len(reached[job.site.ID]) > 0 {
+			count++
+		}
+	}
+	for i, item := range sourceResults {
+		if i >= len(s.sources) {
+			break
+		}
+		job := s.sources[i]
+		if job.edit != nil && job.edit.Site != nil {
+			if len(reached[job.edit.Site.ID]) > 0 {
+				count++
+			}
+			continue
+		}
+		if item.finding.Status == "" || item.finding.Status == "non-viable" || item.finding.Status == "untested" {
+			continue
+		}
+		if item.finding.Evidence == "coverage-unreached" || item.finding.Evidence == "compile-only" || item.finding.Evidence == "coverage" {
+			continue
+		}
+		if s.coverage.isUncovered(job.pkgPath, job.finding.File, job.finding.StartLine, job.finding.Column, job.finding.EndLine) && item.finding.Status != "killed" {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+func splitPatternOutsideGroups(pattern string, sep byte) []string {
+	var parts []string
+	var cur strings.Builder
+	parenDepth := 0
+	inBracket := false
+	inPOSIXClass := false
+	escaped := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			cur.WriteByte(c)
+			escaped = true
+			continue
+		}
+		if inBracket {
+			cur.WriteByte(c)
+			if inPOSIXClass {
+				if c == ':' && i+1 < len(pattern) && pattern[i+1] == ']' {
+					i++
+					cur.WriteByte(pattern[i])
+					inPOSIXClass = false
+				}
+				continue
+			}
+			if c == '[' && i+1 < len(pattern) && pattern[i+1] == ':' {
+				i++
+				cur.WriteByte(pattern[i])
+				inPOSIXClass = true
+				continue
+			}
+			if c == ']' {
+				inBracket = false
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inBracket = true
+			cur.WriteByte(c)
+		case '(':
+			parenDepth++
+			cur.WriteByte(c)
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			cur.WriteByte(c)
+		default:
+			if c == sep && parenDepth == 0 {
+				parts = append(parts, cur.String())
+				cur.Reset()
+				continue
+			}
+			cur.WriteByte(c)
+		}
+	}
+	parts = append(parts, cur.String())
+	return parts
+}
+
+func splitTestRunAlternatives(pattern string) [][]string {
+	alts := splitPatternOutsideGroups(pattern, '|')
+	out := make([][]string, 0, len(alts))
+	for _, alt := range alts {
+		out = append(out, splitTestRunPattern(alt))
+	}
+	return out
+}
+
+func splitTestRunPattern(pattern string) []string {
+	return splitPatternOutsideGroups(pattern, '/')
+}
+
+func normalizeTestRunSegment(seg string) string {
+	return strings.ReplaceAll(seg, " ", "_")
+}
+
+func validateTestRunMatch(testRun string, inventory map[string][]string) error {
+	var ran []string
+	for _, events := range inventory {
+		for _, event := range events {
+			if name, ok := strings.CutPrefix(event, "run:"); ok {
+				ran = append(ran, name)
+			}
+		}
+	}
+	if len(ran) == 0 {
+		return fmt.Errorf("no tests matched --test %q", testRun)
+	}
+	alts := splitTestRunAlternatives(testRun)
+	maxDepth := 1
+	compiled := make([][]*regexp.Regexp, 0, len(alts))
+	for _, alt := range alts {
+		if len(alt) > maxDepth {
+			maxDepth = len(alt)
+		}
+		regs := make([]*regexp.Regexp, 0, len(alt))
+		valid := true
+		for _, seg := range alt {
+			re, err := regexp.Compile(normalizeTestRunSegment(seg))
+			if err != nil {
+				valid = false
+				break
+			}
+			regs = append(regs, re)
+		}
+		if valid {
+			compiled = append(compiled, regs)
+		}
+	}
+	if maxDepth <= 1 || len(compiled) == 0 {
+		return nil
+	}
+	for _, name := range ran {
+		nameParts := strings.Split(name, "/")
+		for _, regs := range compiled {
+			if len(nameParts) < len(regs) {
+				continue
+			}
+			matched := true
+			for i, re := range regs {
+				if !re.MatchString(nameParts[i]) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return nil
+			}
+		}
+	}
+	slices.Sort(ran)
+	ran = slices.Compact(ran)
+	shown := ran
+	extra := 0
+	if len(shown) > 5 {
+		extra = len(shown) - 5
+		shown = shown[:5]
+	}
+	if extra > 0 {
+		return fmt.Errorf("no subtests matched --test %q at depth %d (only shallower test(s) ran: %s, +%d more)",
+			testRun, maxDepth, strings.Join(shown, ", "), extra)
+	}
+	return fmt.Errorf("no subtests matched --test %q at depth %d (only shallower test(s) ran: %s)",
+		testRun, maxDepth, strings.Join(shown, ", "))
+}
+
+func countTestOutcomes(inventory map[string][]string) (ran, passedLeaf, skippedLeaf int) {
+	for _, events := range inventory {
+		ranSet := make(map[string]bool)
+		skippedSet := make(map[string]bool)
+		passedSet := make(map[string]bool)
+		hasChild := make(map[string]bool)
+		for _, event := range events {
+			switch {
+			case strings.HasPrefix(event, "run:"):
+				name := strings.TrimPrefix(event, "run:")
+				ranSet[name] = true
+				for idx := strings.LastIndexByte(name, '/'); idx > 0; idx = strings.LastIndexByte(name[:idx], '/') {
+					hasChild[name[:idx]] = true
+				}
+			case strings.HasPrefix(event, "skip:"):
+				skippedSet[strings.TrimPrefix(event, "skip:")] = true
+			case strings.HasPrefix(event, "pass:"):
+				passedSet[strings.TrimPrefix(event, "pass:")] = true
+			}
+		}
+		ran += len(ranSet)
+		for name := range ranSet {
+			if hasChild[name] {
+				continue
+			}
+			if skippedSet[name] {
+				skippedLeaf++
+			} else if passedSet[name] {
+				passedLeaf++
+			}
+		}
+	}
+	return ran, passedLeaf, skippedLeaf
+}
+
+func (s *session) weakenedCheckPreview(previous []target.Replacement, testPkgs []target.Package) *WeakenedCheckPreview {
+	var changedFiles []string
+	for _, f := range previous {
+		changedFiles = append(changedFiles, s.rel(f.Path))
+	}
+	slices.Sort(changedFiles)
+	changedFiles = slices.Compact(changedFiles)
+	var pkgs []string
+	for _, pkg := range testPkgs {
+		if pkg.Path != "" {
+			pkgs = append(pkgs, pkg.Path)
+		}
+	}
+	slices.Sort(pkgs)
+	pkgs = slices.Compact(pkgs)
+	return &WeakenedCheckPreview{
+		ChangedTestFiles: changedFiles,
+		TestPackages:     pkgs,
+		Note:             fmt.Sprintf("test files changed since %s; analysis will also check unchanged code for weakened tests", s.cfg.Since),
+	}
+}
+
+func defaultWorkspacePatterns(ctx context.Context, dir string, env goEnvironment) []string {
+	if !filepath.IsAbs(env.GOWORK) {
+		return []string{"./..."}
+	}
+	workRoot := filepath.Dir(env.GOWORK)
+	if resolved, err := filepath.EvalSymlinks(workRoot); err == nil {
+		workRoot = resolved
+	}
+	if filepath.Clean(workRoot) != filepath.Clean(dir) {
+		return []string{"./..."}
+	}
+	if filepath.IsAbs(env.GOMOD) && env.GOMOD != os.DevNull {
+		modRoot := filepath.Dir(env.GOMOD)
+		if resolved, err := filepath.EvalSymlinks(modRoot); err == nil {
+			modRoot = resolved
+		}
+		if filepath.Clean(modRoot) == filepath.Clean(dir) {
+			return []string{"./..."}
+		}
+	}
+	patterns := workspaceModulePatterns(ctx, dir)
+	if len(patterns) == 0 {
+		return []string{"./..."}
+	}
+	return patterns
+}
+
+func workspaceModulePatterns(ctx context.Context, dir string) []string {
+	dirs := moduleSearchDirs(ctx, dir)
+	var patterns []string
+	for _, modDir := range dirs {
+		resolved := modDir
+		if r, err := filepath.EvalSymlinks(modDir); err == nil {
+			resolved = r
+		}
+		rel, err := filepath.Rel(dir, resolved)
+		if err != nil {
+			continue
+		}
+		rel = filepath.ToSlash(filepath.Clean(rel))
+		switch {
+		case rel == ".":
+			patterns = append(patterns, "./...")
+		case strings.HasPrefix(rel, "../") || rel == "..":
+			patterns = append(patterns, rel+"/...")
+		default:
+			patterns = append(patterns, "./"+rel+"/...")
+		}
+	}
+	slices.Sort(patterns)
+	return slices.Compact(patterns)
+}
+
+func annotateWorkspaceDiscoverError(ctx context.Context, dir string, env goEnvironment, err error) error {
+	if err == nil || !filepath.IsAbs(env.GOWORK) || !strings.Contains(err.Error(), "go.work") {
+		return err
+	}
+	patterns := workspaceModulePatterns(ctx, dir)
+	if len(patterns) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w\nhint: in this go.work workspace, omit package patterns or pass: %s", err, strings.Join(patterns, " "))
 }
 
 func countRunEvents(inventory map[string][]string) int {
@@ -728,6 +1107,7 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 		for _, file := range pkg.Files {
 			rel := s.rel(file.Path)
 			if s.isExcludedFile(rel) {
+				s.excludedFileCount++
 				continue
 			}
 			s.anchors[rel] = sourceAnchors(file.Data, file.Owners)
@@ -1124,7 +1504,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 		args = append(args, "-failfast")
 	}
 	if s.cfg.TestRun != "" {
-		args = append(args, "-run=" + s.cfg.TestRun)
+		args = append(args, "-run="+s.cfg.TestRun)
 	}
 	if overlay != "" {
 		// The ordinary baseline has already passed vet. A source mutation can
@@ -1387,6 +1767,15 @@ func (s *session) recordFinding(r *Report, f Finding, timedOutKilled bool) {
 }
 
 func (r *Report) add(f Finding, killedFindings bool) {
+	if f.ID != "" {
+		if r.EvaluatedIDs == nil {
+			r.EvaluatedIDs = make(map[string]bool)
+		}
+		r.EvaluatedIDs[f.ID] = true
+		if f.LegacyID != "" {
+			r.EvaluatedIDs[f.LegacyID] = true
+		}
+	}
 	switch f.Status {
 	case "":
 		return

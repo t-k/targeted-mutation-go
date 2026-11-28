@@ -23,15 +23,15 @@ type goEnvironment struct {
 }
 
 type commandResult struct {
-	kind            string
-	detail          string
-	failed          []string
-	tests           []string
-	events          []string
-	inventory       map[string][]string
-	packages        map[string]string
-	diagnostics     []compilerDiagnostic
-	moreDiagnostics bool
+	kind             string
+	detail           string
+	failed           []string
+	tests            []string
+	events           []string
+	inventory        map[string][]string
+	packages         map[string]string
+	diagnostics      []compilerDiagnostic
+	moreDiagnostics  bool
 	failedBuilds     map[string]bool
 	elapsed          time.Duration
 	maxTestElapsed   time.Duration
@@ -255,30 +255,30 @@ func isCrashLine(line string) (string, bool) {
 }
 
 type commandOutput struct {
-	tail            bytes.Buffer
-	line            []byte
-	discardLine     bool
-	failed          []string
-	tests           []string
-	events          []string
-	direct          bool
-	inventory       map[string][]string
-	packages        map[string]string
-	buildFailed     bool
-	timedOut        bool
+	tail             bytes.Buffer
+	line             []byte
+	discardLine      bool
+	failed           []string
+	tests            []string
+	events           []string
+	direct           bool
+	inventory        map[string][]string
+	packages         map[string]string
+	buildFailed      bool
+	timedOut         bool
 	crashed          bool
 	crashReason      string
 	crashedByPkg     map[string]bool
 	crashReasonByPkg map[string]string
-	startedTests    []string
-	startedByPkg    map[string][]string
-	finishedTests   map[string]bool
-	finishedByPkg   map[string]map[string]bool
-	diagnostics     []compilerDiagnostic
-	moreDiagnostics bool
-	failedBuilds    map[string]bool
-	maxTestElapsed  time.Duration
-	hasTestElapsed  bool
+	startedTests     []string
+	startedByPkg     map[string][]string
+	finishedTests    map[string]bool
+	finishedByPkg    map[string]map[string]bool
+	diagnostics      []compilerDiagnostic
+	moreDiagnostics  bool
+	failedBuilds     map[string]bool
+	maxTestElapsed   time.Duration
+	hasTestElapsed   bool
 }
 
 func (o *commandOutput) inflightForPkg(pkg string) []string {

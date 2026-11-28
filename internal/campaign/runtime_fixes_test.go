@@ -86,7 +86,7 @@ func TestOpenCheckpointSymlinkAndIgnoredTrees(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fp1, err := s.campaignFingerprint(ctx, journalPath)
+	fp1, _, err := s.campaignFingerprint(ctx, journalPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestOpenCheckpointSymlinkAndIgnoredTrees(t *testing.T) {
 	fixture(t, dir, ".worktree/w/ignored.go", "package ignored_changed\n")
 	fixture(t, dir, "node_modules/pkg/index.js", "module.exports = 2;\n")
 	fixture(t, dir, "docs.local/log.md", "# updated log\n")
-	fp2, err := s.campaignFingerprint(ctx, journalPath)
+	fp2, _, err := s.campaignFingerprint(ctx, journalPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestOpenCheckpointSymlinkAndIgnoredTrees(t *testing.T) {
 	if err := os.WriteFile(targetFile, []byte("v2"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	fp3, err := s.campaignFingerprint(ctx, journalPath)
+	fp3, _, err := s.campaignFingerprint(ctx, journalPath)
 	if err != nil {
 		t.Fatal(err)
 	}

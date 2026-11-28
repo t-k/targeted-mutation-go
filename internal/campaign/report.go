@@ -5,28 +5,49 @@ type SurvivorBreakdown struct {
 	Suppressed int `json:"suppressed"`
 }
 
+type ShardInfo struct {
+	Index uint64 `json:"index"`
+	Total uint64 `json:"total"`
+}
+
+type WeakenedCheckPreview struct {
+	ChangedTestFiles []string `json:"changed_test_files,omitempty"`
+	TestPackages     []string `json:"test_packages,omitempty"`
+	Note             string   `json:"note,omitempty"`
+}
+
+type WitnessFile struct {
+	File string `json:"file"`
+	Code string `json:"code"`
+}
+
 type Report struct {
-	Schema            int                `json:"schema"`
-	Evaluation        string             `json:"evaluation,omitempty"`
-	MutantsRun        int                `json:"mutants_run"`
-	Survived          int                `json:"survived"`
-	TimedOut          int                `json:"timed_out,omitempty"`
-	SurvivorBreakdown *SurvivorBreakdown `json:"survivor_breakdown,omitempty"`
-	Suppressed        int                `json:"suppressed,omitempty"`
-	Resumed           int                `json:"resumed,omitempty"`
-	Audited           int                `json:"audited,omitempty"`
-	PreviousRuns      int                `json:"previous_test_runs,omitempty"`
-	Sites             int                `json:"sites"`
-	Builds            int                `json:"instrumented_builds"`
-	Replays           int                `json:"mutation_replays"`
-	SourceRuns        int                `json:"source_runs"`
-	Skipped           int                `json:"replays_avoided"`
-	Killed            int                `json:"killed"`
-	Unreached         int                `json:"unreached"`
-	Rejected          int                `json:"non_viable,omitempty"`
-	Incomplete        int                `json:"incomplete"`
-	Findings          []Finding          `json:"findings"`
-	WorkspaceDirs     []string           `json:"-"`
+	Schema            int                   `json:"schema"`
+	Evaluation        string                `json:"evaluation,omitempty"`
+	Shard             *ShardInfo            `json:"shard,omitempty"`
+	MutantsRun        int                   `json:"mutants_run"`
+	Survived          int                   `json:"survived"`
+	TimedOut          int                   `json:"timed_out,omitempty"`
+	SurvivorBreakdown *SurvivorBreakdown    `json:"survivor_breakdown,omitempty"`
+	Suppressed        int                   `json:"suppressed,omitempty"`
+	Resumed           int                   `json:"resumed,omitempty"`
+	Audited           int                   `json:"audited,omitempty"`
+	PreviousRuns      int                   `json:"previous_test_runs,omitempty"`
+	Sites             int                   `json:"sites"`
+	Builds            int                   `json:"instrumented_builds"`
+	Replays           int                   `json:"mutation_replays"`
+	SourceRuns        int                   `json:"source_runs"`
+	Skipped           int                   `json:"replays_avoided"`
+	Killed            int                   `json:"killed"`
+	Unreached         int                   `json:"unreached"`
+	Rejected          int                   `json:"non_viable,omitempty"`
+	Incomplete        int                   `json:"incomplete"`
+	WeakenedCheck     *WeakenedCheckPreview `json:"weakened_check,omitempty"`
+	WitnessFiles      []WitnessFile         `json:"witness_files,omitempty"`
+	Findings          []Finding             `json:"findings"`
+	WorkspaceDirs     []string              `json:"-"`
+	Scoped            bool                  `json:"-"`
+	EvaluatedIDs      map[string]bool       `json:"-"`
 }
 
 func (r *Report) Reconcile() {
@@ -54,6 +75,7 @@ func isGapStatus(status string) bool {
 
 type Finding struct {
 	ID            string         `json:"id,omitempty"`
+	LegacyID      string         `json:"-"`
 	Status        string         `json:"status"`
 	Evidence      string         `json:"evidence,omitempty"`
 	File          string         `json:"file"`

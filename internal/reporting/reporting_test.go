@@ -556,6 +556,59 @@ func TestConcurrentBaselinePublicationsExposeCompleteSnapshots(t *testing.T) {
 	}
 }
 
+func TestBaselineLegacyIDSuppressionAndPartialScopeProtection(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "baseline.json")
+	f1 := campaign.Finding{ID: "canon-1", LegacyID: "legacy-1", Status: "input-gap", File: "rules/a.go", Line: 5, Rule: "boundary", Expression: "x >= 10", Mutation: "x > 10"}
+	f2 := campaign.Finding{ID: "canon-2", Status: "input-gap", File: "rules/b.go", Line: 8, Rule: "boundary", Expression: "y >= 20", Mutation: "y > 20"}
+
+	// Legacy baseline using legacy-1 still suppresses f1 via LegacyID.
+	legacyDoc := `{"schema":1,"ids":[{"id":"legacy-1","file":"a.go","reason":"accepted legacy"},{"id":"canon-2","file":"rules/b.go","reason":"keep out of scope"}]}`
+	if err := os.WriteFile(file, []byte(legacyDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := ReadBaseline(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.Suppresses(f1, func(f campaign.Finding) string { return f.ID }) {
+		t.Fatal("expected LegacyID to suppress finding against older module-local baseline")
+	}
+
+	// Unevaluated (no-sites / no-tests) run must refuse to wipe non-empty baseline.
+	for _, eval := range []string{"no-sites", "no-tests"} {
+		if _, err := WriteBaselineWithOptions(file, campaign.Report{Evaluation: eval}, func(f campaign.Finding) string { return f.ID }, WriteBaselineOptions{Scoped: true}); err == nil {
+			t.Fatalf("expected WriteBaselineWithOptions to refuse overwriting non-empty baseline on %s", eval)
+		}
+	}
+
+	// Scoped run evaluating only f1 (still surviving) upgrades legacy-1 -> canon-1 while preserving canon-2 and both reasons.
+	scopedReport := campaign.Report{
+		Findings:     []campaign.Finding{f1},
+		EvaluatedIDs: map[string]bool{f1.ID: true, f1.LegacyID: true},
+	}
+	res, err := WriteBaselineWithOptions(file, scopedReport, func(f campaign.Finding) string { return f.ID }, WriteBaselineOptions{Scoped: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 2 || res.Preserved != 1 || res.Removed != 1 {
+		t.Fatalf("unexpected scoped write result: %+v", res)
+	}
+	updated, err := ReadBaseline(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated.Suppresses(f1, func(f campaign.Finding) string { return f.ID }) || !updated.Suppresses(f2, func(f campaign.Finding) string { return f.ID }) {
+		t.Fatal("expected both f1 and out-of-scope f2 to remain suppressed after scoped update")
+	}
+	if updated.Reason("canon-1") != "accepted legacy" {
+		t.Fatalf("expected legacy reason preserved under canonical ID, got %q", updated.Reason("canon-1"))
+	}
+	if updated.Reason("canon-2") != "keep out of scope" {
+		t.Fatalf("expected out-of-scope reason preserved, got %q", updated.Reason("canon-2"))
+	}
+}
+
 func splitPICT(row string) (string, string, string) {
 	fields := strings.Fields(row)
 	return fields[0], fields[1], fields[2]

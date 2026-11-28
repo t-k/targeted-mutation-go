@@ -29,23 +29,37 @@ func (s *session) openCheckpoint(ctx context.Context) error {
 	if parent, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
 		path = filepath.Join(parent, filepath.Base(path))
 	}
-	fingerprint, err := s.campaignFingerprint(ctx, path)
+	fingerprint, metadata, err := s.campaignFingerprint(ctx, path)
 	if err != nil {
 		return fmt.Errorf("compute checkpoint fingerprint: %w", err)
 	}
 	if s.cfg.CheckpointReset {
 		var reset bool
-		s.journal, reset, err = checkpoint.OpenOrReset[Finding](path, fingerprint)
+		s.journal, reset, err = checkpoint.OpenOrResetWithMetadata[Finding](path, fingerprint, metadata)
 		if reset && s.cfg.Warn != nil {
 			fmt.Fprintf(s.cfg.Warn, "warning: checkpoint fingerprint mismatch for %s; resetting checkpoint\n", path)
 		}
 		return err
 	}
-	s.journal, err = checkpoint.Open[Finding](path, fingerprint)
+	s.journal, err = checkpoint.OpenWithMetadata[Finding](path, fingerprint, metadata)
 	return err
 }
 
-func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (string, error) {
+func canonicalCheckpointPath(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	path, err := filepath.Abs(raw)
+	if err != nil {
+		return ""
+	}
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		path = filepath.Join(parent, filepath.Base(path))
+	}
+	return filepath.Clean(path)
+}
+
+func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (string, map[string]string, error) {
 	state := sha256.New()
 	cfg := s.cfg
 	cfg.Checkpoint = ""
@@ -53,15 +67,51 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	cfg.KillGrace = 0
 	cfg.KillGraceExplicit = false
 	cfg.InfraRetries = 0
+	cfg.Jobs = 0
+	cfg.KilledFindings = false
+	cfg.ShowUnreached = false
+	cfg.WitnessPackage = ""
+	cfg.VerifyWitnesses = false
+	cfg.SuggestAssertions = false
+	cfg.Audit = 0
+	cfg.RequireTests = false
+	cfg.RequireReached = false
+	cfg.ExcludeCheckpointPaths = nil
 	env := cleanEnv()
 	slices.Sort(env)
-	writeHash(state, stableHash("tmt-go-checkpoint-v2", cfg, s.env, env))
+	writeHash(state, stableHash("tmt-go-checkpoint-v3", cfg, s.env, env))
+	metadata := map[string]string{
+		"dir":              cfg.Dir,
+		"patterns":         strings.Join(cfg.Patterns, ","),
+		"test_packages":    strings.Join(cfg.TestPatterns, ","),
+		"lines":            strings.Join(cfg.Lines, ","),
+		"test":             fmt.Sprintf("%q", cfg.TestRun),
+		"since":            fmt.Sprintf("%q", cfg.Since),
+		"comparison":       cfg.Comparison,
+		"tags":             fmt.Sprintf("%q", cfg.Tags),
+		"timeout":          cfg.Timeout.String(),
+		"timeout_recheck":  cfg.TimeoutRecheck,
+		"build_timeout":    cfg.BuildTimeout.String(),
+		"network":          cfg.Network,
+		"full":             fmt.Sprintf("%t", cfg.Full),
+		"source_only":      fmt.Sprintf("%t", cfg.SourceOnly),
+		"conventional":     fmt.Sprintf("%t", cfg.Conventional),
+		"verify_survivors": fmt.Sprintf("%t", cfg.VerifySurvivors),
+		"undo_changes":     fmt.Sprintf("%t", cfg.UndoChanges),
+		"shard":            fmt.Sprintf("%q", cfg.Shard),
+		"exclude_rules":    strings.Join(cfg.ExcludeRules, ","),
+		"exclude_files":    strings.Join(cfg.ExcludeFiles, ","),
+		"go_version":       s.env.GOVERSION,
+		"env_hash":         stableHash(env),
+	}
 	if cfg.Since != "" {
 		revision, err := git(ctx, cfg.Dir, "rev-parse", "--verify", "--end-of-options", cfg.Since+"^{commit}")
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
+		rev := strings.TrimSpace(string(revision))
 		writeHash(state, string(revision))
+		metadata["since_commit"] = rev
 	}
 	workspace := cfg.Dir
 	if filepath.IsAbs(s.env.GOWORK) {
@@ -73,19 +123,39 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	if resolved, err := filepath.EvalSymlinks(workspace); err == nil {
 		realWorkspace = resolved
 	}
+	journalClean := filepath.Clean(journalPath)
+	excludedFixtures := map[string]bool{journalClean: true}
+	for _, raw := range s.cfg.ExcludeCheckpointPaths {
+		if p := canonicalCheckpointPath(raw); p != "" {
+			excludedFixtures[p] = true
+		}
+	}
 	seen := make(map[string]bool)
 	rootSeen := make(map[string]bool)
+	filesState := sha256.New()
 	var addFile func(string) error
+	var addFixtureFile func(string) error
 	var addTree func(string) error
 	addFile = func(path string) error {
-		if seen[path] || path == journalPath {
+		clean := filepath.Clean(path)
+		if seen[clean] || clean == journalClean {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		seen[path] = true
-		return hashFile(state, path, realWorkspace, addTree)
+		seen[clean] = true
+		return hashFile(filesState, path, realWorkspace, addTree)
+	}
+	addFixtureFile = func(path string) error {
+		clean := filepath.Clean(path)
+		if excludedFixtures[clean] {
+			return nil
+		}
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil && excludedFixtures[filepath.Clean(resolved)] {
+			return nil
+		}
+		return addFile(path)
 	}
 	addTree = func(root string) error {
 		canonical := filepath.Clean(root)
@@ -96,29 +166,36 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 			return nil
 		}
 		rootSeen[canonical] = true
-		return hashTree(ctx, canonical, addFile)
+		return hashTree(ctx, canonical, addFixtureFile)
 	}
 	tool, err := os.Executable()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if err := addFile(tool); err != nil {
-		return "", err
+	toolState := sha256.New()
+	if err := hashFile(toolState, tool, realWorkspace, addTree); err != nil {
+		return "", nil, err
 	}
+	toolSum := hex.EncodeToString(toolState.Sum(nil))
+	writeHash(state, toolSum)
+	metadata["tool_hash"] = toolSum[:16]
 	if filepath.IsAbs(s.env.GOWORK) {
 		if err := addFile(s.env.GOWORK); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	if filepath.IsAbs(s.env.GOMOD) && s.env.GOMOD != os.DevNull {
 		if err := addFile(s.env.GOMOD); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
-	if err := s.fingerprintDependencies(ctx, addFile, addTree); err != nil {
-		return "", err
+	if err := s.fingerprintDependencies(ctx, journalClean, excludedFixtures, rootSeen, addFile); err != nil {
+		return "", nil, err
 	}
-	return hex.EncodeToString(state.Sum(nil)), nil
+	filesSum := hex.EncodeToString(filesState.Sum(nil))
+	writeHash(state, filesSum)
+	metadata["files_hash"] = filesSum[:16]
+	return hex.EncodeToString(state.Sum(nil)), metadata, nil
 }
 
 func isIgnoredCheckpointDir(name string) bool {
@@ -225,7 +302,7 @@ func hashFixtureSubdir(ctx context.Context, dir string, addFile, addTree func(st
 	return nil
 }
 
-func (s *session) fingerprintDependencies(ctx context.Context, addFile, addTree func(string) error) error {
+func (s *session) fingerprintDependencies(ctx context.Context, journalClean string, excludedFixtures, rootSeen map[string]bool, addFile func(string) error) error {
 	args := append([]string{"list", "-deps", "-test", "-json"}, s.buildFlags()...)
 	args = append(args, append(slices.Clone(s.cfg.Patterns), s.testPatterns()...)...)
 	cmd := exec.CommandContext(ctx, "go", args...)
@@ -273,14 +350,45 @@ func (s *session) fingerprintDependencies(ctx context.Context, addFile, addTree 
 			files = append(files, filepath.Clean(file))
 		}
 	}
+	var collected []string
+	collectFile := func(path string) error {
+		clean := filepath.Clean(path)
+		if clean == journalClean {
+			return nil
+		}
+		collected = append(collected, clean)
+		return nil
+	}
+	collectFixtureFile := func(path string) error {
+		clean := filepath.Clean(path)
+		if excludedFixtures[clean] {
+			return nil
+		}
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil && excludedFixtures[filepath.Clean(resolved)] {
+			return nil
+		}
+		return collectFile(path)
+	}
+	collectTree := func(root string) error {
+		canonical := filepath.Clean(root)
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			canonical = resolved
+		}
+		if rootSeen[canonical] {
+			return nil
+		}
+		rootSeen[canonical] = true
+		return hashTree(ctx, canonical, collectFixtureFile)
+	}
 	slices.Sort(localPkgDirs)
 	for _, dir := range slices.Compact(localPkgDirs) {
-		if err := hashPackageDirFixtures(ctx, dir, addFile, addTree); err != nil {
+		if err := hashPackageDirFixtures(ctx, dir, collectFixtureFile, collectTree); err != nil {
 			return err
 		}
 	}
-	slices.Sort(files)
-	for _, path := range slices.Compact(files) {
+	collected = append(collected, files...)
+	slices.Sort(collected)
+	for _, path := range slices.Compact(collected) {
 		if err := addFile(path); err != nil {
 			return err
 		}
@@ -407,6 +515,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 	}
 	key := stableHash(f.ID, s.baselineKey, trace)
 	if saved, ok := s.journal.Get(key); ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout" {
+		saved.LegacyID = f.LegacyID
 		return sourceResult{jobResult: jobResult{finding: saved}, resumed: true}
 	}
 	result := run()

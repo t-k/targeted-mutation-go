@@ -30,6 +30,7 @@ type BaselineEntry struct {
 type Baseline struct {
 	ids     map[string]struct{}
 	reasons map[string]string
+	entries map[string]BaselineEntry
 }
 
 type baselineDocument struct {
@@ -37,13 +38,32 @@ type baselineDocument struct {
 	IDs    []BaselineEntry `json:"ids"`
 }
 
+// WriteBaselineOptions controls how WriteBaselineWithOptions updates an existing file.
+type WriteBaselineOptions struct {
+	Scoped bool
+}
+
+// WriteBaselineResult summarizes the baseline snapshot written to disk.
+type WriteBaselineResult struct {
+	Count     int
+	Preserved int
+	Removed   int
+}
+
 // Suppresses reports whether a known gap may be hidden without hiding errors.
 func (b Baseline) Suppresses(finding campaign.Finding, id func(campaign.Finding) string) bool {
 	if !IsGap(finding.Status) {
 		return false
 	}
-	_, known := b.ids[findingID(finding, id)]
-	return known
+	if _, known := b.ids[findingID(finding, id)]; known {
+		return true
+	}
+	if finding.LegacyID != "" {
+		if _, known := b.ids[finding.LegacyID]; known {
+			return true
+		}
+	}
+	return false
 }
 
 // Reason returns the recorded reason for a baseline ID, if any.
@@ -79,6 +99,7 @@ func ReadBaseline(path string) (Baseline, error) {
 	known := Baseline{
 		ids:     make(map[string]struct{}, len(raw.IDs)),
 		reasons: make(map[string]string),
+		entries: make(map[string]BaselineEntry, len(raw.IDs)),
 	}
 	for _, elem := range raw.IDs {
 		trimmed := bytes.TrimSpace(elem)
@@ -95,6 +116,9 @@ func ReadBaseline(path string) (Baseline, error) {
 				return Baseline{}, fmt.Errorf("baseline %q contains an empty ID", path)
 			}
 			known.ids[id] = struct{}{}
+			if _, exists := known.entries[id]; !exists {
+				known.entries[id] = BaselineEntry{ID: id}
+			}
 		case '{':
 			var entry BaselineEntry
 			entryDec := json.NewDecoder(bytes.NewReader(trimmed))
@@ -109,6 +133,7 @@ func ReadBaseline(path string) (Baseline, error) {
 			if entry.Reason != "" {
 				known.reasons[entry.ID] = entry.Reason
 			}
+			known.entries[entry.ID] = entry
 		default:
 			return Baseline{}, fmt.Errorf("baseline %q: unsupported ids element %s", path, string(trimmed))
 		}
@@ -125,23 +150,51 @@ func WriteBaseline(path string, report campaign.Report, id func(campaign.Finding
 // WriteBaselineCount saves one complete set of known gaps in stable ID order,
 // preserving existing reasons from path when present, and returns the number of unique IDs written.
 func WriteBaselineCount(path string, report campaign.Report, id func(campaign.Finding) string) (int, error) {
-	var existingReasons map[string]string
-	if prev, err := ReadBaseline(path); err == nil {
-		existingReasons = prev.reasons
+	res, err := WriteBaselineWithOptions(path, report, id, WriteBaselineOptions{})
+	return res.Count, err
+}
+
+// WriteBaselineWithOptions saves known gaps in stable ID order. When writing over
+// an existing non-empty baseline, it refuses to wipe entries from an unevaluated
+// (no-sites / no-tests) run, and in Scoped mode preserves out-of-scope entries
+// (along with their human reasons) that were not evaluated in this run.
+func WriteBaselineWithOptions(path string, report campaign.Report, id func(campaign.Finding) string, opts WriteBaselineOptions) (WriteBaselineResult, error) {
+	var prev Baseline
+	var hasPrev bool
+	if loaded, err := ReadBaseline(path); err == nil {
+		prev = loaded
+		hasPrev = true
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return 0, fmt.Errorf("read existing baseline before rewrite: %w", err)
+		return WriteBaselineResult{}, fmt.Errorf("read existing baseline before rewrite: %w", err)
+	}
+	if hasPrev && len(prev.ids) > 0 && (report.Evaluation == "no-sites" || report.Evaluation == "no-tests") {
+		return WriteBaselineResult{}, fmt.Errorf("refusing to overwrite existing baseline %q (%d entries) from an unevaluated (%s) run",
+			path, len(prev.ids), report.Evaluation)
 	}
 	byID := make(map[string]BaselineEntry)
+	preserved := 0
+	if hasPrev && opts.Scoped {
+		for prevID, entry := range prev.entries {
+			if !report.EvaluatedIDs[prevID] {
+				byID[prevID] = entry
+				preserved++
+			}
+		}
+	}
 	for _, finding := range report.Findings {
 		if !IsGap(finding.Status) {
 			continue
 		}
 		stableID := findingID(finding, id)
 		if strings.TrimSpace(stableID) == "" {
-			return 0, fmt.Errorf("baseline %q: gap at %s:%d has no stable ID", path, finding.File, finding.Line)
+			return WriteBaselineResult{}, fmt.Errorf("baseline %q: gap at %s:%d has no stable ID", path, finding.File, finding.Line)
 		}
 		if _, exists := byID[stableID]; exists {
 			continue
+		}
+		reason := prev.reasons[stableID]
+		if reason == "" && finding.LegacyID != "" {
+			reason = prev.reasons[finding.LegacyID]
 		}
 		byID[stableID] = BaselineEntry{
 			ID:         stableID,
@@ -149,7 +202,15 @@ func WriteBaselineCount(path string, report campaign.Report, id func(campaign.Fi
 			Rule:       finding.Rule,
 			Expression: finding.Expression,
 			Mutation:   finding.Mutation,
-			Reason:     existingReasons[stableID],
+			Reason:     reason,
+		}
+	}
+	removed := 0
+	if hasPrev {
+		for prevID := range prev.ids {
+			if _, kept := byID[prevID]; !kept {
+				removed++
+			}
 		}
 	}
 	document := baselineDocument{
@@ -163,9 +224,9 @@ func WriteBaselineCount(path string, report campaign.Report, id func(campaign.Fi
 		return strings.Compare(a.ID, b.ID)
 	})
 	if err := publishBaseline(path, document); err != nil {
-		return 0, err
+		return WriteBaselineResult{}, err
 	}
-	return len(document.IDs), nil
+	return WriteBaselineResult{Count: len(document.IDs), Preserved: preserved, Removed: removed}, nil
 }
 
 func publishBaseline(path string, document baselineDocument) error {

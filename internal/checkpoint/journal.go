@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"unicode/utf8"
 )
@@ -30,8 +32,9 @@ var (
 )
 
 type header struct {
-	Version     int    `json:"version"`
-	Fingerprint string `json:"fingerprint"`
+	Version     int               `json:"version"`
+	Fingerprint string            `json:"fingerprint"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
 }
 
 type record struct {
@@ -53,6 +56,12 @@ type Journal[T any] struct {
 // A result without a final newline is discarded after the complete history is
 // validated. The parent directory must already exist.
 func Open[T any](path, fingerprint string) (*Journal[T], error) {
+	return OpenWithMetadata[T](path, fingerprint, nil)
+}
+
+// OpenWithMetadata behaves like Open and stores optional human-readable metadata
+// in the header so fingerprint mismatches can report which inputs changed.
+func OpenWithMetadata[T any](path, fingerprint string, metadata map[string]string) (*Journal[T], error) {
 	if !validText(fingerprint) {
 		return nil, errors.New("checkpoint fingerprint must be nonempty UTF-8 of at most 4096 bytes")
 	}
@@ -61,7 +70,7 @@ func Open[T any](path, fingerprint string) (*Journal[T], error) {
 		return nil, err
 	}
 	journal := &Journal[T]{file: file, results: make(map[string]json.RawMessage)}
-	if err := journal.restore(fingerprint); err != nil {
+	if err := journal.restore(fingerprint, metadata); err != nil {
 		_ = file.Close()
 		return nil, fmt.Errorf("checkpoint %s: %w", path, err)
 	}
@@ -72,6 +81,11 @@ func Open[T any](path, fingerprint string) (*Journal[T], error) {
 // fingerprint does not match, it truncates and reinitializes the journal under the
 // same lock, returning reset=true.
 func OpenOrReset[T any](path, fingerprint string) (*Journal[T], bool, error) {
+	return OpenOrResetWithMetadata[T](path, fingerprint, nil)
+}
+
+// OpenOrResetWithMetadata behaves like OpenOrReset and records header metadata.
+func OpenOrResetWithMetadata[T any](path, fingerprint string, metadata map[string]string) (*Journal[T], bool, error) {
 	if !validText(fingerprint) {
 		return nil, false, errors.New("checkpoint fingerprint must be nonempty UTF-8 of at most 4096 bytes")
 	}
@@ -80,7 +94,7 @@ func OpenOrReset[T any](path, fingerprint string) (*Journal[T], bool, error) {
 		return nil, false, err
 	}
 	journal := &Journal[T]{file: file, results: make(map[string]json.RawMessage)}
-	if err := journal.restore(fingerprint); err != nil {
+	if err := journal.restore(fingerprint, metadata); err != nil {
 		if !errors.Is(err, ErrFingerprint) {
 			_ = file.Close()
 			return nil, false, fmt.Errorf("checkpoint %s: %w", path, err)
@@ -94,7 +108,7 @@ func OpenOrReset[T any](path, fingerprint string) (*Journal[T], bool, error) {
 			return nil, false, fmt.Errorf("checkpoint %s: %w", path, err)
 		}
 		journal = &Journal[T]{file: file, results: make(map[string]json.RawMessage)}
-		if err := journal.restore(fingerprint); err != nil {
+		if err := journal.restore(fingerprint, metadata); err != nil {
 			_ = file.Close()
 			return nil, false, fmt.Errorf("checkpoint %s: %w", path, err)
 		}
@@ -103,7 +117,7 @@ func OpenOrReset[T any](path, fingerprint string) (*Journal[T], bool, error) {
 	return journal, false, nil
 }
 
-func (j *Journal[T]) restore(fingerprint string) error {
+func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) error {
 	info, err := j.file.Stat()
 	if err != nil {
 		return err
@@ -112,7 +126,7 @@ func (j *Journal[T]) restore(fingerprint string) error {
 		return fmt.Errorf("%w: file exceeds %d bytes", ErrCorrupt, maxFileSize)
 	}
 	if info.Size() == 0 {
-		data, err := json.Marshal(header{Version: version, Fingerprint: fingerprint})
+		data, err := json.Marshal(header{Version: version, Fingerprint: fingerprint, Metadata: metadata})
 		if err != nil {
 			return err
 		}
@@ -132,6 +146,9 @@ func (j *Journal[T]) restore(fingerprint string) error {
 		return fmt.Errorf("%w: malformed or unsupported header", ErrCorrupt)
 	}
 	if h.Fingerprint != fingerprint {
+		if diff := diffMetadata(h.Metadata, metadata); diff != "" {
+			return fmt.Errorf("%w (%s)", ErrFingerprint, diff)
+		}
 		return ErrFingerprint
 	}
 	j.size = int64(len(first))
@@ -175,6 +192,40 @@ func (j *Journal[T]) restore(fingerprint string) error {
 
 func validText(value string) bool {
 	return len(value) > 0 && len(value) <= maxTextSize && utf8.ValidString(value)
+}
+
+func diffMetadata(prev, curr map[string]string) string {
+	if len(prev) == 0 || len(curr) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(prev)+len(curr))
+	seen := make(map[string]bool, len(prev)+len(curr))
+	for k := range prev {
+		seen[k] = true
+		keys = append(keys, k)
+	}
+	for k := range curr {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	var diffs []string
+	for _, k := range keys {
+		pv, cv := prev[k], curr[k]
+		if pv == cv {
+			continue
+		}
+		if strings.HasSuffix(k, "_hash") {
+			diffs = append(diffs, strings.TrimSuffix(k, "_hash")+" changed")
+		} else {
+			diffs = append(diffs, fmt.Sprintf("%s: %s -> %s", k, pv, cv))
+		}
+	}
+	if len(diffs) == 0 {
+		return ""
+	}
+	return "changed: " + strings.Join(diffs, ", ")
 }
 
 func decode(data []byte, destination any) error {

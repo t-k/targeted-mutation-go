@@ -238,6 +238,36 @@ func TestCloseRacingWithWritersPreservesEveryAcknowledgement(t *testing.T) {
 	}
 }
 
+func TestOpenWithMetadataReportsMismatchDiff(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.jsonl")
+	j, err := OpenWithMetadata[int](path, "fp-1", map[string]string{
+		"test":       `""`,
+		"files_hash": "aaa111",
+		"network":    "inherit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = OpenWithMetadata[int](path, "fp-2", map[string]string{
+		"test":       `"^TestA$"`,
+		"files_hash": "bbb222",
+		"network":    "inherit",
+	})
+	if !errors.Is(err, ErrFingerprint) {
+		t.Fatalf("expected ErrFingerprint, got %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, `test: "" -> "^TestA$"`) || !strings.Contains(msg, "files changed") {
+		t.Fatalf("expected actionable diff in fingerprint error, got %q", msg)
+	}
+	if strings.Contains(msg, "network") {
+		t.Fatalf("unchanged metadata key should not appear in diff: %q", msg)
+	}
+}
+
 func TestLockChild(t *testing.T) {
 	path := os.Getenv("TMT_JOURNAL_TEST_FILE")
 	if path == "" {
