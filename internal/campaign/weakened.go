@@ -98,7 +98,7 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 	}
 	defer os.RemoveAll(dir)
 	prior := *s
-	prior.scratch, prior.consumers, prior.testOverlays, prior.journal = dir, nil, files, nil
+	prior.scratch, prior.consumers, prior.testOverlays, prior.journal, prior.coverage = dir, nil, files, nil, coverageIndex{}
 	baselineOverlay, err := makeOverlay(dir, files)
 	if err != nil {
 		return err

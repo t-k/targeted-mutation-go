@@ -490,6 +490,13 @@ func TestReadBaselineRejectsInvalidSnapshots(t *testing.T) {
 	if err := WriteBaseline(file, campaign.Report{Findings: []campaign.Finding{{Status: "input-gap", Expression: ""}}}, expressionID); err == nil {
 		t.Error("expected WriteBaseline with empty stable ID to fail")
 	}
+	corrupt := filepath.Join(t.TempDir(), "corrupt.json")
+	if err := os.WriteFile(corrupt, []byte(`{broken`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteBaseline(corrupt, campaign.Report{Findings: []campaign.Finding{{Status: "input-gap", Expression: "a"}}}, expressionID); err == nil {
+		t.Error("expected WriteBaseline to reject corrupt existing baseline instead of wiping reasons")
+	}
 }
 
 func TestWriteBaselinePrePublishFailureLeavesOldSnapshot(t *testing.T) {

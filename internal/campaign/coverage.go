@@ -14,8 +14,9 @@ import (
 )
 
 type coverBlock struct {
-	startLine, endLine int
-	count              int
+	startLine, startCol int
+	endLine, endCol     int
+	count               int
 }
 
 type coverageIndex struct {
@@ -60,32 +61,42 @@ func parseCoverProfile(path string) coverageIndex {
 		if !ok {
 			continue
 		}
-		startLineStr, _, ok := strings.Cut(startSpec, ".")
+		startLineStr, startColStr, ok := strings.Cut(startSpec, ".")
 		if !ok {
 			continue
 		}
-		endLineStr, _, ok := strings.Cut(endSpec, ".")
+		endLineStr, endColStr, ok := strings.Cut(endSpec, ".")
 		if !ok {
 			continue
 		}
 		startLine, err1 := strconv.Atoi(startLineStr)
-		endLine, err2 := strconv.Atoi(endLineStr)
-		if err1 != nil || err2 != nil || startLine <= 0 || endLine < startLine {
+		startCol, err2 := strconv.Atoi(startColStr)
+		endLine, err3 := strconv.Atoi(endLineStr)
+		endCol, err4 := strconv.Atoi(endColStr)
+		if err1 != nil || err2 != nil || err3 != nil || err4 != nil || startLine <= 0 || endLine < startLine {
 			continue
 		}
 		idx.blocks[fileKey] = append(idx.blocks[fileKey], coverBlock{
 			startLine: startLine,
+			startCol:  startCol,
 			endLine:   endLine,
+			endCol:    endCol,
 			count:     count,
 		})
 	}
 	return idx
 }
 
-// isUncovered reports true only when at least one coverprofile block overlaps
-// [startLine, endLine] and every overlapping block has count == 0.
-func (c coverageIndex) isUncovered(pkgPath, filePath string, startLine, endLine int) bool {
-	if len(c.blocks) == 0 || pkgPath == "" || filePath == "" || startLine <= 0 {
+func posAtOrAfter(line, col, refLine, refCol int) bool {
+	return line > refLine || (line == refLine && col >= refCol)
+}
+
+// isUncovered reports true only when an uncovered coverprofile block (count == 0)
+// strictly encloses the edit's start position (line:col) and endLine, and no
+// overlapping block on those lines was executed (count > 0). This avoids pruning
+// control-flow headers such as switch case labels that precede the block's startCol.
+func (c coverageIndex) isUncovered(pkgPath, filePath string, startLine, startCol, endLine int) bool {
+	if len(c.blocks) == 0 || pkgPath == "" || filePath == "" || startLine <= 0 || startCol <= 0 {
 		return false
 	}
 	if endLine < startLine {
@@ -96,16 +107,20 @@ func (c coverageIndex) isUncovered(pkgPath, filePath string, startLine, endLine 
 	if len(blocks) == 0 {
 		return false
 	}
-	matched := false
+	enclosed := false
 	for _, b := range blocks {
-		if b.startLine <= endLine && startLine <= b.endLine {
-			matched = true
-			if b.count > 0 {
-				return false
-			}
+		overlaps := b.startLine <= endLine && startLine <= b.endLine
+		if !overlaps {
+			continue
+		}
+		if b.count > 0 {
+			return false
+		}
+		if posAtOrAfter(startLine, startCol, b.startLine, b.startCol) && endLine <= b.endLine {
+			enclosed = true
 		}
 	}
-	return matched
+	return enclosed
 }
 
 // resolveTestPackageDeps maps each target package path to the set of test packages

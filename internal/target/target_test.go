@@ -833,9 +833,9 @@ func Run(name string) error {
 			t.Errorf("expected %s to have Category=messages, got %q", msg, got[msg])
 		}
 	}
-	for _, domain := range []string{`"urn:problem:invalid"`, `"admin"`} {
+	for _, domain := range []string{`"urn:problem:invalid"`, `"admin"`, `"name"`} {
 		if got[domain] != "" {
-			t.Errorf("expected domain literal %s to have empty Category, got %q", domain, got[domain])
+			t.Errorf("expected domain/attribute literal %s to have empty Category, got %q", domain, got[domain])
 		}
 	}
 }

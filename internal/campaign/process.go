@@ -40,6 +40,7 @@ type commandResult struct {
 	testTimedOut     bool
 	crashed          bool
 	crashReason      string
+	preTestFailed    bool
 }
 
 func environment(ctx context.Context, dir string) (goEnvironment, error) {
@@ -150,24 +151,25 @@ func runCommandGrace(ctx context.Context, limit, grace time.Duration, dir string
 	start := time.Now()
 	err := cmd.Run()
 	elapsed := time.Since(start)
-	if ctx.Err() != nil {
-		// cmd.Cancel already sent SIGTERM and waited up to WaitDelay; reap any stragglers.
+	runCtxErr := ctx.Err()
+	if runCtxErr != nil {
+		// cmd.Cancel already sent SIGTERM and waited up to grace; reap any stragglers.
 		cleanupProcessGrace(cmd, 0)
 	} else {
 		cleanupProcessGrace(cmd, grace)
 	}
-	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+	if errors.Is(err, exec.ErrWaitDelay) && runCtxErr == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
 		err = nil
 	}
 	output.finish()
-	deadlineExceeded := ctx.Err() == context.DeadlineExceeded
+	deadlineExceeded := runCtxErr == context.DeadlineExceeded
 	testTimedOut := output.timedOut && !output.buildFailed
 	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
 		diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut}
 	switch {
 	case deadlineExceeded:
 		result.kind = "timeout"
-	case ctx.Err() != nil:
+	case runCtxErr != nil:
 		result.kind = "cancelled"
 	case err == nil && !output.buildFailed:
 		result.kind = "passed"
@@ -179,13 +181,14 @@ func runCommandGrace(ctx context.Context, limit, grace time.Duration, dir string
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && len(output.failed) != 0 {
 			result.kind = "failed"
-		} else if errors.As(err, &exit) && len(output.startedTests) != 0 && (output.crashed || hasFailedPackage(output.packages)) {
+		} else if errors.As(err, &exit) && output.isCrashAfterTestStart() {
 			result.kind = "failed"
 			result.crashed = true
 			result.crashReason = output.crashReason
 			result.failed = output.inflightTests()
 		} else {
 			result.kind = "error"
+			result.preTestFailed = output.hasPreTestPackageFailure() || (len(output.startedTests) == 0)
 		}
 		if err != nil && result.detail == "" {
 			result.detail = err.Error()
@@ -194,9 +197,35 @@ func runCommandGrace(ctx context.Context, limit, grace time.Duration, dir string
 	return result
 }
 
-func hasFailedPackage(packages map[string]string) bool {
-	for _, state := range packages {
-		if state == "fail" {
+func (o *commandOutput) isCrashAfterTestStart() bool {
+	if o.direct {
+		return len(o.startedTests) != 0 && o.crashed
+	}
+	if o.hasPreTestPackageFailure() {
+		return false
+	}
+	hasFailedPkg := false
+	for pkg, state := range o.packages {
+		if state != "fail" {
+			continue
+		}
+		hasFailedPkg = true
+		if len(o.startedByPkg[pkg]) == 0 {
+			return false
+		}
+		if o.crashedByPkg[pkg] || len(o.inflightForPkg(pkg)) > 0 {
+			return true
+		}
+	}
+	if !hasFailedPkg {
+		return len(o.startedTests) != 0 && o.crashed
+	}
+	return false
+}
+
+func (o *commandOutput) hasPreTestPackageFailure() bool {
+	for pkg, state := range o.packages {
+		if state == "fail" && len(o.startedByPkg[pkg]) == 0 {
 			return true
 		}
 	}
@@ -230,8 +259,11 @@ type commandOutput struct {
 	timedOut        bool
 	crashed         bool
 	crashReason     string
+	crashedByPkg    map[string]bool
 	startedTests    []string
+	startedByPkg    map[string][]string
 	finishedTests   map[string]bool
+	finishedByPkg   map[string]map[string]bool
 	diagnostics     []compilerDiagnostic
 	moreDiagnostics bool
 	failedBuilds    map[string]bool
@@ -239,7 +271,34 @@ type commandOutput struct {
 	hasTestElapsed  bool
 }
 
+func (o *commandOutput) inflightForPkg(pkg string) []string {
+	var tests []string
+	fin := o.finishedByPkg[pkg]
+	for _, name := range o.startedByPkg[pkg] {
+		if !fin[name] && !slices.Contains(tests, name) {
+			tests = append(tests, name)
+		}
+	}
+	return tests
+}
+
 func (o *commandOutput) inflightTests() []string {
+	if !o.direct && len(o.startedByPkg) > 0 {
+		var tests []string
+		for pkg, state := range o.packages {
+			if state != "fail" {
+				continue
+			}
+			for _, name := range o.inflightForPkg(pkg) {
+				if !slices.Contains(tests, name) {
+					tests = append(tests, name)
+				}
+			}
+		}
+		if len(tests) > 0 {
+			return tests
+		}
+	}
 	var tests []string
 	for _, name := range o.startedTests {
 		if !o.finishedTests[name] && !slices.Contains(tests, name) {
@@ -249,20 +308,34 @@ func (o *commandOutput) inflightTests() []string {
 	return tests
 }
 
-func (o *commandOutput) markFinished(test string) {
+func (o *commandOutput) markFinished(pkg, test string) {
 	if o.finishedTests == nil {
 		o.finishedTests = make(map[string]bool)
 	}
 	o.finishedTests[test] = true
+	if pkg != "" {
+		if o.finishedByPkg == nil {
+			o.finishedByPkg = make(map[string]map[string]bool)
+		}
+		if o.finishedByPkg[pkg] == nil {
+			o.finishedByPkg[pkg] = make(map[string]bool)
+		}
+		o.finishedByPkg[pkg][test] = true
+	}
 }
 
-func (o *commandOutput) noteCrash(text string) {
-	if o.crashed {
-		return
-	}
+func (o *commandOutput) noteCrash(pkg, text string) {
 	if reason, ok := isCrashLine(text); ok {
-		o.crashed = true
-		o.crashReason = reason
+		if !o.crashed {
+			o.crashed = true
+			o.crashReason = reason
+		}
+		if pkg != "" {
+			if o.crashedByPkg == nil {
+				o.crashedByPkg = make(map[string]bool)
+			}
+			o.crashedByPkg[pkg] = true
+		}
 	}
 }
 
@@ -313,7 +386,7 @@ func (o *commandOutput) finish() {
 		return
 	}
 	if line[0] != '{' {
-		o.noteCrash(line)
+		o.noteCrash("", line)
 		return
 	}
 	var event struct {
@@ -367,8 +440,14 @@ func (o *commandOutput) finish() {
 			o.inventory[event.Package] = append(o.inventory[event.Package], event.Action+":"+event.Test)
 			if event.Action == "run" {
 				o.startedTests = append(o.startedTests, event.Test)
+				if event.Package != "" {
+					if o.startedByPkg == nil {
+						o.startedByPkg = make(map[string][]string)
+					}
+					o.startedByPkg[event.Package] = append(o.startedByPkg[event.Package], event.Test)
+				}
 			} else {
-				o.markFinished(event.Test)
+				o.markFinished(event.Package, event.Test)
 			}
 			if event.Action == "fail" {
 				o.failed = append(o.failed, event.Test)
@@ -378,7 +457,7 @@ func (o *commandOutput) finish() {
 	if strings.HasPrefix(event.Output, "panic: test timed out after ") {
 		o.timedOut = true
 	} else if event.Output != "" {
-		o.noteCrash(event.Output)
+		o.noteCrash(event.Package, event.Output)
 	}
 }
 
@@ -387,7 +466,7 @@ func (o *commandOutput) recordBinary(line string) {
 		o.timedOut = true
 		return
 	}
-	o.noteCrash(line)
+	o.noteCrash("", line)
 	_, framed, ok := strings.Cut(line, "\x16")
 	if !ok {
 		return
@@ -406,7 +485,7 @@ func (o *commandOutput) recordBinary(line string) {
 			continue
 		}
 		test, _, _ = strings.Cut(test, " ")
-		o.markFinished(test)
+		o.markFinished("", test)
 		o.events = append(o.events, strings.ToLower(status)+":"+test)
 		if status == "FAIL" {
 			o.failed = append(o.failed, test)

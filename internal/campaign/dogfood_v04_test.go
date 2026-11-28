@@ -444,3 +444,85 @@ func TestOk(t *testing.T) {
 		t.Fatalf("expected dirty working-tree warning mentioning rapid.fail, got %q", warn.String())
 	}
 }
+
+func TestDogfoodSwitchCaseNotFalselyPrunedByCoverage(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/swcase\n\ngo 1.26.0\n")
+	fixture(t, dir, "sw.go", `package swcase
+func Pick(n int) int {
+	switch n {
+	case 1:
+		return 10
+	default:
+		return 20
+	}
+}
+`)
+	fixture(t, dir, "sw_test.go", `package swcase
+import "testing"
+func TestPick(t *testing.T) {
+	if Pick(2) != 20 {
+		t.Fatal("want 20")
+	}
+}
+`)
+	report, err := Run(t.Context(), Config{
+		Dir:            dir,
+		Patterns:       []string{"."},
+		Full:           true,
+		Lines:          []string{"sw.go:4"},
+		KilledFindings: true,
+		Jobs:           1,
+		Timeout:        15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	killedCase2 := false
+	for _, f := range report.Findings {
+		if f.Line == 4 && f.Expression == "1" && f.Mutation == "2" && f.Status == "killed" {
+			killedCase2 = true
+		}
+	}
+	if !killedCase2 {
+		t.Fatalf("expected case 1 -> case 2 mutation to be killed (not pruned as uncovered), got %+v", report.Findings)
+	}
+}
+
+func TestDogfoodMultiPackagePreTestFailNotCrashKill(t *testing.T) {
+	var out commandOutput
+	_, _ = out.Write([]byte(
+		`{"Action":"run","Package":"example.org/a","Test":"TestA"}` + "\n" +
+			`{"Action":"pass","Package":"example.org/a","Test":"TestA"}` + "\n" +
+			`{"Action":"pass","Package":"example.org/a"}` + "\n" +
+			`{"Action":"fail","Package":"example.org/b"}` + "\n",
+	))
+	out.finish()
+	if out.isCrashAfterTestStart() {
+		t.Fatal("pre-test failure in package b must not be classified as crash-kill because package a ran tests")
+	}
+	if !out.hasPreTestPackageFailure() {
+		t.Fatal("expected hasPreTestPackageFailure() to be true for package b")
+	}
+}
+
+func TestDogfoodImportersSubdirAndTransitive(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/transimp\n\ngo 1.26.0\n")
+	fixture(t, dir, "core/core.go", "package core\nfunc Positive(x int) bool { return x > 0 }\n")
+	fixture(t, dir, "mid/mid.go", "package mid\nimport \"example.org/transimp/core\"\nfunc Wrap(x int) bool { return core.Positive(x) }\n")
+	fixture(t, dir, "app/app_test.go", "package app\nimport (\n\t\"testing\"\n\t\"example.org/transimp/mid\"\n)\nfunc TestWrap(t *testing.T) {\n\tif mid.Wrap(0) || !mid.Wrap(1) { t.Fatal(\"fail\") }\n}\n")
+	report, err := Run(t.Context(), Config{
+		Dir:          filepath.Join(dir, "core"),
+		Patterns:     []string{"."},
+		TestPatterns: []string{"importers"},
+		Jobs:         1,
+		Timeout:      15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Killed == 0 || report.Survived != 0 {
+		t.Fatalf("expected transitive sibling importer to kill core mutants from subdir, got %+v", report)
+	}
+}

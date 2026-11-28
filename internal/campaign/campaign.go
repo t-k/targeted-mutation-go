@@ -4,6 +4,7 @@ package campaign
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -259,12 +260,21 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.preview(&report)
 		return report, ctx.Err()
 	}
-	var beforeDirty map[string]bool
+	var beforeDirty map[string][32]byte
 	if cfg.Warn != nil {
-		beforeDirty = gitStatusLines(ctx, cfg.Dir)
+		var ignorePath string
+		if cfg.Checkpoint != "" {
+			if absCkpt, absErr := filepath.Abs(cfg.Checkpoint); absErr == nil {
+				if resolvedCkpt, evalErr := filepath.EvalSymlinks(filepath.Dir(absCkpt)); evalErr == nil {
+					absCkpt = filepath.Join(resolvedCkpt, filepath.Base(absCkpt))
+				}
+				ignorePath = absCkpt
+			}
+		}
+		beforeDirty = gitStatusSnapshot(ctx, cfg.Dir, ignorePath)
 		defer func() {
 			if beforeDirty != nil {
-				warnDirtyWorkingTree(ctx, cfg.Dir, beforeDirty, cfg.Warn)
+				warnDirtyWorkingTree(ctx, cfg.Dir, beforeDirty, ignorePath, cfg.Warn)
 			}
 		}()
 	}
@@ -779,14 +789,27 @@ func (s *session) prepare(ctx context.Context, base commandResult, report *Repor
 		if err := s.buildTest(ctx, s.overlay, bin, 1, s.virtualDirs[bin.pkg] != ""); err != nil {
 			return err
 		}
-		trace, err := newTrace(s.scratch, len(s.sites))
-		if err != nil {
-			return err
-		}
-		defer os.Remove(trace)
+		var trace string
+		var traceErr error
 		run := s.runWithInfraRetries(ctx, "instrumented baseline "+bin.pkg, func() commandResult {
+			if trace != "" {
+				_ = os.Remove(trace)
+				trace = ""
+			}
+			tpath, err := newTrace(s.scratch, len(s.sites))
+			if err != nil {
+				traceErr = err
+				return commandResult{kind: "error", detail: err.Error()}
+			}
+			trace = tpath
 			return s.runBinary(ctx, bin, trace, "", "")
 		})
+		if trace != "" {
+			defer os.Remove(trace)
+		}
+		if traceErr != nil {
+			return traceErr
+		}
 		if run.kind != "passed" {
 			return fmt.Errorf("instrumented baseline %s for %s:\n%s", run.kind, bin.pkg, run.detail)
 		}
@@ -892,7 +915,13 @@ func (s *session) killGrace() time.Duration {
 }
 
 func isInfraFailure(r commandResult) bool {
-	return (r.kind == "error" || r.kind == "timeout") && !r.crashed && len(r.tests) == 0 && countRunEvents(r.inventory) == 0
+	if r.crashed {
+		return false
+	}
+	if r.preTestFailed && (r.kind == "error" || r.kind == "timeout") {
+		return true
+	}
+	return (r.kind == "error" || r.kind == "timeout") && len(r.tests) == 0 && countRunEvents(r.inventory) == 0
 }
 
 func (s *session) runWithInfraRetries(ctx context.Context, label string, run func() commandResult) commandResult {
@@ -949,45 +978,66 @@ func (s *session) appendUntestedPackageFindings(report *Report, jobs []sourceJob
 	}
 }
 
-func gitStatusLines(ctx context.Context, dir string) map[string]bool {
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain")
+func gitStatusSnapshot(ctx context.Context, dir, ignoreAbsPath string) map[string][32]byte {
+	rootCmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel")
+	rootCmd.Env = cleanEnv()
+	rootOut, err := rootCmd.Output()
+	if err != nil {
+		return nil
+	}
+	repoRoot := strings.TrimSpace(string(rootOut))
+	if resolved, evalErr := filepath.EvalSymlinks(repoRoot); evalErr == nil {
+		repoRoot = resolved
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain", "-uall")
 	cmd.Env = cleanEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}
-	lines := make(map[string]bool)
+	snap := make(map[string][32]byte)
 	for line := range strings.SplitSeq(string(out), "\n") {
-		if trimmed := strings.TrimRight(line, "\r"); trimmed != "" {
-			lines[trimmed] = true
+		trimmed := strings.TrimRight(line, "\r")
+		if len(trimmed) <= 3 {
+			continue
 		}
+		rel := strings.TrimSpace(trimmed[3:])
+		if _, after, renamed := strings.Cut(rel, " -> "); renamed {
+			rel = after
+		}
+		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		if ignoreAbsPath != "" && filepath.Clean(full) == filepath.Clean(ignoreAbsPath) {
+			continue
+		}
+		var digest [32]byte
+		if data, readErr := os.ReadFile(full); readErr == nil {
+			digest = sha256.Sum256(data)
+		}
+		snap[rel] = digest
 	}
-	return lines
+	return snap
 }
 
-func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string]bool, warn io.Writer) {
+func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string][32]byte, ignoreAbsPath string, warn io.Writer) {
 	if before == nil || warn == nil {
 		return
 	}
-	after := gitStatusLines(ctx, dir)
+	after := gitStatusSnapshot(ctx, dir, ignoreAbsPath)
 	if after == nil {
 		return
 	}
-	var added []string
-	for line := range after {
-		if !before[line] {
-			entry := strings.TrimSpace(line)
-			if len(line) > 3 {
-				entry = strings.TrimSpace(line[3:])
-			}
-			added = append(added, entry)
+	var changed []string
+	for rel, afterHash := range after {
+		beforeHash, existed := before[rel]
+		if !existed || beforeHash != afterHash {
+			changed = append(changed, rel)
 		}
 	}
-	if len(added) == 0 {
+	if len(changed) == 0 {
 		return
 	}
-	slices.Sort(added)
-	display := added
+	slices.Sort(changed)
+	display := changed
 	extra := 0
 	if len(display) > 5 {
 		extra = len(display) - 5
@@ -995,16 +1045,16 @@ func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string]boo
 	}
 	if extra > 0 {
 		fmt.Fprintf(warn, "warning: tests created or modified %d working-tree file(s) during campaign: %s (+%d more)\n",
-			len(added), strings.Join(display, ", "), extra)
+			len(changed), strings.Join(display, ", "), extra)
 	} else {
 		fmt.Fprintf(warn, "warning: tests created or modified %d working-tree file(s) during campaign: %s\n",
-			len(added), strings.Join(display, ", "))
+			len(changed), strings.Join(display, ", "))
 	}
 }
 
 func (s *session) goTestBaselineWithCover(ctx context.Context, coverProfile string, coverPkgs []string, patterns ...string) commandResult {
 	args := []string{"test", "-json", "-count=1", "-timeout=" + s.cfg.Timeout.String(), "-p=" + strconv.Itoa(s.cfg.Jobs),
-		"-covermode=count", "-coverpkg=" + strings.Join(coverPkgs, ","), "-coverprofile=" + coverProfile}
+		"-coverpkg=" + strings.Join(coverPkgs, ","), "-coverprofile=" + coverProfile}
 	if s.cfg.TestRun != "" {
 		args = append(args, "-run="+s.cfg.TestRun)
 	}
@@ -1181,14 +1231,28 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 	}
 	f.Evidence = "replayed"
 	for _, bin := range job.consumers {
-		trace, err := newTrace(s.scratch, len(s.sites))
-		if err != nil {
-			result.err = err
-			return result
-		}
+		var trace string
+		var traceErr error
 		run := s.runWithInfraRetries(ctx, "probe replay "+bin.pkg, func() commandResult {
+			if trace != "" {
+				_ = os.Remove(trace)
+				trace = ""
+			}
+			tpath, err := newTrace(s.scratch, len(s.sites))
+			if err != nil {
+				traceErr = err
+				return commandResult{kind: "error", detail: err.Error()}
+			}
+			trace = tpath
 			return s.runBinary(ctx, bin, trace, mode, "")
 		})
+		if traceErr != nil {
+			if trace != "" {
+				_ = os.Remove(trace)
+			}
+			result.err = traceErr
+			return result
+		}
 		flags, err := readFlags(trace, job.site.ID)
 		_ = os.Remove(trace)
 		if err != nil {

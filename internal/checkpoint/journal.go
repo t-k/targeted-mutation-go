@@ -68,29 +68,39 @@ func Open[T any](path, fingerprint string) (*Journal[T], error) {
 	return journal, nil
 }
 
-// Reset opens path with an exclusive lock, discards any previous contents, and writes a fresh header.
-func Reset[T any](path, fingerprint string) (*Journal[T], error) {
+// OpenOrReset opens path under a single exclusive lock. If the existing header's
+// fingerprint does not match, it truncates and reinitializes the journal under the
+// same lock, returning reset=true.
+func OpenOrReset[T any](path, fingerprint string) (*Journal[T], bool, error) {
 	if !validText(fingerprint) {
-		return nil, errors.New("checkpoint fingerprint must be nonempty UTF-8 of at most 4096 bytes")
+		return nil, false, errors.New("checkpoint fingerprint must be nonempty UTF-8 of at most 4096 bytes")
 	}
 	file, err := openLocked(path)
 	if err != nil {
-		return nil, err
-	}
-	if err := file.Truncate(0); err != nil {
-		_ = file.Close()
-		return nil, fmt.Errorf("checkpoint %s: %w", path, err)
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		_ = file.Close()
-		return nil, fmt.Errorf("checkpoint %s: %w", path, err)
+		return nil, false, err
 	}
 	journal := &Journal[T]{file: file, results: make(map[string]json.RawMessage)}
 	if err := journal.restore(fingerprint); err != nil {
-		_ = file.Close()
-		return nil, fmt.Errorf("checkpoint %s: %w", path, err)
+		if !errors.Is(err, ErrFingerprint) {
+			_ = file.Close()
+			return nil, false, fmt.Errorf("checkpoint %s: %w", path, err)
+		}
+		if err := file.Truncate(0); err != nil {
+			_ = file.Close()
+			return nil, false, fmt.Errorf("checkpoint %s: %w", path, err)
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			_ = file.Close()
+			return nil, false, fmt.Errorf("checkpoint %s: %w", path, err)
+		}
+		journal = &Journal[T]{file: file, results: make(map[string]json.RawMessage)}
+		if err := journal.restore(fingerprint); err != nil {
+			_ = file.Close()
+			return nil, false, fmt.Errorf("checkpoint %s: %w", path, err)
+		}
+		return journal, true, nil
 	}
-	return journal, nil
+	return journal, false, nil
 }
 
 func (j *Journal[T]) restore(fingerprint string) error {

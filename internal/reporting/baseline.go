@@ -3,6 +3,7 @@ package reporting
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -127,6 +128,8 @@ func WriteBaselineCount(path string, report campaign.Report, id func(campaign.Fi
 	var existingReasons map[string]string
 	if prev, err := ReadBaseline(path); err == nil {
 		existingReasons = prev.reasons
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("read existing baseline before rewrite: %w", err)
 	}
 	byID := make(map[string]BaselineEntry)
 	for _, finding := range report.Findings {

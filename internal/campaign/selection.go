@@ -27,6 +27,34 @@ func (s *session) testPatterns() []string {
 	return s.cfg.Patterns
 }
 
+func moduleSearchDirs(ctx context.Context, dir string) []string {
+	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-json")
+	cmd.Dir = dir
+	cmd.Env = cleanEnv()
+	configureProcess(cmd)
+	out, err := cmd.Output()
+	cleanupProcess(cmd)
+	if err != nil {
+		return []string{dir}
+	}
+	var dirs []string
+	decoder := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var mod struct{ Dir string }
+		if err := decoder.Decode(&mod); err != nil {
+			break
+		}
+		if mod.Dir != "" {
+			dirs = append(dirs, mod.Dir)
+		}
+	}
+	if len(dirs) == 0 {
+		return []string{dir}
+	}
+	slices.Sort(dirs)
+	return slices.Compact(dirs)
+}
+
 func resolveImporterTestPackages(ctx context.Context, cfg Config, targetPkgs []target.Package, overlay ...string) ([]target.Package, error) {
 	if len(targetPkgs) == 0 && len(cfg.Patterns) != 0 {
 		options := &packages.Config{Context: ctx, Dir: cfg.Dir, Mode: packages.NeedName | packages.NeedFiles}
@@ -50,46 +78,69 @@ func resolveImporterTestPackages(ctx context.Context, cfg Config, targetPkgs []t
 			targetSet[p.Path] = true
 		}
 	}
-	args := []string{"list", "-json"}
-	if cfg.Tags != "" {
-		args = append(args, "-tags="+cfg.Tags)
+	type listedPkg struct {
+		ImportPath   string
+		Dir          string
+		Name         string
+		Imports      []string
+		Deps         []string
+		TestImports  []string
+		XTestImports []string
+		TestGoFiles  []string
+		XTestGoFiles []string
 	}
-	if len(overlay) != 0 {
-		args = append(args, "-overlay="+overlay[0])
+	allPkgs := make(map[string]listedPkg)
+	for _, searchDir := range moduleSearchDirs(ctx, cfg.Dir) {
+		args := []string{"list", "-json"}
+		if cfg.Tags != "" {
+			args = append(args, "-tags="+cfg.Tags)
+		}
+		if len(overlay) != 0 {
+			args = append(args, "-overlay="+overlay[0])
+		}
+		args = append(args, "./...")
+		cmd := exec.CommandContext(ctx, "go", args...)
+		cmd.Dir = searchDir
+		cmd.Env = cleanEnv()
+		configureProcess(cmd)
+		out, err := cmd.Output()
+		cleanupProcess(cmd)
+		if err != nil {
+			return nil, fmt.Errorf("resolve importers in %s: %w", searchDir, err)
+		}
+		decoder := json.NewDecoder(bytes.NewReader(out))
+		for {
+			var pkg listedPkg
+			if err := decoder.Decode(&pkg); err != nil {
+				break
+			}
+			if pkg.ImportPath != "" {
+				allPkgs[pkg.ImportPath] = pkg
+			}
+		}
 	}
-	args = append(args, "./...")
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = cfg.Dir
-	cmd.Env = cleanEnv()
-	configureProcess(cmd)
-	out, err := cmd.Output()
-	cleanupProcess(cmd)
-	if err != nil {
-		return nil, fmt.Errorf("resolve importers: %w", err)
+	dependsOnTarget := func(importPath string) bool {
+		if targetSet[importPath] {
+			return true
+		}
+		if p, ok := allPkgs[importPath]; ok {
+			for _, d := range p.Deps {
+				if targetSet[d] {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	var result []target.Package
-	decoder := json.NewDecoder(bytes.NewReader(out))
-	for {
-		var pkg struct {
-			ImportPath   string
-			Dir          string
-			Name         string
-			Imports      []string
-			TestImports  []string
-			XTestImports []string
-			TestGoFiles  []string
-			XTestGoFiles []string
-		}
-		if err := decoder.Decode(&pkg); err != nil {
-			break
-		}
+	for _, pkg := range allPkgs {
 		if len(pkg.TestGoFiles)+len(pkg.XTestGoFiles) == 0 {
 			continue
 		}
-		matches := targetSet[pkg.ImportPath]
+		matches := dependsOnTarget(pkg.ImportPath)
 		if !matches {
 			for _, imp := range slices.Concat(pkg.Imports, pkg.TestImports, pkg.XTestImports) {
-				if targetSet[imp] {
+				if dependsOnTarget(imp) {
 					matches = true
 					break
 				}

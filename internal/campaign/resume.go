@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -34,13 +33,15 @@ func (s *session) openCheckpoint(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("compute checkpoint fingerprint: %w", err)
 	}
-	s.journal, err = checkpoint.Open[Finding](path, fingerprint)
-	if err != nil && errors.Is(err, checkpoint.ErrFingerprint) && s.cfg.CheckpointReset {
-		if s.cfg.Warn != nil {
+	if s.cfg.CheckpointReset {
+		var reset bool
+		s.journal, reset, err = checkpoint.OpenOrReset[Finding](path, fingerprint)
+		if reset && s.cfg.Warn != nil {
 			fmt.Fprintf(s.cfg.Warn, "warning: checkpoint fingerprint mismatch for %s; resetting checkpoint\n", path)
 		}
-		s.journal, err = checkpoint.Reset[Finding](path, fingerprint)
+		return err
 	}
+	s.journal, err = checkpoint.Open[Finding](path, fingerprint)
 	return err
 }
 
@@ -169,6 +170,51 @@ func hashPackageDirFixtures(ctx context.Context, pkgDir string, addFile, addTree
 				if err := addTree(full); err != nil {
 					return err
 				}
+				continue
+			}
+			// Walk non-Go-package fixture subdirectories (e.g. fixtures/) while skipping
+			// unrelated nested Go packages and ignored trees.
+			if err := hashFixtureSubdir(ctx, full, addFile, addTree); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := addFile(full); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hashFixtureSubdir(ctx context.Context, dir string, addFile, addTree func(string) error) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".go") {
+			// Separate Go package directory; only hashed if listed by go list -deps -test.
+			return nil
+		}
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := entry.Name()
+		if isIgnoredCheckpointDir(name) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if entry.IsDir() {
+			if name == "testdata" {
+				if err := addTree(full); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := hashFixtureSubdir(ctx, full, addFile, addTree); err != nil {
+				return err
 			}
 			continue
 		}

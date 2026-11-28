@@ -894,10 +894,17 @@ func isMessageStringLiteral(n *ast.BasicLit, ancestors []ast.Node, pkg *packages
 			}
 			return false
 		case *ast.CallExpr:
-			if !slices.ContainsFunc(p.Args, func(arg ast.Expr) bool { return ast.Node(arg) == child }) {
+			argIdx := -1
+			for idx, arg := range p.Args {
+				if ast.Node(arg) == child {
+					argIdx = idx
+					break
+				}
+			}
+			if argIdx < 0 {
 				return false
 			}
-			return isMessageCall(p, pkg)
+			return isMessageCallArg(p, argIdx, pkg)
 		default:
 			return false
 		}
@@ -905,55 +912,87 @@ func isMessageStringLiteral(n *ast.BasicLit, ancestors []ast.Node, pkg *packages
 	return false
 }
 
-func isMessageCall(call *ast.CallExpr, pkg *packages.Package) bool {
+func isMessageCallArg(call *ast.CallExpr, argIdx int, pkg *packages.Package) bool {
 	switch fn := call.Fun.(type) {
 	case *ast.Ident:
-		return fn.Name == "panic"
+		return fn.Name == "panic" && argIdx == 0
 	case *ast.SelectorExpr:
 		name := fn.Sel.Name
+		var pkgPath string
 		if pkg != nil && pkg.TypesInfo != nil {
 			if obj := pkg.TypesInfo.Uses[fn.Sel]; obj != nil && obj.Pkg() != nil {
-				switch obj.Pkg().Path() {
-				case "errors":
-					return name == "New"
-				case "fmt":
-					switch name {
-					case "Errorf", "Print", "Printf", "Println", "Fprint", "Fprintf", "Fprintln":
-						return true
-					}
-					return false
-				case "log", "log/slog":
-					return true
+				pkgPath = obj.Pkg().Path()
+			}
+		}
+		if pkgPath == "" {
+			if id, ok := fn.X.(*ast.Ident); ok {
+				switch id.Name {
+				case "errors", "fmt", "log":
+					pkgPath = id.Name
+				case "slog":
+					pkgPath = "log/slog"
 				}
 			}
 		}
-		if id, ok := fn.X.(*ast.Ident); ok {
-			switch id.Name {
-			case "errors":
-				return name == "New"
-			case "fmt":
-				switch name {
-				case "Errorf", "Print", "Printf", "Println", "Fprint", "Fprintf", "Fprintln":
-					return true
-				}
-				return false
-			case "log", "slog":
+		switch pkgPath {
+		case "errors":
+			return name == "New" && argIdx == 0
+		case "fmt":
+			switch name {
+			case "Errorf", "Printf":
+				return argIdx == 0
+			case "Fprintf":
+				return argIdx == 1
+			case "Print", "Println":
 				return true
+			case "Fprint", "Fprintln":
+				return argIdx >= 1
+			}
+			return false
+		case "log":
+			switch name {
+			case "Printf", "Fatalf", "Panicf":
+				return argIdx == 0
+			case "Print", "Println", "Fatal", "Fatalln", "Panic", "Panicln":
+				return true
+			}
+			return false
+		case "log/slog":
+			switch name {
+			case "Debug", "Info", "Warn", "Error":
+				return argIdx == 0
+			case "DebugContext", "InfoContext", "WarnContext", "ErrorContext":
+				return argIdx == 1
+			case "Log", "LogAttrs":
+				return argIdx == 2
+			}
+			return false
+		}
+		// Third-party logger / error wrapping libraries: match format-string or known logger package paths only.
+		if isKnownLoggerPkg(pkgPath) {
+			switch name {
+			case "Debug", "Debugf", "Debugw", "Info", "Infof", "Infow",
+				"Warn", "Warnf", "Warning", "Warningf", "Warnw",
+				"Error", "Errorf", "Errorw", "Fatal", "Fatalf", "Fatalln",
+				"Panic", "Panicf", "Panicln", "DPanic", "DPanicf", "Trace", "Tracef":
+				return argIdx == 0
+			case "DebugContext", "InfoContext", "WarnContext", "ErrorContext":
+				return argIdx == 1
+			case "Wrap", "Wrapf", "WithMessage", "WithMessagef":
+				return argIdx == 1
 			}
 		}
 		switch name {
-		case "Errorf",
-			"Debug", "Debugf", "Debugw", "DebugContext",
-			"Info", "Infof", "Infow", "InfoContext",
-			"Warn", "Warnf", "Warning", "Warningf", "Warnw", "WarnContext",
-			"Error", "Errorw", "ErrorContext",
-			"Fatal", "Fatalf", "Fatalln",
-			"Panic", "Panicf", "Panicln",
-			"DPanic", "DPanicf",
-			"Trace", "Tracef",
-			"Wrap", "Wrapf", "WithMessage", "WithMessagef":
-			return true
+		case "Errorf", "Debugf", "Infof", "Warnf", "Warningf", "Fatalf", "Panicf", "DPanicf", "Tracef":
+			return argIdx == 0
 		}
 	}
 	return false
+}
+
+func isKnownLoggerPkg(pkgPath string) bool {
+	return strings.Contains(pkgPath, "go.uber.org/zap") ||
+		strings.Contains(pkgPath, "github.com/rs/zerolog") ||
+		strings.Contains(pkgPath, "github.com/sirupsen/logrus") ||
+		strings.Contains(pkgPath, "github.com/pkg/errors")
 }

@@ -205,7 +205,7 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 	// If baseline coverage proves this AST edit lies entirely inside uncovered code,
 	// verify compilation without starting TestMain / external test dependencies.
 	if job.edit != nil && !s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional &&
-		s.coverage.isUncovered(job.pkgPath, job.edit.File, job.edit.StartLine, job.edit.EndLine) {
+		s.coverage.isUncovered(job.pkgPath, job.edit.File, job.edit.StartLine, job.edit.Column, job.edit.EndLine) {
 		check := serial.compilePackageOverlay(ctx, dir, overlay, job.pkgPath)
 		result.runs++
 		if check.kind == "build-error" {
