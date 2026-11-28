@@ -32,7 +32,7 @@ Conventional Go mutation tools (`gremlins`, `gomutants`, `go-mutants`, `gomu`) a
 ### Requirements & install
 
 - **Go 1.26 or newer** to build `targeted-mutation-go` on **Linux or macOS** (`GOOS`/`GOARCH` must execute natively on the host; target modules declaring `go 1.18` or newer are supported by probes).
-- Run `targeted-mutation-go` only on code you trust: like `go test`, it compiles and executes target packages and tests with your user permissions. Target files in your checkout are never modified; edits and synthetic files live in temporary `go -overlay` directories.
+- Run `targeted-mutation-go` only on code you trust: like `go test`, it compiles and executes target packages and tests with your user permissions. `targeted-mutation-go` never modifies target files in your checkout—edits and synthetic files live in temporary `go -overlay` directories. However, tests still execute in their package working directory, so files written by your tests (such as `pgregory.net/rapid` failure files or golden-file updates) remain in the checkout; pass test-level guards like `RAPID_NOFAILFILE=true` and avoid golden `-update` flags. In Git repositories, `targeted-mutation-go` warns on `stderr` if tests create or modify working-tree files during a campaign.
 
 ```sh
 # From a local checkout:
@@ -155,6 +155,7 @@ SOURCE SURVIVOR checkout.go:8:9
 | **`UNTESTED CHANGE`** | `untested-change` | With `--since REV --undo-changes`, reverting a modified tracked Git hunk or AST sub-hunk still passed all selected tests. | Add a regression test that fails against the pre-PR behavior, or silence intentional refactorings with `// tmt:ignore`. |
 | **`WEAKENED TEST`** | `weakened-test` | With `--since REV`, tests changed in the working tree now let a mutation survive (or go unreached) that the `REV` tests killed on current production code. | Restore the lost test coverage from `REV`. |
 | **`UNREACHED`** | `unreached` | No selected test executed this comparison site (hidden by default; shown with `--show-unreached`). | Add test coverage that reaches the code path. |
+| **`UNTESTED`** | `untested` | A target package had 0 tests executed (neither in the package nor via importers) in `--full` / `--source-only`; source mutations were skipped instead of reporting fake survivors. | Add tests, pass `--test-package importers` (or `<PKG>`), or pass `--require-tests` to fail with exit `1`. |
 | **`NON VIABLE`** | `non-viable` | Static Go rules or compiler diagnostics reject the candidate edit (counted in `non_viable`; hidden in text output unless `--show-non-viable` is passed). | No action needed. |
 | **`UNSTABLE` / `TIMEOUT` / `BUILD ERROR` / `ERROR` / `NOT EVALUATED` / `AUDIT DISAGREEMENT`** | `unstable`, `timeout`, `build-error`, `error`, `not-evaluated`, `audit-disagreement` | Per-candidate evaluation could not establish a sound verdict (e.g., flaky test inventory, unconfirmed timeout, broken previous test baseline, or `--audit` mismatch). Increments `incomplete` and exits `3`. | Fix test nondeterminism, raise `--timeout` / `--build-timeout`, or inspect `detail`. |
 
@@ -168,7 +169,7 @@ Each evaluated finding carries an `evidence` tag in text (`[...]`) and JSON:
 ### Impossible-value filtering, inline suppressions & witness synthesis
 
 - **Attainability constraints & hole-jumping:** When the non-constant side of an integer comparison uses bitwise masks (`x & 0xF0`, negative masks like `x & -2`), bit-clear (`x &^ 1`), left shifts (`x << 2`), remainders (`x % 3`, `x % -3`), `len(xs)` / `cap(xs)` (bounded `>= 0`), or nested combinations (`(x & 3) & 8`), the planner computes exact domain bounds and `ZeroBits` and jumps across unreachable holes (`PrevPossible` / `NextPossible`) to propose the nearest reachable threshold (e.g., `(flags & 0xF0) >= 0x20` proposes `16` rather than impossible `31`).
-- **Inline suppressions (`// tmt:ignore`):** Place `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of a line to suppress findings on that line, or on standalone comment line(s) immediately above a statement to suppress the following line. Suppressed gaps increment `suppressed` (and `survivor_breakdown.suppressed`) and do not trigger exit code `2`.
+- **Inline suppressions (`// tmt:ignore`):** Place `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of a line to suppress all rules on that line, or scope it to specific rules with `// tmt:ignore[boundary] <reason>` / `// tmt:ignore[boundary,margin] <reason>` (also supported on consecutive standalone comment lines immediately above a statement). Suppressed gaps increment `suppressed` (and `survivor_breakdown.suppressed`) and do not trigger exit code `2`.
 - **Comparison witnesses (`--verify-witnesses`):** Synthesizes and verifies direct calls for non-generic package functions whose body returns the comparison directly and whose parameters (up to 8) are basic scalars (`bool`, `string`, numeric types).
 - **Assertion attribution (`--suggest-assertions`):** Filters out sites touched during package `init` or `TestMain` (via `-test.run=^$`), attributes parent tests directly when setup before `t.Run` already flips the site (`^TestParent$/^$`) rather than falsely attributing sibling subtests, isolates up to **32** leaf tests per assertion gap, and verifies a concrete assertion when callable.
 - **Source witnesses (`--verify-witnesses` / `--suggest-assertions`):** Searches up to **80** literal-seeded input combinations (including large integer constants up to $10^9$) across up to **8** surviving AST-screened source edits inside an isolated temporary working directory.
@@ -285,8 +286,8 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | `--since <REV>` | — | Restrict ordinary findings to lines changed since Git `<REV>` and check modified tests for weakening |
 | `--undo-changes` | `false` | Restore modified tracked Go hunks and matched AST sub-hunks to `--since` (requires `--since`) |
 | `--lines <SPEC>` | — | Restrict mutations to `FILE`, `FILE:LINE`, or `FILE:FROM-TO` (repeatable; intersects `--since`) |
-| `--test-package <PKG>` | target patterns | Independent Go package pattern(s) to execute as the test suite (repeatable; unimported targets are still compile-checked) |
-| `--require-tests` | `false` | Fail with exit code `1` if target sites/candidates exist but `0` tests run (otherwise emits a warning on `stderr`) |
+| `--test-package <PKG>` | target patterns | Independent Go package pattern(s) to execute as the test suite (repeatable; pass `importers` to automatically select module packages with tests that import the target; unimported targets are still compile-checked) |
+| `--require-tests` | `false` | Fail with exit code `1` if target sites/candidates exist but `0` tests run (otherwise emits a warning on `stderr` and reports `untested` packages without running futile source mutations) |
 | `--test <REGEX>` | — | Filter tests and subtests via Go's `-run` regular expression (errors if zero tests match) |
 | `--tags <TAGS>` | — | Comma-separated Go build tags passed to package loading, builds, and `go test` |
 | `--include-generated` | `false` | Also discover mutations in files carrying standard `// Code generated ... DO NOT EDIT.` headers |
@@ -299,7 +300,7 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | `--source-only` | `false` | Run the full catalogue exclusively via isolated per-edit source overlays |
 | `--conventional` | `false` | Disable threshold/margin synthesis and predicted-survivor whole-mutant skipping (incompatible with `--verify-witnesses`) |
 | `--comparison <KIND>` | `all` | Filter comparison probe candidates (`all`, `boundary`, or `negation`) |
-| `--exclude-rule <RULE>` | — | Exclude a specific rule name such as `negation`, `margin`, `empty-block`, or `integer-step` (repeatable) |
+| `--exclude-rule <RULE>` | — | Exclude a specific rule name such as `negation`, `margin`, `empty-block`, `integer-step`, or `string-literal:messages` (error/log/panic message literals only) (repeatable) |
 | `--list` | `false` | Preview candidate mutations without compiling or running tests (incompatible with `--baseline`, `--write-baseline`, `--checkpoint`, and `--audit`) |
 
 #### Verification & Suggestions
@@ -320,14 +321,17 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | `--show-unreached` | `false` | Include comparison sites not executed by any selected test binary |
 | `--show-killed` | `false` | Include `killed` mutations in the findings list |
 | `--show-non-viable` | `false` | Include `non-viable` candidates in `text` output |
-| `--baseline <FILE>` | — | Suppress known gap IDs listed in `<FILE>` from output and exit status |
-| `--write-baseline <FILE>` | — | Atomically write current gap IDs from a complete campaign (`incomplete == 0`) to `<FILE>` |
+| `--baseline <FILE>` | — | Suppress known gap IDs listed in `<FILE>` from output and exit status (accepts both legacy string arrays and rich `{id, file, rule, expression, mutation, reason}` entries) |
+| `--write-baseline <FILE>` | — | Atomically write current gaps from a complete campaign (`incomplete == 0`) as rich entries with `reason` fields (preserving any existing `reason` values in `<FILE>`) |
 | `--shard <K/N>` | — | Deterministically assign candidate IDs to zero-based shard `K` of `N` (`0 <= K < N`) |
 | `--checkpoint <FILE>` | — | Lock and resume completed verdicts from a crash-safe JSONL journal when the campaign fingerprint matches |
+| `--checkpoint-reset-on-mismatch` | `false` | Warn and reset the checkpoint journal instead of failing when the campaign fingerprint does not match |
 | `--jobs <N>` | `min(4, GOMAXPROCS)` | Maximum concurrent build or mutation worker goroutines (budgets compile-worker `GOMAXPROCS` when `N > 1` while keeping test `GOMAXPROCS` identical to baseline) |
 | `--timeout <DUR>` | `5s + 5×test_runtime` | Per-test-package timeout derived from pure baseline test execution time (warns on stderr if baseline test runtime meets or exceeds an explicit `--timeout`) |
 | `--timeout-recheck <MODE>` | `serial` | Recheck parallel worker timeouts serially (`serial`) or leave unconfirmed (`none`) |
 | `--build-timeout <DUR>` | `5m` | Timeout per `go test`, `go list`, or `go test -c` build command |
+| `--kill-grace <DUR>` | `5s` | Grace period after `SIGTERM` before `SIGKILL` on Unix so `TestMain` / containers can clean up (`0s` for immediate `SIGKILL`) |
+| `--infra-retries <N>` | `0` | Retry baseline or mutant runs up to `N` times when they fail before any test starts (e.g. `TestMain` container startup flakes) |
 
 ---
 
@@ -369,7 +373,7 @@ Full methodology, peer versions, and raw timing distributions on macOS arm64 (Go
 - **Deterministic tests:** Observation-based pruning (`observed`) assumes deterministic test execution for the selected build configuration. Nondeterministic replays are flagged as `UNSTABLE` (exit `3`); pass `--verify-survivors` to force binary replays or `--audit N` to cross-check probe verdicts against real source edits.
 - **Conservative probe placement:** Statements containing general function or method calls (other than type conversions and built-in `len`/`cap` on side-effect-free operands), channel receives (`<-ch`), closures, compiler directives (`//go:...`), compile-time constant expressions, array-length `range` loops without a value variable, generated files (unless `--include-generated`), and cgo-transformed files are left out of probe rewriting so evaluation order and compile-time semantics never change. Pass `--full` or `--source-only` to cover general call-bearing expressions and cgo packages via source overlays. Float probes test boundary (`<` ↔ `<=`, `>` ↔ `>=`) and negation changes rather than ULP-level threshold shifts.
 - **Environment & workspace rules:** Native probe `mmap` execution supports Linux, macOS, and Windows (using `syscall.Mmap` on Unix and `CreateFileMapping`/`MapViewOfFile` on Windows). Subprocesses strip `TMT_GO_TRACE`, `TMT_GO_MUTATION`, and `TMT_GO_SOURCE_WITNESS_OUTPUT` during builds, and tests that scrub their own environment before re-executing the test binary should use `--source-only`. Only compatible flags (`-a`, `-asan`, `-buildvcs`, `-msan`, `-p`, `-race`, `-tags`, `-trimpath`, `-mod=readonly`, `-mod=vendor`) are accepted in `GOFLAGS`; pass `-tags` and `-timeout` via CLI flags. At a `go.work` root that has no root `go.mod`, pass explicit module patterns such as `./app/... ./lib/...`.
-- **Checkpoint invalidation:** `--checkpoint` hashes the `targeted-mutation-go` binary, CLI flags, Go toolchain/environment, `--since` commit, workspace files (handling symlinks and ignoring `.git`, `.worktree`, `node_modules`, and `docs.local`), and `go list -deps -test` inputs, with sorted baseline test inventories so `t.Parallel()` ordering never invalidates cached verdicts.
+- **Checkpoint invalidation:** `--checkpoint` hashes the `targeted-mutation-go` binary, CLI flags, Go toolchain/environment, `--since` commit, `go.mod`/`go.work`, and `go list -deps -test` dependency inputs plus each dependency package's local fixtures (`testdata/` and direct package files, ignoring `.git`, `.worktree`, `.worktrees`, `.claude`, `node_modules`, and `docs.local`), with sorted baseline test inventories so `t.Parallel()` ordering or edits in unrelated packages never invalidate cached verdicts. Pass `--checkpoint-reset-on-mismatch` to warn and reset instead of exiting `1` when a real input changes.
 
 ---
 

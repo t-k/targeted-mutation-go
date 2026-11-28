@@ -31,7 +31,7 @@ func parseCompilerOutput(build, output string) []compilerDiagnostic {
 	return diagnostics
 }
 
-func candidateDiagnostics(run commandResult, workingDir, overlayFile string) []compilerDiagnostic {
+func candidateDiagnostics(run commandResult, workingDir, overlayFile, originalFile string) []compilerDiagnostic {
 	if run.moreDiagnostics {
 		return nil
 	}
@@ -41,17 +41,43 @@ func candidateDiagnostics(run commandResult, workingDir, overlayFile string) []c
 			return nil
 		}
 	}
+	cleanOverlay := filepath.Clean(overlayFile)
+	cleanOriginal := ""
+	if originalFile != "" {
+		cleanOriginal = filepath.Clean(originalFile)
+	}
 	for i := range diagnostics {
 		d := &diagnostics[i]
 		if !filepath.IsAbs(d.path) {
 			d.path = filepath.Join(workingDir, d.path)
 		}
-		if filepath.Clean(d.path) != overlayFile {
+		cleaned := filepath.Clean(d.path)
+		if cleaned != cleanOverlay && (cleanOriginal == "" || cleaned != cleanOriginal) {
 			return nil
 		}
-		d.path = overlayFile
+		d.path = cleanOverlay
 	}
 	return diagnostics
+}
+
+func nonViableReason(run commandResult) (string, bool) {
+	if run.kind != "build-error" {
+		return "", false
+	}
+	if !run.moreDiagnostics {
+		for build := range run.failedBuilds {
+			if build == "" || !slices.ContainsFunc(run.diagnostics, func(d compilerDiagnostic) bool { return d.build == build }) {
+				return "", false
+			}
+		}
+	}
+	if len(run.diagnostics) > 0 {
+		return run.diagnostics[0].message, true
+	}
+	if run.moreDiagnostics {
+		return "compiler rejected mutation", true
+	}
+	return "", false
 }
 
 type sourcePatch struct {

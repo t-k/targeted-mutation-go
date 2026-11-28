@@ -743,20 +743,100 @@ func f(x int) bool {
 		t.Fatal(err)
 	}
 	ignored := ParseIgnoreComments(fset, syntax, []byte(src))
-	if got := ignored[4]; got != "intentional" {
-		t.Fatalf("line 4 ignored = %q, want %q", got, "intentional")
+	if got := ignored[4]; !got.All || got.Reason != "intentional" {
+		t.Fatalf("line 4 ignored = %+v, want All=true Reason=%q", got, "intentional")
 	}
-	if got := ignored[9]; got != "multi-line explanation" {
-		t.Fatalf("line 9 ignored = %q, want %q", got, "multi-line explanation")
+	if got := ignored[9]; !got.All || got.Reason != "multi-line explanation" {
+		t.Fatalf("line 9 ignored = %+v, want All=true Reason=%q", got, "multi-line explanation")
 	}
 	if _, ok := ignored[14]; ok {
 		t.Fatalf("blank line should prevent tmt:ignore from ignoring line 14: %+v", ignored)
 	}
-	if got := ignored[18]; got != "block comment" {
-		t.Fatalf("line 18 ignored = %q, want %q", got, "block comment")
+	if got := ignored[18]; !got.All || got.Reason != "block comment" {
+		t.Fatalf("line 18 ignored = %+v, want All=true Reason=%q", got, "block comment")
 	}
 	if _, ok := ignored[19]; ok {
 		t.Fatalf("tmt:ignored should not match: %+v", ignored)
+	}
+}
+
+func TestParseScopedIgnoreComments(t *testing.T) {
+	src := `package ign
+func f(x int) bool {
+	if x > 50 { // tmt:ignore[boundary] equivalent threshold
+		return true
+	}
+	// tmt:ignore[boundary, margin]: stacked reason
+	// tmt:ignore[string-literal:messages]
+	if x < 10 {
+		return false
+	}
+	/* tmt:ignore[negation] block scoped */
+	return x == 0
+}
+`
+	fset := token.NewFileSet()
+	syntax, err := parser.ParseFile(fset, "ign.go", src, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ignored := ParseIgnoreComments(fset, syntax, []byte(src))
+	d3 := ignored[3]
+	if d3.All || !d3.Matches("boundary", "") || d3.Matches("negation", "") || d3.Reason != "equivalent threshold" {
+		t.Fatalf("line 3 directive = %+v", d3)
+	}
+	d8 := ignored[8]
+	if d8.All || !d8.Matches("boundary", "") || !d8.Matches("margin", "") || !d8.Matches("string-literal", "messages") || d8.Matches("string-literal", "") || d8.Matches("negation", "") {
+		t.Fatalf("line 8 directive = %+v", d8)
+	}
+	d12 := ignored[12]
+	if d12.All || !d12.Matches("negation", "") || d12.Matches("boundary", "") {
+		t.Fatalf("line 12 directive = %+v", d12)
+	}
+}
+
+func TestMessageStringLiteralCategory(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "go.mod", "module example.org/msgs\n\ngo 1.26.0\n")
+	write(t, dir, "msgs.go", `package msgs
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+)
+const ProblemType = "urn:problem:invalid"
+func Run(name string) error {
+	slog.Info("starting run", "name", name)
+	if name == "admin" {
+		return fmt.Errorf("bad name: %s", name)
+	}
+	if name == "" {
+		return errors.New("empty name")
+	}
+	return nil
+}
+`)
+	pkgs, err := Discover(t.Context(), dir, []string{"."}, "", nil, Discovery{Full: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]string)
+	for _, f := range pkgs[0].Files {
+		for _, e := range f.Edits {
+			if e.Kind == "string-literal" {
+				got[e.Before] = e.Category
+			}
+		}
+	}
+	for _, msg := range []string{`"starting run"`, `"bad name: %s"`, `"empty name"`} {
+		if got[msg] != "messages" {
+			t.Errorf("expected %s to have Category=messages, got %q", msg, got[msg])
+		}
+	}
+	for _, domain := range []string{`"urn:problem:invalid"`, `"admin"`} {
+		if got[domain] != "" {
+			t.Errorf("expected domain literal %s to have empty Category, got %q", domain, got[domain])
+		}
 	}
 }
 
@@ -800,7 +880,7 @@ func TestTargetBoundaryConditions(t *testing.T) {
 		t.Fatal(err)
 	}
 	eofIgnored := ParseIgnoreComments(fset, eofAst, []byte("package p\n"+eofSrc))
-	if eofIgnored[2] != "top" || eofIgnored[3] != "indented" {
+	if !eofIgnored[2].All || eofIgnored[2].Reason != "top" || !eofIgnored[3].All || eofIgnored[3].Reason != "indented" {
 		t.Fatalf("unexpected EOF ignore map: %+v", eofIgnored)
 	}
 	if !isLineWhitespaceBefore([]byte("//"), 0) || isLineWhitespaceBefore([]byte("a"), -1) || isLineWhitespaceBefore([]byte("a"), 2) {

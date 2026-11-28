@@ -49,7 +49,34 @@ type File struct {
 	Sites   []*Site
 	Edits   []Edit
 	Owners  []Declaration
-	Ignored map[int]string
+	Ignored map[int]IgnoreDirective
+}
+
+// IgnoreDirective describes an inline tmt:ignore suppression for a single line.
+type IgnoreDirective struct {
+	All    bool
+	Rules  map[string]bool
+	Reason string
+}
+
+// Matches reports whether this directive suppresses a finding with the given rule and optional category.
+func (d IgnoreDirective) Matches(rule, category string) bool {
+	if d.All {
+		return true
+	}
+	if len(d.Rules) == 0 {
+		return false
+	}
+	if rule == "" {
+		return d.Rules["unreached"]
+	}
+	if d.Rules[rule] {
+		return true
+	}
+	if category != "" && d.Rules[rule+":"+category] {
+		return true
+	}
+	return false
 }
 
 type Declaration struct {
@@ -100,6 +127,7 @@ type Edit struct {
 	StartLine, EndLine  int
 	Start, End          int
 	Before, After, Kind string
+	Category            string
 	MissingReturn       bool
 	Site                *Site
 	Operator            analysis.Operator
@@ -1649,8 +1677,8 @@ func operator(op token.Token) analysis.Operator {
 	return 0
 }
 
-// ParseIgnoreComments parses // and /* */ tmt:ignore directives into a 1-based line -> reason map.
-func ParseIgnoreComments(fset *token.FileSet, syntax *ast.File, data []byte) map[int]string {
+// ParseIgnoreComments parses // and /* */ tmt:ignore directives into a 1-based line -> IgnoreDirective map.
+func ParseIgnoreComments(fset *token.FileSet, syntax *ast.File, data []byte) map[int]IgnoreDirective {
 	if fset == nil || syntax == nil {
 		return nil
 	}
@@ -1661,7 +1689,7 @@ func ParseIgnoreComments(fset *token.FileSet, syntax *ast.File, data []byte) map
 	type commentDirective struct {
 		startLine, endLine int
 		startOff, endOff   int
-		reason             string
+		directive          IgnoreDirective
 	}
 	var directives []commentDirective
 	standalone := make(map[int]bool)
@@ -1688,13 +1716,13 @@ func ParseIgnoreComments(fset *token.FileSet, syntax *ast.File, data []byte) map
 					standalone[endPos.Line] = true
 				}
 			}
-			if reason, ok := parseIgnoreCommentText(c.Text); ok {
+			if directive, ok := parseIgnoreCommentText(c.Text); ok {
 				directives = append(directives, commentDirective{
 					startLine: startPos.Line,
 					endLine:   endPos.Line,
 					startOff:  startOff,
 					endOff:    endOff,
-					reason:    reason,
+					directive: directive,
 				})
 			}
 		}
@@ -1703,15 +1731,15 @@ func ParseIgnoreComments(fset *token.FileSet, syntax *ast.File, data []byte) map
 		return nil
 	}
 	totalLines := positions.LineCount()
-	ignored := make(map[int]string, len(directives)*2)
+	ignored := make(map[int]IgnoreDirective, len(directives)*2)
 	for _, d := range directives {
 		if !isLineWhitespaceBefore(data, d.startOff) {
-			setIgnoreReason(ignored, d.startLine, d.reason)
+			mergeIgnoreDirective(ignored, d.startLine, d.directive)
 			continue
 		}
-		setIgnoreReason(ignored, d.startLine, d.reason)
+		mergeIgnoreDirective(ignored, d.startLine, d.directive)
 		if d.endLine > d.startLine && !isLineWhitespaceAfter(data, d.endOff) {
-			setIgnoreReason(ignored, d.endLine, d.reason)
+			mergeIgnoreDirective(ignored, d.endLine, d.directive)
 			continue
 		}
 		if d.startLine == d.endLine && !isLineWhitespaceAfter(data, d.endOff) {
@@ -1722,7 +1750,7 @@ func ParseIgnoreComments(fset *token.FileSet, syntax *ast.File, data []byte) map
 			targetLine++
 		}
 		if targetLine <= totalLines {
-			setIgnoreReason(ignored, targetLine, d.reason)
+			mergeIgnoreDirective(ignored, targetLine, d.directive)
 		}
 	}
 	return ignored
@@ -1756,7 +1784,7 @@ func isLineWhitespaceAfter(data []byte, off int) bool {
 	return true
 }
 
-func parseIgnoreCommentText(text string) (string, bool) {
+func parseIgnoreCommentText(text string) (IgnoreDirective, bool) {
 	var inner string
 	switch {
 	case strings.HasPrefix(text, "//"):
@@ -1764,26 +1792,74 @@ func parseIgnoreCommentText(text string) (string, bool) {
 	case strings.HasPrefix(text, "/*") && strings.HasSuffix(text, "*/"):
 		inner = strings.TrimSpace(text[2 : len(text)-2])
 	default:
-		return "", false
+		return IgnoreDirective{}, false
 	}
 	rest, ok := strings.CutPrefix(inner, "tmt:ignore")
 	if !ok {
-		return "", false
+		return IgnoreDirective{}, false
 	}
 	if rest == "" {
-		return "", true
+		return IgnoreDirective{All: true}, true
+	}
+	if rest[0] == '[' {
+		closeIdx := strings.IndexByte(rest, ']')
+		if closeIdx <= 1 {
+			return IgnoreDirective{}, false
+		}
+		rawRules := strings.Split(rest[1:closeIdx], ",")
+		rules := make(map[string]bool, len(rawRules))
+		for _, r := range rawRules {
+			r = strings.TrimSpace(r)
+			if r == "" {
+				return IgnoreDirective{}, false
+			}
+			rules[r] = true
+		}
+		after := rest[closeIdx+1:]
+		if after == "" {
+			return IgnoreDirective{Rules: rules}, true
+		}
+		if after[0] == ':' {
+			return IgnoreDirective{Rules: rules, Reason: strings.TrimSpace(after[1:])}, true
+		}
+		if after[0] == ' ' || after[0] == '\t' || after[0] == '\n' || after[0] == '\r' {
+			return IgnoreDirective{Rules: rules, Reason: strings.TrimSpace(after)}, true
+		}
+		return IgnoreDirective{}, false
 	}
 	if rest[0] == ':' {
-		return strings.TrimSpace(rest[1:]), true
+		return IgnoreDirective{All: true, Reason: strings.TrimSpace(rest[1:])}, true
 	}
 	if rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n' || rest[0] == '\r' {
-		return strings.TrimSpace(rest), true
+		return IgnoreDirective{All: true, Reason: strings.TrimSpace(rest)}, true
 	}
-	return "", false
+	return IgnoreDirective{}, false
 }
 
-func setIgnoreReason(ignored map[int]string, line int, reason string) {
-	if existing, ok := ignored[line]; !ok || existing == "" {
-		ignored[line] = reason
+func mergeIgnoreDirective(ignored map[int]IgnoreDirective, line int, incoming IgnoreDirective) {
+	existing, ok := ignored[line]
+	if !ok {
+		cloned := IgnoreDirective{All: incoming.All, Reason: incoming.Reason}
+		if len(incoming.Rules) != 0 {
+			cloned.Rules = make(map[string]bool, len(incoming.Rules))
+			for r := range incoming.Rules {
+				cloned.Rules[r] = true
+			}
+		}
+		ignored[line] = cloned
+		return
 	}
+	existing.All = existing.All || incoming.All
+	if existing.Reason == "" {
+		existing.Reason = incoming.Reason
+	}
+	if len(incoming.Rules) != 0 {
+		if existing.Rules == nil {
+			existing.Rules = make(map[string]bool, len(incoming.Rules))
+		}
+		for r := range incoming.Rules {
+			existing.Rules[r] = true
+		}
+	}
+	ignored[line] = existing
 }

@@ -131,7 +131,11 @@ func TestCandidateDiagnosticsRejectUnrelatedFailedBuild(t *testing.T) {
 {"ImportPath":"example.org/other","Action":"build-fail"}
 `))
 	run := commandResult{diagnostics: output.diagnostics, failedBuilds: output.failedBuilds}
-	if diagnostics := candidateDiagnostics(run, "/tmp", "/tmp/overlay/source-0.go"); len(diagnostics) != 0 {
+	if diagnostics := candidateDiagnostics(run, "/tmp", "/tmp/overlay/source-0.go", ""); len(diagnostics) != 0 {
 		t.Fatalf("candidate errors masked an unrelated build failure: %+v", diagnostics)
+	}
+	run.kind = "build-error"
+	if reason, ok := nonViableReason(run); ok {
+		t.Fatalf("nonViableReason masked an unrelated build failure: %q", reason)
 	}
 }

@@ -26,7 +26,7 @@ func previousTestSelection(ctx context.Context, cfg Config) ([]target.Replacemen
 		return nil, nil, nil
 	}
 	cfg = selectedTestConfig(cfg)
-	packages, err := resolveTestPackages(ctx, cfg)
+	packages, _, err := resolveTestPackages(ctx, cfg, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -44,7 +44,7 @@ func previousTestSelection(ctx context.Context, cfg Config) ([]target.Replacemen
 		if err != nil {
 			return nil, nil, err
 		}
-		prior, err := resolveTestPackages(ctx, cfg, overlay)
+		prior, _, err := resolveTestPackages(ctx, cfg, nil, overlay)
 		if err != nil {
 			// The old overlay will receive an explicit unconfirmed baseline verdict.
 			return slices.Concat(testFiles, testdataFiles), packages, nil
@@ -104,7 +104,7 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 		return err
 	}
 	setup, cancel := context.WithTimeout(ctx, s.cfg.BuildTimeout)
-	prior.testPackages, err = resolveTestPackages(setup, selectedTestConfig(s.cfg), baselineOverlay)
+	prior.testPackages, prior.resolvedTestPatterns, err = resolveTestPackages(setup, selectedTestConfig(s.cfg), s.packages, baselineOverlay)
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {

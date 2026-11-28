@@ -1,8 +1,10 @@
 package reporting
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,14 +15,25 @@ import (
 
 const baselineSchema = 1
 
-// Baseline holds the stable IDs of previously accepted gaps.
+// BaselineEntry describes one accepted gap in a baseline snapshot.
+type BaselineEntry struct {
+	ID         string `json:"id"`
+	File       string `json:"file,omitempty"`
+	Rule       string `json:"rule,omitempty"`
+	Expression string `json:"expression,omitempty"`
+	Mutation   string `json:"mutation,omitempty"`
+	Reason     string `json:"reason"`
+}
+
+// Baseline holds the stable IDs (and optional human reasons) of previously accepted gaps.
 type Baseline struct {
-	ids map[string]struct{}
+	ids     map[string]struct{}
+	reasons map[string]string
 }
 
 type baselineDocument struct {
-	Schema int      `json:"schema"`
-	IDs    []string `json:"ids"`
+	Schema int             `json:"schema"`
+	IDs    []BaselineEntry `json:"ids"`
 }
 
 // Suppresses reports whether a known gap may be hidden without hiding errors.
@@ -32,28 +45,72 @@ func (b Baseline) Suppresses(finding campaign.Finding, id func(campaign.Finding)
 	return known
 }
 
+// Reason returns the recorded reason for a baseline ID, if any.
+func (b Baseline) Reason(id string) string {
+	return b.reasons[id]
+}
+
 // ReadBaseline loads a versioned stable-ID snapshot.
+// Elements of "ids" may be either plain strings (legacy format) or rich objects with an "id" field.
 func ReadBaseline(path string) (Baseline, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Baseline{}, err
 	}
-	var document baselineDocument
-	if err := json.Unmarshal(data, &document); err != nil {
+	var raw struct {
+		Schema int               `json:"schema"`
+		IDs    []json.RawMessage `json:"ids"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&raw); err != nil {
 		return Baseline{}, fmt.Errorf("baseline %q: %w", path, err)
 	}
-	if document.Schema != baselineSchema {
-		return Baseline{}, fmt.Errorf("baseline %q has unsupported schema %d", path, document.Schema)
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return Baseline{}, fmt.Errorf("baseline %q: trailing JSON data", path)
 	}
-	if document.IDs == nil {
+	if raw.Schema != baselineSchema {
+		return Baseline{}, fmt.Errorf("baseline %q has unsupported schema %d", path, raw.Schema)
+	}
+	if raw.IDs == nil {
 		return Baseline{}, fmt.Errorf("baseline %q is missing an ids array", path)
 	}
-	known := Baseline{ids: make(map[string]struct{}, len(document.IDs))}
-	for _, id := range document.IDs {
-		if strings.TrimSpace(id) == "" {
-			return Baseline{}, fmt.Errorf("baseline %q contains an empty ID", path)
+	known := Baseline{
+		ids:     make(map[string]struct{}, len(raw.IDs)),
+		reasons: make(map[string]string),
+	}
+	for _, elem := range raw.IDs {
+		trimmed := bytes.TrimSpace(elem)
+		if len(trimmed) == 0 {
+			return Baseline{}, fmt.Errorf("baseline %q contains an empty entry", path)
 		}
-		known.ids[id] = struct{}{}
+		switch trimmed[0] {
+		case '"':
+			var id string
+			if err := json.Unmarshal(trimmed, &id); err != nil {
+				return Baseline{}, fmt.Errorf("baseline %q: %w", path, err)
+			}
+			if strings.TrimSpace(id) == "" {
+				return Baseline{}, fmt.Errorf("baseline %q contains an empty ID", path)
+			}
+			known.ids[id] = struct{}{}
+		case '{':
+			var entry BaselineEntry
+			entryDec := json.NewDecoder(bytes.NewReader(trimmed))
+			entryDec.DisallowUnknownFields()
+			if err := entryDec.Decode(&entry); err != nil {
+				return Baseline{}, fmt.Errorf("baseline %q: %w", path, err)
+			}
+			if strings.TrimSpace(entry.ID) == "" {
+				return Baseline{}, fmt.Errorf("baseline %q contains an empty ID", path)
+			}
+			known.ids[entry.ID] = struct{}{}
+			if entry.Reason != "" {
+				known.reasons[entry.ID] = entry.Reason
+			}
+		default:
+			return Baseline{}, fmt.Errorf("baseline %q: unsupported ids element %s", path, string(trimmed))
+		}
 	}
 	return known, nil
 }
@@ -64,10 +121,14 @@ func WriteBaseline(path string, report campaign.Report, id func(campaign.Finding
 	return err
 }
 
-// WriteBaselineCount saves one complete set of known gaps in stable ID order
-// and returns the number of unique IDs written.
+// WriteBaselineCount saves one complete set of known gaps in stable ID order,
+// preserving existing reasons from path when present, and returns the number of unique IDs written.
 func WriteBaselineCount(path string, report campaign.Report, id func(campaign.Finding) string) (int, error) {
-	document := baselineDocument{Schema: baselineSchema, IDs: []string{}}
+	var existingReasons map[string]string
+	if prev, err := ReadBaseline(path); err == nil {
+		existingReasons = prev.reasons
+	}
+	byID := make(map[string]BaselineEntry)
 	for _, finding := range report.Findings {
 		if !IsGap(finding.Status) {
 			continue
@@ -76,10 +137,28 @@ func WriteBaselineCount(path string, report campaign.Report, id func(campaign.Fi
 		if strings.TrimSpace(stableID) == "" {
 			return 0, fmt.Errorf("baseline %q: gap at %s:%d has no stable ID", path, finding.File, finding.Line)
 		}
-		document.IDs = append(document.IDs, stableID)
+		if _, exists := byID[stableID]; exists {
+			continue
+		}
+		byID[stableID] = BaselineEntry{
+			ID:         stableID,
+			File:       finding.File,
+			Rule:       finding.Rule,
+			Expression: finding.Expression,
+			Mutation:   finding.Mutation,
+			Reason:     existingReasons[stableID],
+		}
 	}
-	slices.Sort(document.IDs)
-	document.IDs = slices.Compact(document.IDs)
+	document := baselineDocument{
+		Schema: baselineSchema,
+		IDs:    make([]BaselineEntry, 0, len(byID)),
+	}
+	for _, entry := range byID {
+		document.IDs = append(document.IDs, entry)
+	}
+	slices.SortFunc(document.IDs, func(a, b BaselineEntry) int {
+		return strings.Compare(a.ID, b.ID)
+	})
 	if err := publishBaseline(path, document); err != nil {
 		return 0, err
 	}
@@ -94,6 +173,7 @@ func publishBaseline(path string, document baselineDocument) error {
 	defer os.Remove(file.Name())
 	defer file.Close()
 	encoder := json.NewEncoder(file)
+	encoder.SetEscapeHTML(false)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(document); err != nil {
 		return err

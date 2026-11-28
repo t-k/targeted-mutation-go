@@ -201,13 +201,15 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 	overlayFile := filepath.Join(dir, fmt.Sprintf("source-%d.go", len(s.testOverlays)))
 	serial := *s
 	serial.cfg.Jobs = 1
-	needsCompileCheck := len(s.cfg.TestPatterns) != 0 && job.pkgPath != "" && !s.testedDeps[job.pkgPath]
-	if needsCompileCheck {
+
+	// If baseline coverage proves this AST edit lies entirely inside uncovered code,
+	// verify compilation without starting TestMain / external test dependencies.
+	if job.edit != nil && !s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional &&
+		s.coverage.isUncovered(job.pkgPath, job.edit.File, job.edit.StartLine, job.edit.EndLine) {
 		check := serial.compilePackageOverlay(ctx, dir, overlay, job.pkgPath)
 		result.runs++
-		var checkDiags []compilerDiagnostic
-		if check.kind == "build-error" && job.edit != nil {
-			checkDiags = candidateDiagnostics(check, s.cfg.Dir, overlayFile)
+		if check.kind == "build-error" {
+			checkDiags := candidateDiagnostics(check, s.cfg.Dir, overlayFile, file.Path)
 			if repaired := repairUnused(file.Data, overlayFile, checkDiags); repaired != nil {
 				file.Data = repaired
 				if err := os.WriteFile(overlayFile, repaired, 0600); err != nil {
@@ -216,39 +218,100 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 				}
 				check = serial.compilePackageOverlay(ctx, dir, overlay, job.pkgPath)
 				result.runs++
-				checkDiags = candidateDiagnostics(check, s.cfg.Dir, overlayFile)
+			}
+		}
+		result.finding.Evidence = "source-replay"
+		if check.kind == "passed" {
+			result.finding.Status = "source-survivor"
+			return result
+		}
+		if reason, ok := nonViableReason(check); ok {
+			result.finding.Status, result.finding.Detail = "non-viable", reason
+		} else {
+			result.finding.Status, result.finding.Detail = check.kind, check.detail
+		}
+		return result
+	}
+
+	selectedTests := s.relevantTestPackages(job.pkgPath, baseline)
+	needsCompileCheck := len(s.cfg.TestPatterns) != 0 && job.pkgPath != "" && !s.testedDeps[job.pkgPath]
+	if needsCompileCheck {
+		check := serial.compilePackageOverlay(ctx, dir, overlay, job.pkgPath)
+		result.runs++
+		if check.kind == "build-error" && job.edit != nil {
+			checkDiags := candidateDiagnostics(check, s.cfg.Dir, overlayFile, file.Path)
+			if repaired := repairUnused(file.Data, overlayFile, checkDiags); repaired != nil {
+				file.Data = repaired
+				if err := os.WriteFile(overlayFile, repaired, 0600); err != nil {
+					result.err = err
+					return result
+				}
+				check = serial.compilePackageOverlay(ctx, dir, overlay, job.pkgPath)
+				result.runs++
 			}
 		}
 		if check.kind != "passed" {
 			result.finding.Evidence = "source-replay"
-			if check.kind == "build-error" && len(checkDiags) != 0 {
-				result.finding.Status, result.finding.Detail = "non-viable", checkDiags[0].message
+			if reason, ok := nonViableReason(check); ok && job.edit != nil {
+				result.finding.Status, result.finding.Detail = "non-viable", reason
 			} else {
 				result.finding.Status, result.finding.Detail = check.kind, check.detail
 			}
 			return result
 		}
 	}
-	run := serial.goTestMutant(ctx, overlay, s.testPatterns()...)
-	result.runs++
-	var diagnostics []compilerDiagnostic
+	runTestSet := func() (commandResult, int) {
+		// When multiple test packages cover job.pkgPath and the target's own package is first,
+		// run the local package first so fast unit tests kill mutants before slower importers.
+		if len(selectedTests) > 1 && selectedTests[0] == job.pkgPath && len(s.virtualDirs) == 0 {
+			first := serial.runWithInfraRetries(ctx, "source replay", func() commandResult {
+				return serial.goTestMutant(ctx, overlay, selectedTests[0])
+			})
+			runs := 1
+			if first.kind != "passed" {
+				return first, runs
+			}
+			if !baselineSubsetMatches(baseline, first, selectedTests[:1]) {
+				first.packages = nil // trigger inventory mismatch check below
+				return first, runs
+			}
+			rest := serial.runWithInfraRetries(ctx, "source replay", func() commandResult {
+				return serial.goTestMutant(ctx, overlay, selectedTests[1:]...)
+			})
+			runs++
+			if rest.kind == "passed" {
+				merged := mergeCommandResults(first, rest)
+				return merged, runs
+			}
+			return rest, runs
+		}
+		patterns := selectedTests
+		if len(patterns) == 0 {
+			patterns = s.testPatterns()
+		}
+		res := serial.runWithInfraRetries(ctx, "source replay", func() commandResult {
+			return serial.goTestMutant(ctx, overlay, patterns...)
+		})
+		return res, 1
+	}
+	run, nRuns := runTestSet()
+	result.runs += nRuns
 	if run.kind == "build-error" && job.edit != nil {
-		diagnostics = candidateDiagnostics(run, s.cfg.Dir, overlayFile)
+		diagnostics := candidateDiagnostics(run, s.cfg.Dir, overlayFile, file.Path)
 		if repaired := repairUnused(file.Data, overlayFile, diagnostics); repaired != nil {
 			if err := os.WriteFile(overlayFile, repaired, 0600); err != nil {
 				result.err = err
 				return result
 			}
-			run = serial.goTestMutant(ctx, overlay, s.testPatterns()...)
-			result.runs++
-			diagnostics = candidateDiagnostics(run, s.cfg.Dir, overlayFile)
+			run, nRuns = runTestSet()
+			result.runs += nRuns
 		}
 	}
 	f := &result.finding
 	f.Evidence = "source-replay"
 	switch {
 	case run.kind == "passed":
-		if !maps.Equal(baseline.packages, run.packages) || !maps.EqualFunc(baseline.inventory, run.inventory, sameInventory) {
+		if !baselineSubsetMatches(baseline, run, selectedTests) {
 			f.Status, f.Detail = "unstable", "source replay ran a different test inventory"
 		} else if f.Rule == "revert" {
 			f.Status = "untested-change"
@@ -257,8 +320,19 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 		}
 	case run.kind == "failed":
 		f.Status, f.Tests = "killed", run.failed
-	case run.kind == "build-error" && len(diagnostics) != 0:
-		f.Status, f.Detail = "non-viable", diagnostics[0].message
+		if run.crashed {
+			if run.crashReason != "" {
+				f.Detail = "killed by crash: " + run.crashReason
+			} else {
+				f.Detail = "killed by crash"
+			}
+		}
+	case run.kind == "build-error" && job.edit != nil:
+		if reason, ok := nonViableReason(run); ok {
+			f.Status, f.Detail = "non-viable", reason
+		} else {
+			f.Status, f.Detail = run.kind, run.detail
+		}
 	default:
 		f.Status, f.Detail = run.kind, run.detail
 		if run.kind == "timeout" && run.testTimedOut && run.elapsed+s.cfg.Timeout/10 >= s.cfg.Timeout {
@@ -268,11 +342,57 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 	return result
 }
 
+func (s *session) relevantTestPackages(pkgPath string, baseline commandResult) []string {
+	if pkgPath == "" || len(s.virtualDirs) != 0 || len(s.testPkgsForTarget) == 0 {
+		return nil
+	}
+	candidates := s.testPkgsForTarget[pkgPath]
+	if len(candidates) == 0 {
+		return nil
+	}
+	var passing []string
+	for _, tp := range candidates {
+		if baseline.packages[tp] == "pass" && len(baseline.inventory[tp]) > 0 {
+			passing = append(passing, tp)
+		}
+	}
+	return passing
+}
+
+func baselineSubsetMatches(baseline, run commandResult, subset []string) bool {
+	if len(subset) == 0 {
+		return maps.Equal(baseline.packages, run.packages) && maps.EqualFunc(baseline.inventory, run.inventory, sameInventory)
+	}
+	if len(run.packages) != len(subset) {
+		return false
+	}
+	for _, pkg := range subset {
+		if run.packages[pkg] != baseline.packages[pkg] {
+			return false
+		}
+		if !sameInventory(baseline.inventory[pkg], run.inventory[pkg]) {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeCommandResults(a, b commandResult) commandResult {
+	merged := b
+	merged.packages = make(map[string]string, len(a.packages)+len(b.packages))
+	maps.Copy(merged.packages, a.packages)
+	maps.Copy(merged.packages, b.packages)
+	merged.inventory = make(map[string][]string, len(a.inventory)+len(b.inventory))
+	maps.Copy(merged.inventory, a.inventory)
+	maps.Copy(merged.inventory, b.inventory)
+	return merged
+}
+
 func (s *session) compilePackageOverlay(ctx context.Context, dir, overlay, pkgPath string) commandResult {
 	outBin := filepath.Join(dir, "compile-check.test"+exeSuffix())
 	defer os.Remove(outBin)
 	args := []string{"test", "-json", "-c", "-o", outBin, "-p=1", "-vet=off", "-overlay=" + overlay}
 	args = append(args, s.buildFlags()...)
 	args = append(args, pkgPath)
-	return runCommand(ctx, s.cfg.BuildTimeout, s.cfg.Dir, s.workerEnv(), "go", args...)
+	return runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, s.workerEnv(), "go", args...)
 }

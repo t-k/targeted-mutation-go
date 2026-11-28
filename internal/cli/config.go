@@ -23,6 +23,8 @@ type fileConfig struct {
 	Timeout           *time.Duration
 	TimeoutRecheck    *string
 	BuildTimeout      *time.Duration
+	KillGrace         *time.Duration
+	InfraRetries      *int
 	Full              *bool
 	SourceOnly        *bool
 	IncludeGenerated  *bool
@@ -39,6 +41,7 @@ type fileConfig struct {
 	Format            *string
 	Baseline          *string
 	Checkpoint        *string
+	CheckpointReset   *bool
 	WitnessPackage    *string
 
 	hasPatterns      bool
@@ -221,6 +224,28 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: invalid duration %q: %w", key, s, err)
 		}
 		cfg.BuildTimeout = &d
+	case "kill_grace":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("%s: invalid duration %q: %w", key, s, err)
+		}
+		cfg.KillGrace = &d
+	case "infra_retries":
+		n, err := parseTOMLInt(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.InfraRetries = &n
+	case "checkpoint_reset_on_mismatch":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.CheckpointReset = &b
 	case "jobs":
 		n, err := parseTOMLInt(val)
 		if err != nil {
@@ -348,6 +373,16 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	}
 	if fc.BuildTimeout != nil && !setFlags["build-timeout"] {
 		cfg.BuildTimeout = *fc.BuildTimeout
+	}
+	if fc.KillGrace != nil && !setFlags["kill-grace"] {
+		cfg.KillGrace = *fc.KillGrace
+		cfg.KillGraceExplicit = true
+	}
+	if fc.InfraRetries != nil && !setFlags["infra-retries"] {
+		cfg.InfraRetries = *fc.InfraRetries
+	}
+	if fc.CheckpointReset != nil && !setFlags["checkpoint-reset-on-mismatch"] {
+		cfg.CheckpointReset = *fc.CheckpointReset
 	}
 	if fc.Full != nil && !setFlags["full"] {
 		cfg.Full = *fc.Full

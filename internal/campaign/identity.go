@@ -79,6 +79,9 @@ func (s *session) enabled(f Finding) bool {
 	if slices.Contains(s.cfg.ExcludeRules, f.Rule) {
 		return false
 	}
+	if f.RuleCategory != "" && slices.Contains(s.cfg.ExcludeRules, f.Rule+":"+f.RuleCategory) {
+		return false
+	}
 	if s.shard.total <= 1 {
 		return true
 	}

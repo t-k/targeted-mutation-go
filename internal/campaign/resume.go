@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -34,6 +35,12 @@ func (s *session) openCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("compute checkpoint fingerprint: %w", err)
 	}
 	s.journal, err = checkpoint.Open[Finding](path, fingerprint)
+	if err != nil && errors.Is(err, checkpoint.ErrFingerprint) && s.cfg.CheckpointReset {
+		if s.cfg.Warn != nil {
+			fmt.Fprintf(s.cfg.Warn, "warning: checkpoint fingerprint mismatch for %s; resetting checkpoint\n", path)
+		}
+		s.journal, err = checkpoint.Reset[Finding](path, fingerprint)
+	}
 	return err
 }
 
@@ -41,9 +48,13 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	state := sha256.New()
 	cfg := s.cfg
 	cfg.Checkpoint = ""
+	cfg.CheckpointReset = false
+	cfg.KillGrace = 0
+	cfg.KillGraceExplicit = false
+	cfg.InfraRetries = 0
 	env := cleanEnv()
 	slices.Sort(env)
-	writeHash(state, stableHash("tmt-go-checkpoint-v1", cfg, s.env, env))
+	writeHash(state, stableHash("tmt-go-checkpoint-v2", cfg, s.env, env))
 	if cfg.Since != "" {
 		revision, err := git(ctx, cfg.Dir, "rev-parse", "--verify", "--end-of-options", cfg.Since+"^{commit}")
 		if err != nil {
@@ -93,13 +104,28 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	if err := addFile(tool); err != nil {
 		return "", err
 	}
-	if err := addTree(workspace); err != nil {
-		return "", err
+	if filepath.IsAbs(s.env.GOWORK) {
+		if err := addFile(s.env.GOWORK); err != nil {
+			return "", err
+		}
+	}
+	if filepath.IsAbs(s.env.GOMOD) && s.env.GOMOD != os.DevNull {
+		if err := addFile(s.env.GOMOD); err != nil {
+			return "", err
+		}
 	}
 	if err := s.fingerprintDependencies(ctx, addFile, addTree); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(state.Sum(nil)), nil
+}
+
+func isIgnoredCheckpointDir(name string) bool {
+	switch name {
+	case ".git", ".worktree", ".worktrees", ".claude", "node_modules", "docs.local":
+		return true
+	}
+	return false
 }
 
 func hashTree(ctx context.Context, root string, addFile func(string) error) error {
@@ -111,7 +137,7 @@ func hashTree(ctx context.Context, root string, addFile func(string) error) erro
 			return err
 		}
 		name := entry.Name()
-		if entry.IsDir() && (name == ".git" || name == ".worktree" || name == "node_modules" || name == "docs.local") {
+		if entry.IsDir() && isIgnoredCheckpointDir(name) {
 			return filepath.SkipDir
 		}
 		if name == ".git" {
@@ -124,19 +150,48 @@ func hashTree(ctx context.Context, root string, addFile func(string) error) erro
 	})
 }
 
+func hashPackageDirFixtures(ctx context.Context, pkgDir string, addFile, addTree func(string) error) error {
+	entries, err := os.ReadDir(pkgDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := entry.Name()
+		if isIgnoredCheckpointDir(name) {
+			continue
+		}
+		full := filepath.Join(pkgDir, name)
+		if entry.IsDir() {
+			if name == "testdata" {
+				if err := addTree(full); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := addFile(full); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *session) fingerprintDependencies(ctx context.Context, addFile, addTree func(string) error) error {
 	args := append([]string{"list", "-deps", "-test", "-json"}, s.buildFlags()...)
 	args = append(args, append(slices.Clone(s.cfg.Patterns), s.testPatterns()...)...)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Env, cmd.Dir = cleanEnv(), s.cfg.Dir
-	configureProcess(cmd)
+	configureProcessGrace(cmd, s.killGrace())
 	out, err := cmd.Output()
-	cleanupProcess(cmd)
+	cleanupProcessGrace(cmd, 0)
 	if err != nil {
 		return fmt.Errorf("go list dependency files: %w", err)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(out))
-	var files, localRoots []string
+	var files, localPkgDirs []string
 	for {
 		var pkg struct {
 			Dir                                                                  string
@@ -159,10 +214,8 @@ func (s *session) fingerprintDependencies(ctx context.Context, addFile, addTree 
 			if module.GoMod != "" {
 				files = append(files, module.GoMod)
 			}
-			if module.Main && module.Dir != "" {
-				localRoots = append(localRoots, module.Dir)
-			} else if module.Replace != nil && module.Replace.Dir != "" && module.Replace.Version == "" {
-				localRoots = append(localRoots, module.Replace.Dir)
+			if (module.Main || (module.Replace != nil && module.Replace.Dir != "" && module.Replace.Version == "")) && pkg.Dir != "" {
+				localPkgDirs = append(localPkgDirs, pkg.Dir)
 			}
 		}
 		for _, file := range slices.Concat(pkg.GoFiles, pkg.CgoFiles, pkg.TestGoFiles, pkg.XTestGoFiles,
@@ -174,9 +227,9 @@ func (s *session) fingerprintDependencies(ctx context.Context, addFile, addTree 
 			files = append(files, filepath.Clean(file))
 		}
 	}
-	slices.Sort(localRoots)
-	for _, root := range slices.Compact(localRoots) {
-		if err := addTree(root); err != nil {
+	slices.Sort(localPkgDirs)
+	for _, dir := range slices.Compact(localPkgDirs) {
+		if err := hashPackageDirFixtures(ctx, dir, addFile, addTree); err != nil {
 			return err
 		}
 	}

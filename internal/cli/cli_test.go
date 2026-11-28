@@ -363,3 +363,36 @@ func TestWriteTextGroupsDistinctMutantValues(t *testing.T) {
 		t.Fatalf("expected distinct mutant return values to be preserved, got:\n%s", got)
 	}
 }
+
+func TestCLIV04FlagsAndConfig(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.org/cliv04\n\ngo 1.26.0\n",
+		".tmt.toml": `[analyze]
+kill_grace = "2s"
+infra_retries = 1
+checkpoint_reset_on_mismatch = true
+`,
+		"lib.go":      "package cliv04\nfunc Ok(x int) bool { return x >= 1 }\n",
+		"lib_test.go": "package cliv04\nimport \"testing\"\nfunc TestOk(t *testing.T) { if !Ok(1) || Ok(0) { t.Fatal(\"fail\") } }\n",
+	}
+	for path, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--jobs=1", "."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected exit 0 with .tmt.toml v0.4 keys, got %d: %s", code, &stderr)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--kill-grace=-1s", "."}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for negative --kill-grace, got %d", code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--infra-retries=-1", "."}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for negative --infra-retries, got %d", code)
+	}
+}

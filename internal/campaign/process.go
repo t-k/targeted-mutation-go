@@ -38,6 +38,8 @@ type commandResult struct {
 	hasTestElapsed   bool
 	deadlineExceeded bool
 	testTimedOut     bool
+	crashed          bool
+	crashReason      string
 }
 
 func environment(ctx context.Context, dir string) (goEnvironment, error) {
@@ -133,6 +135,10 @@ func binaryEnv(env goEnvironment, trace, mutation string) []string {
 }
 
 func runCommand(ctx context.Context, limit time.Duration, dir string, env []string, path string, args ...string) commandResult {
+	return runCommandGrace(ctx, limit, defaultKillGrace, dir, env, path, args...)
+}
+
+func runCommandGrace(ctx context.Context, limit, grace time.Duration, dir string, env []string, path string, args ...string) commandResult {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
@@ -140,11 +146,16 @@ func runCommand(ctx context.Context, limit time.Duration, dir string, env []stri
 	cmd.Env = append(env, "PWD="+dir)
 	output := commandOutput{direct: filepath.IsAbs(path)}
 	cmd.Stdout, cmd.Stderr = &output, &output
-	configureProcess(cmd)
+	configureProcessGrace(cmd, grace)
 	start := time.Now()
 	err := cmd.Run()
 	elapsed := time.Since(start)
-	cleanupProcess(cmd)
+	if ctx.Err() != nil {
+		// cmd.Cancel already sent SIGTERM and waited up to WaitDelay; reap any stragglers.
+		cleanupProcessGrace(cmd, 0)
+	} else {
+		cleanupProcessGrace(cmd, grace)
+	}
 	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
 		err = nil
 	}
@@ -168,6 +179,11 @@ func runCommand(ctx context.Context, limit time.Duration, dir string, env []stri
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && len(output.failed) != 0 {
 			result.kind = "failed"
+		} else if errors.As(err, &exit) && len(output.startedTests) != 0 && (output.crashed || hasFailedPackage(output.packages)) {
+			result.kind = "failed"
+			result.crashed = true
+			result.crashReason = output.crashReason
+			result.failed = output.inflightTests()
 		} else {
 			result.kind = "error"
 		}
@@ -176,6 +192,28 @@ func runCommand(ctx context.Context, limit time.Duration, dir string, env []stri
 		}
 	}
 	return result
+}
+
+func hasFailedPackage(packages map[string]string) bool {
+	for _, state := range packages {
+		if state == "fail" {
+			return true
+		}
+	}
+	return false
+}
+
+func isCrashLine(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "panic: test timed out after ") {
+		return "", false
+	}
+	for _, prefix := range []string{"panic: ", "fatal error: ", "SIGSEGV:", "SIGABRT:", "SIGBUS:", "SIGFPE:"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return trimmed, true
+		}
+	}
+	return "", false
 }
 
 type commandOutput struct {
@@ -190,11 +228,42 @@ type commandOutput struct {
 	packages        map[string]string
 	buildFailed     bool
 	timedOut        bool
+	crashed         bool
+	crashReason     string
+	startedTests    []string
+	finishedTests   map[string]bool
 	diagnostics     []compilerDiagnostic
 	moreDiagnostics bool
 	failedBuilds    map[string]bool
 	maxTestElapsed  time.Duration
 	hasTestElapsed  bool
+}
+
+func (o *commandOutput) inflightTests() []string {
+	var tests []string
+	for _, name := range o.startedTests {
+		if !o.finishedTests[name] && !slices.Contains(tests, name) {
+			tests = append(tests, name)
+		}
+	}
+	return tests
+}
+
+func (o *commandOutput) markFinished(test string) {
+	if o.finishedTests == nil {
+		o.finishedTests = make(map[string]bool)
+	}
+	o.finishedTests[test] = true
+}
+
+func (o *commandOutput) noteCrash(text string) {
+	if o.crashed {
+		return
+	}
+	if reason, ok := isCrashLine(text); ok {
+		o.crashed = true
+		o.crashReason = reason
+	}
 }
 
 func (o *commandOutput) Write(data []byte) (int, error) {
@@ -244,6 +313,7 @@ func (o *commandOutput) finish() {
 		return
 	}
 	if line[0] != '{' {
+		o.noteCrash(line)
 		return
 	}
 	var event struct {
@@ -295,6 +365,11 @@ func (o *commandOutput) finish() {
 				o.inventory = make(map[string][]string)
 			}
 			o.inventory[event.Package] = append(o.inventory[event.Package], event.Action+":"+event.Test)
+			if event.Action == "run" {
+				o.startedTests = append(o.startedTests, event.Test)
+			} else {
+				o.markFinished(event.Test)
+			}
 			if event.Action == "fail" {
 				o.failed = append(o.failed, event.Test)
 			}
@@ -302,6 +377,8 @@ func (o *commandOutput) finish() {
 	}
 	if strings.HasPrefix(event.Output, "panic: test timed out after ") {
 		o.timedOut = true
+	} else if event.Output != "" {
+		o.noteCrash(event.Output)
 	}
 }
 
@@ -310,6 +387,7 @@ func (o *commandOutput) recordBinary(line string) {
 		o.timedOut = true
 		return
 	}
+	o.noteCrash(line)
 	_, framed, ok := strings.Cut(line, "\x16")
 	if !ok {
 		return
@@ -318,6 +396,7 @@ func (o *commandOutput) recordBinary(line string) {
 	if test, ok := strings.CutPrefix(framed, "=== RUN   "); ok {
 		test = strings.TrimSpace(test)
 		o.tests = append(o.tests, test)
+		o.startedTests = append(o.startedTests, test)
 		o.events = append(o.events, "run:"+test)
 		return
 	}
@@ -327,6 +406,7 @@ func (o *commandOutput) recordBinary(line string) {
 			continue
 		}
 		test, _, _ = strings.Cut(test, " ")
+		o.markFinished(test)
 		o.events = append(o.events, strings.ToLower(status)+":"+test)
 		if status == "FAIL" {
 			o.failed = append(o.failed, test)

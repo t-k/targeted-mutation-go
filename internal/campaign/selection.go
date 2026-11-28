@@ -3,9 +3,11 @@ package campaign
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -16,36 +18,157 @@ import (
 )
 
 func (s *session) testPatterns() []string {
+	if len(s.resolvedTestPatterns) != 0 {
+		return s.resolvedTestPatterns
+	}
 	if len(s.cfg.TestPatterns) != 0 {
 		return s.cfg.TestPatterns
 	}
 	return s.cfg.Patterns
 }
 
-func resolveTestPackages(ctx context.Context, cfg Config, overlay ...string) ([]target.Package, error) {
-	options := &packages.Config{Context: ctx, Dir: cfg.Dir, Mode: packages.NeedName | packages.NeedFiles}
+func resolveImporterTestPackages(ctx context.Context, cfg Config, targetPkgs []target.Package, overlay ...string) ([]target.Package, error) {
+	if len(targetPkgs) == 0 && len(cfg.Patterns) != 0 {
+		options := &packages.Config{Context: ctx, Dir: cfg.Dir, Mode: packages.NeedName | packages.NeedFiles}
+		if cfg.Tags != "" {
+			options.BuildFlags = []string{"-tags=" + cfg.Tags}
+		}
+		if len(overlay) != 0 {
+			options.BuildFlags = append(options.BuildFlags, "-overlay="+overlay[0])
+		}
+		if loaded, err := packages.Load(options, cfg.Patterns...); err == nil {
+			for _, pkg := range loaded {
+				if pkg.PkgPath != "" {
+					targetPkgs = append(targetPkgs, target.Package{Path: pkg.PkgPath, Dir: pkg.Dir, Name: pkg.Name})
+				}
+			}
+		}
+	}
+	targetSet := make(map[string]bool, len(targetPkgs))
+	for _, p := range targetPkgs {
+		if p.Path != "" {
+			targetSet[p.Path] = true
+		}
+	}
+	args := []string{"list", "-json"}
 	if cfg.Tags != "" {
-		options.BuildFlags = []string{"-tags=" + cfg.Tags}
+		args = append(args, "-tags="+cfg.Tags)
 	}
 	if len(overlay) != 0 {
-		options.BuildFlags = append(options.BuildFlags, "-overlay="+overlay[0])
+		args = append(args, "-overlay="+overlay[0])
 	}
-	loaded, err := packages.Load(options, cfg.TestPatterns...)
+	args = append(args, "./...")
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Dir = cfg.Dir
+	cmd.Env = cleanEnv()
+	configureProcess(cmd)
+	out, err := cmd.Output()
+	cleanupProcess(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("load test packages: %w", err)
+		return nil, fmt.Errorf("resolve importers: %w", err)
 	}
-	if len(loaded) == 0 {
-		return nil, fmt.Errorf("no test packages match %s", strings.Join(cfg.TestPatterns, " "))
-	}
-	result := make([]target.Package, 0, len(loaded))
-	for _, pkg := range loaded {
-		if len(pkg.Errors) != 0 {
-			return nil, fmt.Errorf("load test package %s: %s", pkg.PkgPath, pkg.Errors[0])
+	var result []target.Package
+	decoder := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var pkg struct {
+			ImportPath   string
+			Dir          string
+			Name         string
+			Imports      []string
+			TestImports  []string
+			XTestImports []string
+			TestGoFiles  []string
+			XTestGoFiles []string
 		}
-		result = append(result, target.Package{Path: pkg.PkgPath, Dir: pkg.Dir, Name: pkg.Name})
+		if err := decoder.Decode(&pkg); err != nil {
+			break
+		}
+		if len(pkg.TestGoFiles)+len(pkg.XTestGoFiles) == 0 {
+			continue
+		}
+		matches := targetSet[pkg.ImportPath]
+		if !matches {
+			for _, imp := range slices.Concat(pkg.Imports, pkg.TestImports, pkg.XTestImports) {
+				if targetSet[imp] {
+					matches = true
+					break
+				}
+			}
+		}
+		if matches {
+			result = append(result, target.Package{Path: pkg.ImportPath, Dir: pkg.Dir, Name: pkg.Name})
+		}
 	}
 	slices.SortFunc(result, func(a, b target.Package) int { return strings.Compare(a.Path, b.Path) })
 	return result, nil
+}
+
+func resolveTestPackages(ctx context.Context, cfg Config, targetPkgs []target.Package, overlay ...string) ([]target.Package, []string, error) {
+	hasImporters := false
+	var explicit []string
+	for _, pat := range cfg.TestPatterns {
+		if pat == "importers" {
+			hasImporters = true
+		} else {
+			explicit = append(explicit, pat)
+		}
+	}
+	byPath := make(map[string]target.Package)
+	if hasImporters {
+		importers, err := resolveImporterTestPackages(ctx, cfg, targetPkgs, overlay...)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, pkg := range importers {
+			byPath[pkg.Path] = pkg
+		}
+	}
+	if len(explicit) != 0 {
+		options := &packages.Config{Context: ctx, Dir: cfg.Dir, Mode: packages.NeedName | packages.NeedFiles}
+		if cfg.Tags != "" {
+			options.BuildFlags = []string{"-tags=" + cfg.Tags}
+		}
+		if len(overlay) != 0 {
+			options.BuildFlags = append(options.BuildFlags, "-overlay="+overlay[0])
+		}
+		loaded, err := packages.Load(options, explicit...)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load test packages: %w", err)
+		}
+		if len(loaded) == 0 {
+			return nil, nil, fmt.Errorf("no test packages match %s", strings.Join(explicit, " "))
+		}
+		for _, pkg := range loaded {
+			if len(pkg.Errors) != 0 {
+				return nil, nil, fmt.Errorf("load test package %s: %s", pkg.PkgPath, pkg.Errors[0])
+			}
+			byPath[pkg.PkgPath] = target.Package{Path: pkg.PkgPath, Dir: pkg.Dir, Name: pkg.Name}
+		}
+	}
+	if len(byPath) == 0 {
+		if hasImporters {
+			// Fall back to target packages so zero-test handling reports cleanly.
+			patterns := make([]string, 0, len(targetPkgs))
+			for _, p := range targetPkgs {
+				patterns = append(patterns, p.Path)
+			}
+			return targetPkgs, patterns, nil
+		}
+		return nil, nil, fmt.Errorf("no test packages match %s", strings.Join(cfg.TestPatterns, " "))
+	}
+	result := make([]target.Package, 0, len(byPath))
+	for _, pkg := range byPath {
+		result = append(result, pkg)
+	}
+	slices.SortFunc(result, func(a, b target.Package) int { return strings.Compare(a.Path, b.Path) })
+	var patterns []string
+	if hasImporters {
+		patterns = make([]string, 0, len(result))
+		for _, pkg := range result {
+			patterns = append(patterns, pkg.Path)
+		}
+	}
+	return result, patterns, nil
 }
 
 func explicitScope(dir string, selectors []string) (target.Scope, error) {

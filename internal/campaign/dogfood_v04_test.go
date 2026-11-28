@@ -1,0 +1,446 @@
+package campaign
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDogfoodDuplicateCaseIsNonViable(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/dupcase\n\ngo 1.26.0\n")
+	fixture(t, dir, "mode.go", `package dupcase
+
+const (
+	ModeA = "a"
+	ModeB = ""
+)
+
+func Describe(m string) int {
+	switch m {
+	case ModeA:
+		return 1
+	case ModeB:
+		return 2
+	default:
+		return 0
+	}
+}
+`)
+	fixture(t, dir, "mode_test.go", `package dupcase
+import "testing"
+func TestDescribe(t *testing.T) {
+	if Describe(ModeA) != 1 || Describe(ModeB) != 2 || Describe("x") != 0 {
+		t.Fatal("unexpected")
+	}
+}
+`)
+	report, err := Run(t.Context(), Config{
+		Dir:        dir,
+		Patterns:   []string{"."},
+		SourceOnly: true,
+		Jobs:       1,
+		Timeout:    15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Incomplete != 0 {
+		t.Fatalf("expected 0 incomplete (duplicate case should be non-viable), got %d: %+v", report.Incomplete, report.Findings)
+	}
+	if report.Rejected == 0 {
+		t.Fatalf("expected at least 1 non-viable finding for duplicate case, got %+v", report)
+	}
+}
+
+func TestDogfoodCrashAfterTestStartIsKilled(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/crashkill\n\ngo 1.26.0\n")
+	fixture(t, dir, "lock.go", `package crashkill
+
+import "sync"
+
+func SafeWork() int {
+	var mu sync.Mutex
+	mu.Lock()
+	defer mu.Unlock()
+	return 1
+}
+`)
+	fixture(t, dir, "lock_test.go", `package crashkill
+import "testing"
+func TestSafeWork(t *testing.T) {
+	if SafeWork() != 1 {
+		t.Fatal("want 1")
+	}
+}
+`)
+	report, err := Run(t.Context(), Config{
+		Dir:            dir,
+		Patterns:       []string{"."},
+		SourceOnly:     true,
+		KilledFindings: true,
+		Jobs:           1,
+		Timeout:        15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Incomplete != 0 {
+		t.Fatalf("expected 0 incomplete (unlock-of-unlocked-mutex fatal should be killed), got %d: %+v", report.Incomplete, report.Findings)
+	}
+	sawCrashKill := false
+	for _, f := range report.Findings {
+		if f.Status == "killed" && strings.Contains(f.Detail, "killed by crash") {
+			sawCrashKill = true
+			break
+		}
+	}
+	if !sawCrashKill {
+		t.Fatalf("expected at least one crash-killed finding, got %+v", report.Findings)
+	}
+}
+
+func TestDogfoodZeroTestPackageEmitsSingleUntestedFinding(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/notestpkg\n\ngo 1.26.0\n")
+	fixture(t, dir, "lib.go", `package notestpkg
+func Calc(a, b int) int {
+	if a > b {
+		return a - b
+	}
+	return a + b
+}
+`)
+	var warn bytes.Buffer
+	report, err := Run(t.Context(), Config{
+		Dir:      dir,
+		Patterns: []string{"."},
+		Full:     true,
+		Jobs:     1,
+		Timeout:  15 * time.Second,
+		Warn:     &warn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.SourceRuns != 0 {
+		t.Fatalf("expected 0 source runs when 0 tests exist, got %d", report.SourceRuns)
+	}
+	if report.Survived != 0 || report.Incomplete != 0 {
+		t.Fatalf("expected 0 survived and 0 incomplete for untested package, got survived=%d incomplete=%d", report.Survived, report.Incomplete)
+	}
+	if len(report.Findings) != 1 || report.Findings[0].Status != "untested" {
+		t.Fatalf("expected 1 untested finding, got %+v", report.Findings)
+	}
+	if !strings.Contains(warn.String(), "importers") {
+		t.Fatalf("expected warning to mention importers, got %q", warn.String())
+	}
+}
+
+func TestDogfoodTestPackageImporters(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/impdemo\n\ngo 1.26.0\n")
+	fixture(t, dir, "helper/helper.go", `package helper
+func IsPositive(x int) bool {
+	return x > 0
+}
+`)
+	fixture(t, dir, "consumer/consumer_test.go", `package consumer
+import (
+	"testing"
+	"example.org/impdemo/helper"
+)
+func TestHelper(t *testing.T) {
+	if helper.IsPositive(0) {
+		t.Fatal("0 should not be positive")
+	}
+	if !helper.IsPositive(1) {
+		t.Fatal("1 should be positive")
+	}
+}
+`)
+	report, err := Run(t.Context(), Config{
+		Dir:          dir,
+		Patterns:     []string{"./helper"},
+		TestPatterns: []string{"importers"},
+		Jobs:         1,
+		Timeout:      15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Killed == 0 || report.Survived != 0 || report.Unreached != 0 {
+		t.Fatalf("expected importer tests to kill helper mutants, got %+v", report)
+	}
+}
+
+func TestDogfoodScopedIgnoreAndExcludeMessageLiterals(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/scoped\n\ngo 1.26.0\n")
+	fixture(t, dir, "svc.go", `package scoped
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+)
+
+func Check(limit int, kind string) error {
+	if limit > 50 { // tmt:ignore[boundary] equivalent threshold
+		slog.Info("limit exceeded")
+		return fmt.Errorf("too large: %d", limit)
+	}
+	if kind == "urn:problem:bad" {
+		return errors.New("bad kind")
+	}
+	return nil
+}
+`)
+	fixture(t, dir, "svc_test.go", `package scoped
+import "testing"
+func TestCheck(t *testing.T) {
+	_ = Check(100, "ok")
+}
+`)
+	report, err := Run(t.Context(), Config{
+		Dir:          dir,
+		Patterns:     []string{"."},
+		Full:         true,
+		ExcludeRules: []string{"string-literal:messages"},
+		Jobs:         1,
+		Timeout:      15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawNegation, sawDomainString bool
+	for _, f := range report.Findings {
+		if f.Line == 10 && f.Rule == "boundary" {
+			t.Fatalf("boundary on line 10 should have been suppressed by tmt:ignore[boundary]: %+v", f)
+		}
+		if f.Line == 10 && f.Rule == "negation" {
+			sawNegation = true
+		}
+		if f.Rule == "string-literal" && (f.Expression == `"limit exceeded"` || f.Expression == `"too large: %d"` || f.Expression == `"bad kind"`) {
+			t.Fatalf("message string literal should have been excluded: %+v", f)
+		}
+		if f.Rule == "string-literal" && f.Expression == `"urn:problem:bad"` {
+			sawDomainString = true
+		}
+	}
+	if !sawNegation {
+		t.Fatalf("expected negation on line 10 NOT to be suppressed by tmt:ignore[boundary]; findings=%+v", report.Findings)
+	}
+	if !sawDomainString {
+		t.Fatalf("expected domain string literal to remain evaluated; findings=%+v", report.Findings)
+	}
+}
+
+func TestDogfoodInfraRetriesRecoversPreTestFlake(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "attempt.marker")
+	fixture(t, dir, "go.mod", "module example.org/flakyinfra\n\ngo 1.26.0\n")
+	fixture(t, dir, "lib.go", `package flakyinfra
+func Ok(x int) bool { return x >= 1 }
+`)
+	fixture(t, dir, "lib_test.go", `package flakyinfra
+import (
+	"os"
+	"testing"
+)
+func TestMain(m *testing.M) {
+	marker := `+`"`+filepath.ToSlash(marker)+`"`+`
+	if _, err := os.Stat(marker); os.IsNotExist(err) {
+		_ = os.WriteFile(marker, []byte("1"), 0600)
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+func TestOk(t *testing.T) {
+	if !Ok(1) || Ok(0) {
+		t.Fatal("fail")
+	}
+}
+`)
+	var warn bytes.Buffer
+	report, err := Run(t.Context(), Config{
+		Dir:          dir,
+		Patterns:     []string{"."},
+		InfraRetries: 2,
+		Jobs:         1,
+		Timeout:      15 * time.Second,
+		Warn:         &warn,
+	})
+	if err != nil {
+		t.Fatalf("expected infra-retries to recover TestMain flake, got err=%v (warn=%s)", err, warn.String())
+	}
+	if report.Survived != 0 || report.Killed == 0 {
+		t.Fatalf("unexpected report after infra retry: %+v", report)
+	}
+	if !strings.Contains(warn.String(), "retrying (1/2)") {
+		t.Fatalf("expected retry warning, got %q", warn.String())
+	}
+}
+
+func TestDogfoodCoveragePrunesUncoveredSourceEdits(t *testing.T) {
+	dir := t.TempDir()
+	counterFile := filepath.Join(dir, "testmain.runs")
+	fixture(t, dir, "go.mod", "module example.org/covprune\n\ngo 1.26.0\n")
+	fixture(t, dir, "lib.go", `package covprune
+
+func Covered(x int) int {
+	return x + 1
+}
+
+func Uncovered(x int) string {
+	return "never called"
+}
+`)
+	fixture(t, dir, "lib_test.go", `package covprune
+import (
+	"os"
+	"testing"
+)
+func TestMain(m *testing.M) {
+	f, _ := os.OpenFile(`+"`"+filepath.ToSlash(counterFile)+"`"+`, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if f != nil {
+		_, _ = f.WriteString("x\n")
+		_ = f.Close()
+	}
+	os.Exit(m.Run())
+}
+func TestCovered(t *testing.T) {
+	if Covered(2) != 3 {
+		t.Fatal("want 3")
+	}
+}
+`)
+	report, err := Run(t.Context(), Config{
+		Dir:      dir,
+		Patterns: []string{"."},
+		Full:     true,
+		Lines:    []string{"lib.go:7-9"},
+		Jobs:     1,
+		Timeout:  15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Survived == 0 {
+		t.Fatalf("expected uncovered source-survivor findings, got %+v", report)
+	}
+	data, err := os.ReadFile(counterFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Baseline runs TestMain once; uncovered edits must be compile-checked without re-running TestMain.
+	runs := strings.Count(string(data), "x\n")
+	if runs != 1 {
+		t.Fatalf("expected TestMain to run only once (baseline), got %d runs", runs)
+	}
+}
+
+func TestDogfoodCheckpointScopedAndResetOnMismatch(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/ckptscope\n\ngo 1.26.0\n")
+	fixture(t, dir, "targetpkg/lib.go", "package targetpkg\nfunc Ready(x int) bool { return x >= 1 }\n")
+	fixture(t, dir, "targetpkg/lib_test.go", "package targetpkg\nimport \"testing\"\nfunc TestReady(t *testing.T) { if !Ready(1) || Ready(0) { t.Fatal(\"fail\") } }\n")
+	fixture(t, dir, "unrelated/other.go", "package unrelated\nfunc Foo() int { return 1 }\n")
+	fixture(t, dir, ".claude/worktrees/w1/scratch.go", "package scratch\n")
+
+	journalPath := filepath.Join(dir, "ckpt.jsonl")
+	cfg := Config{
+		Dir:        dir,
+		Patterns:   []string{"./targetpkg"},
+		Checkpoint: journalPath,
+		Jobs:       1,
+		Timeout:    15 * time.Second,
+	}
+	r1, err := Run(t.Context(), cfg)
+	if err != nil || r1.Killed == 0 {
+		t.Fatalf("initial run failed: err=%v report=%+v", err, r1)
+	}
+
+	// Mutating unrelated package and .claude/worktrees must NOT invalidate checkpoint.
+	fixture(t, dir, "unrelated/other.go", "package unrelated\nfunc Foo() int { return 2 }\n")
+	fixture(t, dir, ".claude/worktrees/w1/scratch.go", "package scratch\nvar x = 1\n")
+	r2, err := Run(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("unrelated edit invalidated checkpoint: %v", err)
+	}
+	if r2.Resumed == 0 {
+		t.Fatalf("expected checkpoint to resume after unrelated edits, got %+v", r2)
+	}
+
+	// Mutating actual target file DOES invalidate checkpoint; strict mode fails, reset mode warns & succeeds.
+	fixture(t, dir, "targetpkg/lib.go", "package targetpkg\nfunc Ready(x int) bool { return x >= 2 }\n")
+	fixture(t, dir, "targetpkg/lib_test.go", "package targetpkg\nimport \"testing\"\nfunc TestReady(t *testing.T) { if !Ready(2) || Ready(1) { t.Fatal(\"fail\") } }\n")
+	if _, err := Run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "fingerprint") {
+		t.Fatalf("expected strict checkpoint mismatch error, got %v", err)
+	}
+
+	var warn bytes.Buffer
+	cfg.CheckpointReset = true
+	cfg.Warn = &warn
+	r3, err := Run(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("expected reset-on-mismatch to succeed, got %v", err)
+	}
+	if r3.Killed == 0 || !strings.Contains(warn.String(), "resetting checkpoint") {
+		t.Fatalf("expected reset warning and fresh results, got warn=%q report=%+v", warn.String(), r3)
+	}
+}
+
+func TestDogfoodDirtyWorkingTreeWarning(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/dirty\n\ngo 1.26.0\n")
+	fixture(t, dir, "lib.go", "package dirty\nfunc Ok(x int) bool { return x >= 1 }\n")
+	fixture(t, dir, "lib_test.go", `package dirty
+import (
+	"os"
+	"testing"
+)
+func TestOk(t *testing.T) {
+	if !Ok(1) {
+		_ = os.WriteFile("rapid.fail", []byte("boom"), 0600)
+		t.Fatal("fail")
+	}
+}
+`)
+	runGit := func(args ...string) {
+		cmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("config", "commit.gpgsign", "false")
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	var warn bytes.Buffer
+	_, err := Run(t.Context(), Config{
+		Dir:      dir,
+		Patterns: []string{"."},
+		Jobs:     1,
+		Timeout:  15 * time.Second,
+		Warn:     &warn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(warn.String(), "rapid.fail") {
+		t.Fatalf("expected dirty working-tree warning mentioning rapid.fail, got %q", warn.String())
+	}
+}

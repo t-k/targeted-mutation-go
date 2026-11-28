@@ -64,6 +64,7 @@ type Finding struct {
 	Expression    string         `json:"expression,omitempty"`
 	Mutation      string         `json:"mutation,omitempty"`
 	Rule          string         `json:"rule,omitempty"`
+	RuleCategory  string         `json:"-"`
 	Detail        string         `json:"detail,omitempty"`
 	Packages      []string       `json:"packages,omitempty"`
 	Tests         []string       `json:"tests,omitempty"`

@@ -48,6 +48,7 @@ func TestEmptyBodyUsesStaticRejectionOnlyWhenGuaranteed(t *testing.T) {
 		cases = append(cases, expectation{i + 3, strings.LastIndex(line, "{") + 1, form != "inner" && result != "none"})
 	}
 	fixture(t, dir, "empty.go", source.String())
+	fixture(t, dir, "empty_test.go", "package empty\nimport \"testing\"\nfunc TestNoop(t *testing.T) {}\n")
 	full, err := Run(context.Background(), Config{Dir: dir, Full: true, Jobs: 2})
 	if err != nil {
 		t.Fatal(err)

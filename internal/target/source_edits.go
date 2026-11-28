@@ -76,7 +76,7 @@ func (e *sourceEdits) visit(node ast.Node, ancestors []ast.Node) bool {
 		if field, ok := parent.(*ast.Field); ok && field.Tag == n {
 			return false
 		}
-		e.literal(n)
+		e.literal(n, ancestors)
 	case *ast.Ident:
 		switch {
 		case e.builtin(n, "true"):
@@ -507,15 +507,19 @@ func (e *sourceEdits) unary(n *ast.UnaryExpr) {
 	}
 }
 
-func (e *sourceEdits) literal(n *ast.BasicLit) {
+func (e *sourceEdits) literal(n *ast.BasicLit, ancestors []ast.Node) {
 	switch n.Kind {
 	case token.STRING:
 		value, err := strconv.Unquote(n.Value)
 		if err == nil {
+			var edit *Edit
 			if value == "" {
-				e.replace(n, "string-literal", `"mutated"`)
+				edit = e.replace(n, "string-literal", `"mutated"`)
 			} else {
-				e.replace(n, "string-literal", `""`)
+				edit = e.replace(n, "string-literal", `""`)
+			}
+			if edit != nil && isMessageStringLiteral(n, ancestors, e.pkg) {
+				edit.Category = "messages"
 			}
 		}
 	case token.INT:
@@ -873,4 +877,83 @@ func (e *sourceEdits) errorf(n *ast.CallExpr) {
 
 func (e *sourceEdits) check(pos token.Pos, expression ast.Expr) bool {
 	return e.rawSource || types.CheckExpr(e.pkg.Fset, e.pkg.Types, pos, expression, nil) == nil
+}
+
+func isMessageStringLiteral(n *ast.BasicLit, ancestors []ast.Node, pkg *packages.Package) bool {
+	var child ast.Node = n
+	for i := len(ancestors) - 1; i >= 0; i-- {
+		parent := ancestors[i]
+		switch p := parent.(type) {
+		case *ast.ParenExpr:
+			child = p
+			continue
+		case *ast.BinaryExpr:
+			if p.Op == token.ADD {
+				child = p
+				continue
+			}
+			return false
+		case *ast.CallExpr:
+			if !slices.ContainsFunc(p.Args, func(arg ast.Expr) bool { return ast.Node(arg) == child }) {
+				return false
+			}
+			return isMessageCall(p, pkg)
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func isMessageCall(call *ast.CallExpr, pkg *packages.Package) bool {
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		return fn.Name == "panic"
+	case *ast.SelectorExpr:
+		name := fn.Sel.Name
+		if pkg != nil && pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.Uses[fn.Sel]; obj != nil && obj.Pkg() != nil {
+				switch obj.Pkg().Path() {
+				case "errors":
+					return name == "New"
+				case "fmt":
+					switch name {
+					case "Errorf", "Print", "Printf", "Println", "Fprint", "Fprintf", "Fprintln":
+						return true
+					}
+					return false
+				case "log", "log/slog":
+					return true
+				}
+			}
+		}
+		if id, ok := fn.X.(*ast.Ident); ok {
+			switch id.Name {
+			case "errors":
+				return name == "New"
+			case "fmt":
+				switch name {
+				case "Errorf", "Print", "Printf", "Println", "Fprint", "Fprintf", "Fprintln":
+					return true
+				}
+				return false
+			case "log", "slog":
+				return true
+			}
+		}
+		switch name {
+		case "Errorf",
+			"Debug", "Debugf", "Debugw", "DebugContext",
+			"Info", "Infof", "Infow", "InfoContext",
+			"Warn", "Warnf", "Warning", "Warningf", "Warnw", "WarnContext",
+			"Error", "Errorw", "ErrorContext",
+			"Fatal", "Fatalf", "Fatalln",
+			"Panic", "Panicf", "Panicln",
+			"DPanic", "DPanicf",
+			"Trace", "Tracef",
+			"Wrap", "Wrapf", "WithMessage", "WithMessagef":
+			return true
+		}
+	}
+	return false
 }

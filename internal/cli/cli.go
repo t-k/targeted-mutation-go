@@ -71,6 +71,8 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	options.DurationVar(&cfg.Timeout, "timeout", 0, "timeout per test package process (default: adaptive 5s + 5x test runtime)")
 	options.StringVar(&cfg.TimeoutRecheck, "timeout-recheck", "serial", "recheck parallel timeouts serially (serial or none)")
 	options.DurationVar(&cfg.BuildTimeout, "build-timeout", 5*time.Minute, "timeout per Go build or Go test command")
+	options.DurationVar(&cfg.KillGrace, "kill-grace", 5*time.Second, "grace period after SIGTERM before SIGKILL on Unix (0s for immediate SIGKILL)")
+	options.IntVar(&cfg.InfraRetries, "infra-retries", 0, "retry baseline or mutant runs up to N times when failing before any test starts")
 	options.BoolVar(&cfg.Full, "full", false, "also run the source mutation catalogue")
 	options.BoolVar(&cfg.SourceOnly, "source-only", false, "run the full catalogue as source mutations")
 	options.BoolVar(&cfg.IncludeGenerated, "include-generated", false, "also discover mutations in generated Go sources")
@@ -87,6 +89,7 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	options.BoolVar(&cfg.List, "list", false, "preview mutation candidates without running tests")
 	options.StringVar(&cfg.Shard, "shard", "", "select the zero-based shard K/N")
 	options.StringVar(&cfg.Checkpoint, "checkpoint", "", "resume completed mutations from a campaign journal")
+	options.BoolVar(&cfg.CheckpointReset, "checkpoint-reset-on-mismatch", false, "warn and reset the checkpoint journal when the campaign fingerprint does not match")
 	options.IntVar(&cfg.Audit, "audit", 0, "compare up to N completed probe mutations with the actual source edits")
 	options.Func("exclude-rule", "skip a mutation rule (repeatable)", func(value string) error {
 		cfg.ExcludeRules = append(cfg.ExcludeRules, value)
@@ -145,12 +148,19 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if setFlags["timeout"] {
 		cfg.TimeoutExplicit = true
 	}
+	if setFlags["kill-grace"] {
+		cfg.KillGraceExplicit = true
+	}
 	if *format != "text" && *format != "json" && *format != "jsonl" && *format != "sarif" {
 		fmt.Fprintf(safeErr, "invalid report format %q\n", *format)
 		return 1
 	}
 	if cfg.Jobs < 1 || (cfg.TimeoutExplicit && cfg.Timeout <= 0) || cfg.BuildTimeout <= 0 {
 		fmt.Fprintln(safeErr, "--jobs, --timeout, and --build-timeout must be positive")
+		return 1
+	}
+	if cfg.KillGrace < 0 || cfg.InfraRetries < 0 {
+		fmt.Fprintln(safeErr, "--kill-grace and --infra-retries must be non-negative")
 		return 1
 	}
 	if cfg.TimeoutRecheck != "serial" && cfg.TimeoutRecheck != "none" {

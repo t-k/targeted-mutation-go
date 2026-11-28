@@ -4,7 +4,6 @@ package campaign
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -35,6 +34,7 @@ type Config struct {
 	List              bool
 	Shard             string
 	Checkpoint        string
+	CheckpointReset   bool
 	Audit             int
 	Tags, Since       string
 	Comparison        string
@@ -43,6 +43,9 @@ type Config struct {
 	TimeoutExplicit   bool
 	TimeoutRecheck    string
 	BuildTimeout      time.Duration
+	KillGrace         time.Duration
+	KillGraceExplicit bool
+	InfraRetries      int
 	Full              bool
 	SourceOnly        bool
 	IncludeGenerated  bool
@@ -82,25 +85,28 @@ type jobResult struct {
 }
 
 type session struct {
-	cfg          Config
-	env          goEnvironment
-	scratch      string
-	packages     []target.Package
-	testPackages []target.Package
-	sites        []*target.Site
-	sources      []sourceJob
-	consumers    []consumer
-	overlay      string
-	replacements []target.Replacement
-	anchors      map[string][]sourceAnchor
-	ignored      map[string]map[int]string
-	shard        shardSelection
-	journal      *checkpoint.Journal[Finding]
-	baselineKey  string
-	testOverlays []target.Replacement
-	virtualDirs  map[string]string
-	testedDeps   map[string]bool
-	workerProcs  int
+	cfg                  Config
+	env                  goEnvironment
+	scratch              string
+	packages             []target.Package
+	testPackages         []target.Package
+	resolvedTestPatterns []string
+	sites                []*target.Site
+	sources              []sourceJob
+	consumers            []consumer
+	overlay              string
+	replacements         []target.Replacement
+	anchors              map[string][]sourceAnchor
+	ignored              map[string]map[int]target.IgnoreDirective
+	shard                shardSelection
+	journal              *checkpoint.Journal[Finding]
+	baselineKey          string
+	testOverlays         []target.Replacement
+	virtualDirs          map[string]string
+	testedDeps           map[string]bool
+	testPkgsForTarget    map[string][]string
+	coverage             coverageIndex
+	workerProcs          int
 }
 
 func Run(ctx context.Context, cfg Config) (Report, error) {
@@ -120,6 +126,15 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if cfg.BuildTimeout <= 0 {
 		cfg.BuildTimeout = 5 * time.Minute
+	}
+	if !cfg.KillGraceExplicit && cfg.KillGrace == 0 {
+		cfg.KillGrace = defaultKillGrace
+	}
+	if cfg.KillGrace < 0 {
+		return report, fmt.Errorf("kill-grace must be non-negative")
+	}
+	if cfg.InfraRetries < 0 {
+		return report, fmt.Errorf("infra-retries must be non-negative")
 	}
 	if len(cfg.Patterns) == 0 {
 		cfg.Patterns = []string{"./..."}
@@ -212,9 +227,16 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs}
 	if testPackages != nil {
 		s.testPackages = testPackages
+		if slices.Contains(cfg.TestPatterns, "importers") {
+			patterns := make([]string, 0, len(testPackages))
+			for _, pkg := range testPackages {
+				patterns = append(patterns, pkg.Path)
+			}
+			s.resolvedTestPatterns = patterns
+		}
 	} else if len(cfg.TestPatterns) != 0 && !cfg.List {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
-		s.testPackages, err = resolveTestPackages(setup, cfg)
+		s.testPackages, s.resolvedTestPatterns, err = resolveTestPackages(setup, cfg, packages)
 		cancel()
 		if err != nil {
 			return report, err
@@ -237,6 +259,15 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.preview(&report)
 		return report, ctx.Err()
 	}
+	var beforeDirty map[string]bool
+	if cfg.Warn != nil {
+		beforeDirty = gitStatusLines(ctx, cfg.Dir)
+		defer func() {
+			if beforeDirty != nil {
+				warnDirtyWorkingTree(ctx, cfg.Dir, beforeDirty, cfg.Warn)
+			}
+		}()
+	}
 	if cfg.Checkpoint != "" {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
 		err := s.openCheckpoint(setup)
@@ -246,9 +277,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		defer s.journal.Close()
 	}
-	if len(cfg.TestPatterns) != 0 && (cfg.Full || cfg.SourceOnly || cfg.Audit > 0) {
+	if len(s.sources) > 0 || cfg.Full || cfg.SourceOnly || cfg.Audit > 0 {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
-		s.testedDeps = s.resolveTestedDependencies(setup)
+		s.testedDeps, s.testPkgsForTarget = s.resolveTestPackageDeps(setup)
 		cancel()
 	}
 	baselineConfig := s
@@ -256,9 +287,30 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if !explicitTimeout {
 		baselineConfig.cfg.Timeout = min(s.cfg.BuildTimeout, 2*time.Minute)
 	}
-	base := baselineConfig.goTest(ctx, "", s.testPatterns()...)
+	var coverPath string
+	var coverPkgs []string
+	if len(s.sources) > 0 && !s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional && len(s.virtualDirs) == 0 {
+		for _, pkg := range s.packages {
+			if pkg.Path != "" {
+				coverPkgs = append(coverPkgs, pkg.Path)
+			}
+		}
+		if len(coverPkgs) > 0 {
+			coverPath = filepath.Join(scratch, "baseline.cover")
+		}
+	}
+	base := baselineConfig.runWithInfraRetries(ctx, "ordinary Go test baseline", func() commandResult {
+		if coverPath != "" {
+			_ = os.Remove(coverPath)
+			return baselineConfig.goTestBaselineWithCover(ctx, coverPath, coverPkgs, s.testPatterns()...)
+		}
+		return baselineConfig.goTest(ctx, "", s.testPatterns()...)
+	})
 	if base.kind != "passed" {
 		return report, fmt.Errorf("ordinary Go test baseline %s:\n%s", base.kind, base.detail)
+	}
+	if coverPath != "" {
+		s.coverage = parseCoverProfile(coverPath)
 	}
 	if s.cfg.TestRun != "" && countRunEvents(base.inventory) == 0 {
 		return report, fmt.Errorf("no tests matched --test %q", s.cfg.TestRun)
@@ -291,10 +343,31 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			targetCount = len(s.sources)
 		}
 		if s.cfg.RequireTests {
-			return report, fmt.Errorf("0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> to run tests from another package", targetCount)
+			return report, fmt.Errorf("0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package", targetCount)
 		}
 		if s.cfg.Warn != nil {
-			fmt.Fprintf(s.cfg.Warn, "warning: 0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> to run tests from another package\n", targetCount)
+			fmt.Fprintf(s.cfg.Warn, "warning: 0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package\n", targetCount)
+		}
+		if len(s.sources) > 0 {
+			for _, site := range s.sites {
+				if site.IsSchemata() {
+					continue
+				}
+				f := Finding{Status: "unreached", File: s.rel(site.File), Line: site.Line, Column: site.Column,
+					StartLine: site.StartLine, EndLine: site.EndLine, Expression: site.Expression}
+				s.identify(&f)
+				if s.enabled(f) && !s.isIgnored(f) {
+					report.Unreached++
+					if s.cfg.ShowUnreached {
+						report.Findings = append(report.Findings, f)
+					}
+				}
+			}
+			s.appendUntestedPackageFindings(&report, s.sources)
+			report.Evaluation = "no-tests"
+			slices.SortStableFunc(report.Findings, compareFindings)
+			report.Reconcile()
+			return report, ctx.Err()
 		}
 	}
 	if len(s.sites) > 0 {
@@ -384,6 +457,20 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.recordFinding(&report, item.finding, item.timedOutKilled)
 	}
 	probeRecheckProgress.stop()
+	if len(s.sources) > 0 && len(s.testPkgsForTarget) > 0 && len(s.virtualDirs) == 0 && len(s.cfg.TestPatterns) == 0 {
+		var runnable, untested []sourceJob
+		for _, job := range s.sources {
+			if job.pkgPath != "" && len(s.relevantTestPackages(job.pkgPath, base)) == 0 {
+				untested = append(untested, job)
+			} else {
+				runnable = append(runnable, job)
+			}
+		}
+		if len(untested) > 0 {
+			s.appendUntestedPackageFindings(&report, untested)
+			s.sources = runnable
+		}
+	}
 	sourceProgress := startProgress(s.cfg.Warn, "source mutations", len(s.sources))
 	sourceResults := parallel(ctx, cfg.Jobs, len(s.sources), func(i int) sourceResult {
 		job := s.sources[i]
@@ -557,31 +644,6 @@ func (s *session) collectWorkspaceDirs() []string {
 	return slices.Compact(dirs)
 }
 
-func (s *session) resolveTestedDependencies(ctx context.Context) map[string]bool {
-	args := append([]string{"list", "-deps", "-test", "-json"}, s.buildFlags()...)
-	args = append(args, s.testPatterns()...)
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Env, cmd.Dir = cleanEnv(), s.cfg.Dir
-	configureProcess(cmd)
-	out, err := cmd.Output()
-	cleanupProcess(cmd)
-	if err != nil {
-		return nil
-	}
-	deps := make(map[string]bool)
-	decoder := json.NewDecoder(bytes.NewReader(out))
-	for {
-		var pkg struct{ ImportPath string }
-		if err := decoder.Decode(&pkg); err != nil {
-			break
-		}
-		if pkg.ImportPath != "" {
-			deps[pkg.ImportPath] = true
-		}
-	}
-	return deps
-}
-
 func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*consumer, result Finding) error {
 	if s.journal == nil {
 		return nil
@@ -621,14 +683,14 @@ func (s *session) isIgnored(f Finding) bool {
 	if len(lines) == 0 {
 		return false
 	}
-	_, ok := lines[f.Line]
-	return ok
+	directive, ok := lines[f.Line]
+	return ok && directive.Matches(f.Rule, f.RuleCategory)
 }
 
 func (s *session) collect(reverts map[string][]target.Replacement) []target.Replacement {
 	var replacements []target.Replacement
 	s.anchors = make(map[string][]sourceAnchor)
-	s.ignored = make(map[string]map[int]string)
+	s.ignored = make(map[string]map[int]target.IgnoreDirective)
 	for _, pkg := range s.packages {
 		hasSites := false
 		for _, file := range pkg.Files {
@@ -641,7 +703,7 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 				edit := &file.Edits[i]
 				finding := Finding{File: rel, Line: edit.Line, Column: edit.Column,
 					StartLine: edit.StartLine, EndLine: edit.EndLine,
-					Expression: edit.Before, Mutation: edit.After, Rule: edit.Kind}
+					Expression: edit.Before, Mutation: edit.After, Rule: edit.Kind, RuleCategory: edit.Category}
 				s.identify(&finding)
 				if !s.enabled(finding) {
 					continue
@@ -698,7 +760,7 @@ func (s *session) prepare(ctx context.Context, base commandResult, report *Repor
 	known := make(map[string]bool, len(s.testPackages))
 	for i, pkg := range s.testPackages {
 		known[pkg.Path] = true
-		if base.packages[pkg.Path] == "skip" {
+		if base.packages[pkg.Path] == "skip" || len(base.inventory[pkg.Path]) == 0 {
 			continue
 		}
 		consumer := consumer{
@@ -722,7 +784,9 @@ func (s *session) prepare(ctx context.Context, base commandResult, report *Repor
 			return err
 		}
 		defer os.Remove(trace)
-		run := s.runBinary(ctx, bin, trace, "", "")
+		run := s.runWithInfraRetries(ctx, "instrumented baseline "+bin.pkg, func() commandResult {
+			return s.runBinary(ctx, bin, trace, "", "")
+		})
 		if run.kind != "passed" {
 			return fmt.Errorf("instrumented baseline %s for %s:\n%s", run.kind, bin.pkg, run.detail)
 		}
@@ -784,7 +848,7 @@ func (s *session) buildTestOptional(ctx context.Context, overlay string, bin *co
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, bin.pkg)
-	build := runCommand(ctx, s.cfg.BuildTimeout, s.cfg.Dir, s.workerEnv(), "go", args...)
+	build := runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, s.workerEnv(), "go", args...)
 	if build.kind != "passed" {
 		return false, fmt.Errorf("test build %s for %s:\n%s", build.kind, bin.pkg, build.detail)
 	}
@@ -817,7 +881,136 @@ func (s *session) runBinaryOptions(ctx context.Context, bin *consumer, trace, mu
 	if pattern != "" {
 		args = append(args, "-test.run="+pattern)
 	}
-	return runCommand(ctx, s.cfg.Timeout+2*time.Second, bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
+	return runCommandGrace(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
+}
+
+func (s *session) killGrace() time.Duration {
+	if s.cfg.KillGraceExplicit || s.cfg.KillGrace > 0 {
+		return s.cfg.KillGrace
+	}
+	return defaultKillGrace
+}
+
+func isInfraFailure(r commandResult) bool {
+	return (r.kind == "error" || r.kind == "timeout") && !r.crashed && len(r.tests) == 0 && countRunEvents(r.inventory) == 0
+}
+
+func (s *session) runWithInfraRetries(ctx context.Context, label string, run func() commandResult) commandResult {
+	res := run()
+	for attempt := 1; attempt <= s.cfg.InfraRetries && isInfraFailure(res) && ctx.Err() == nil; attempt++ {
+		if s.cfg.Warn != nil {
+			fmt.Fprintf(s.cfg.Warn, "warning: %s failed before any test ran (%s); retrying (%d/%d)\n", label, res.kind, attempt, s.cfg.InfraRetries)
+		}
+		timer := time.NewTimer(time.Duration(attempt) * 250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return res
+		case <-timer.C:
+		}
+		res = run()
+	}
+	return res
+}
+
+func (s *session) appendUntestedPackageFindings(report *Report, jobs []sourceJob) {
+	type pkgSummary struct {
+		file  string
+		count int
+	}
+	byPkg := make(map[string]*pkgSummary)
+	var order []string
+	for _, job := range jobs {
+		pkg := job.pkgPath
+		if pkg == "" {
+			pkg = filepath.Dir(job.finding.File)
+		}
+		info, ok := byPkg[pkg]
+		if !ok {
+			info = &pkgSummary{file: job.finding.File}
+			byPkg[pkg] = info
+			order = append(order, pkg)
+		}
+		info.count++
+	}
+	slices.Sort(order)
+	for _, pkg := range order {
+		info := byPkg[pkg]
+		f := Finding{
+			Status:   "untested",
+			File:     info.file,
+			Line:     1,
+			Column:   1,
+			Packages: []string{pkg},
+			Detail:   fmt.Sprintf("0 tests ran for %d mutation candidate(s); pass --test-package <PKG> or --test-package importers", info.count),
+		}
+		s.identify(&f)
+		report.add(f, s.cfg.KilledFindings)
+	}
+}
+
+func gitStatusLines(ctx context.Context, dir string) map[string]bool {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain")
+	cmd.Env = cleanEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	lines := make(map[string]bool)
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if trimmed := strings.TrimRight(line, "\r"); trimmed != "" {
+			lines[trimmed] = true
+		}
+	}
+	return lines
+}
+
+func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string]bool, warn io.Writer) {
+	if before == nil || warn == nil {
+		return
+	}
+	after := gitStatusLines(ctx, dir)
+	if after == nil {
+		return
+	}
+	var added []string
+	for line := range after {
+		if !before[line] {
+			entry := strings.TrimSpace(line)
+			if len(line) > 3 {
+				entry = strings.TrimSpace(line[3:])
+			}
+			added = append(added, entry)
+		}
+	}
+	if len(added) == 0 {
+		return
+	}
+	slices.Sort(added)
+	display := added
+	extra := 0
+	if len(display) > 5 {
+		extra = len(display) - 5
+		display = display[:5]
+	}
+	if extra > 0 {
+		fmt.Fprintf(warn, "warning: tests created or modified %d working-tree file(s) during campaign: %s (+%d more)\n",
+			len(added), strings.Join(display, ", "), extra)
+	} else {
+		fmt.Fprintf(warn, "warning: tests created or modified %d working-tree file(s) during campaign: %s\n",
+			len(added), strings.Join(display, ", "))
+	}
+}
+
+func (s *session) goTestBaselineWithCover(ctx context.Context, coverProfile string, coverPkgs []string, patterns ...string) commandResult {
+	args := []string{"test", "-json", "-count=1", "-timeout=" + s.cfg.Timeout.String(), "-p=" + strconv.Itoa(s.cfg.Jobs),
+		"-covermode=count", "-coverpkg=" + strings.Join(coverPkgs, ","), "-coverprofile=" + coverProfile}
+	if s.cfg.TestRun != "" {
+		args = append(args, "-run="+s.cfg.TestRun)
+	}
+	args = append(args, s.buildFlags()...)
+	args = append(args, patterns...)
+	return runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, cleanEnv(), "go", args...)
 }
 
 func (s *session) buildFlags() []string {
@@ -858,7 +1051,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return runCommand(ctx, s.cfg.BuildTimeout, s.cfg.Dir, cleanEnv(), "go", args...)
+	return runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, cleanEnv(), "go", args...)
 }
 
 func (s *session) reachedConsumers() [][]*consumer {
@@ -993,7 +1186,9 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 			result.err = err
 			return result
 		}
-		run := s.runBinary(ctx, bin, trace, mode, "")
+		run := s.runWithInfraRetries(ctx, "probe replay "+bin.pkg, func() commandResult {
+			return s.runBinary(ctx, bin, trace, mode, "")
+		})
 		flags, err := readFlags(trace, job.site.ID)
 		_ = os.Remove(trace)
 		if err != nil {
@@ -1024,6 +1219,13 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 		}
 		if run.kind == "failed" {
 			f.Status, f.Tests = "killed", run.failed
+			if run.crashed {
+				if run.crashReason != "" {
+					f.Detail = "killed by crash: " + run.crashReason
+				} else {
+					f.Detail = "killed by crash"
+				}
+			}
 			return result
 		}
 	}
@@ -1096,7 +1298,7 @@ func (r *Report) add(f Finding, killedFindings bool) {
 		if !killedFindings {
 			return
 		}
-	case "input-gap", "assertion-gap", "source-survivor", "untested-change", "weakened-test":
+	case "input-gap", "assertion-gap", "source-survivor", "untested-change", "weakened-test", "untested":
 	case "non-viable":
 		r.Rejected++
 	default:

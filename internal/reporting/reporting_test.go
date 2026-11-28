@@ -433,15 +433,30 @@ func TestBaselineSnapshotRoundTrip(t *testing.T) {
 	}
 	var doc struct {
 		Schema int
-		IDs    []string
+		IDs    []BaselineEntry
 	}
 	decode(t, raw, &doc)
-	if doc.Schema != 1 || !reflect.DeepEqual(doc.IDs, []string{"a", "z"}) {
+	if doc.Schema != 1 || len(doc.IDs) != 2 || doc.IDs[0].ID != "a" || doc.IDs[1].ID != "z" {
 		t.Errorf("invalid baseline snapshot: %s", raw)
+	}
+	// Preserve existing reason across rewrites and accept legacy string arrays.
+	doc.IDs[0].Reason = "equivalent mutant"
+	withReason, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, withReason, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteBaseline(file, campaign.Report{Findings: findings}, expressionID); err != nil {
+		t.Fatal(err)
 	}
 	known, err := ReadBaseline(file)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := known.Reason("a"); got != "equivalent mutant" {
+		t.Errorf("expected preserved reason %q, got %q", "equivalent mutant", got)
 	}
 	moved := findings[1]
 	moved.Line = 42
