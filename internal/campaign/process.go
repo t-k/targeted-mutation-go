@@ -140,12 +140,21 @@ func runCommand(ctx context.Context, limit time.Duration, dir string, env []stri
 }
 
 func runCommandGrace(ctx context.Context, limit, grace time.Duration, dir string, env []string, path string, args ...string) commandResult {
+	return runCommandIsolated(ctx, limit, grace, false, dir, env, path, args...)
+}
+
+func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolateNetwork bool, dir string, env []string, path string, args ...string) commandResult {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, args...)
+	direct := filepath.IsAbs(path)
+	execPath, execArgs := path, args
+	if isolateNetwork {
+		execPath, execArgs = wrapNetworkNone(path, args)
+	}
+	cmd := exec.CommandContext(ctx, execPath, execArgs...)
 	cmd.Dir = dir
 	cmd.Env = append(env, "PWD="+dir)
-	output := commandOutput{direct: filepath.IsAbs(path)}
+	output := commandOutput{direct: direct}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	configureProcessGrace(cmd, grace)
 	start := time.Now()

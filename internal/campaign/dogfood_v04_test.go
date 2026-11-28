@@ -526,3 +526,71 @@ func TestDogfoodImportersSubdirAndTransitive(t *testing.T) {
 		t.Fatalf("expected transitive sibling importer to kill core mutants from subdir, got %+v", report)
 	}
 }
+
+func TestDogfoodNetworkNoneAllowsLoopbackBlocksExternal(t *testing.T) {
+	if err := checkNetworkIsolation(t.Context()); err != nil {
+		t.Skipf("network isolation unavailable in this environment: %v", err)
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/netiso\n\ngo 1.26.0\n")
+	fixture(t, dir, "client.go", `package netiso
+
+import (
+	"net"
+	"net/http"
+	"time"
+)
+
+func Fetch(endpoint string) error {
+	target := "http://1.1.1.1:80"
+	if endpoint != "" {
+		target = endpoint
+	}
+	c := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext,
+		},
+	}
+	resp, err := c.Get(target)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	return nil
+}
+`)
+	fixture(t, dir, "client_test.go", `package netiso
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestFetchLoopback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	if err := Fetch(srv.URL); err != nil {
+		t.Fatalf("loopback fetch failed: %v", err)
+	}
+}
+`)
+	report, err := Run(t.Context(), Config{
+		Dir:      dir,
+		Patterns: []string{"."},
+		Full:     true,
+		Lines:    []string{"client.go:11"},
+		Network:  "none",
+		Jobs:     1,
+		Timeout:  15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("--network none campaign failed: %v", err)
+	}
+	if report.Killed == 0 {
+		t.Fatalf("expected endpoint override removal mutant to be killed under --network none, got %+v", report)
+	}
+}

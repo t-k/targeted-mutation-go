@@ -73,6 +73,7 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	options.DurationVar(&cfg.BuildTimeout, "build-timeout", 5*time.Minute, "timeout per Go build or Go test command")
 	options.DurationVar(&cfg.KillGrace, "kill-grace", 5*time.Second, "grace period after SIGTERM before SIGKILL on Unix (0s for immediate SIGKILL)")
 	options.IntVar(&cfg.InfraRetries, "infra-retries", 0, "retry baseline or mutant runs up to N times when failing before any test starts")
+	options.StringVar(&cfg.Network, "network", "inherit", "network access for test processes (inherit or none for loopback-only isolation on Linux/macOS)")
 	options.BoolVar(&cfg.Full, "full", false, "also run the source mutation catalogue")
 	options.BoolVar(&cfg.SourceOnly, "source-only", false, "run the full catalogue as source mutations")
 	options.BoolVar(&cfg.IncludeGenerated, "include-generated", false, "also discover mutations in generated Go sources")
@@ -161,6 +162,10 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	}
 	if cfg.KillGrace < 0 || cfg.InfraRetries < 0 {
 		fmt.Fprintln(safeErr, "--kill-grace and --infra-retries must be non-negative")
+		return 1
+	}
+	if cfg.Network != "" && cfg.Network != "inherit" && cfg.Network != "none" {
+		fmt.Fprintf(safeErr, "invalid --network %q: expected inherit or none\n", cfg.Network)
 		return 1
 	}
 	if cfg.TimeoutRecheck != "serial" && cfg.TimeoutRecheck != "none" {

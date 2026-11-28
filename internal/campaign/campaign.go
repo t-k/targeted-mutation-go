@@ -47,6 +47,7 @@ type Config struct {
 	KillGrace         time.Duration
 	KillGraceExplicit bool
 	InfraRetries      int
+	Network           string
 	Full              bool
 	SourceOnly        bool
 	IncludeGenerated  bool
@@ -136,6 +137,20 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if cfg.InfraRetries < 0 {
 		return report, fmt.Errorf("infra-retries must be non-negative")
+	}
+	if cfg.Network == "" {
+		cfg.Network = "inherit"
+	}
+	if cfg.Network != "inherit" && cfg.Network != "none" {
+		return report, fmt.Errorf("network must be inherit or none")
+	}
+	if cfg.Network == "none" && !cfg.List {
+		setup, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := checkNetworkIsolation(setup)
+		cancel()
+		if err != nil {
+			return report, err
+		}
 	}
 	if len(cfg.Patterns) == 0 {
 		cfg.Patterns = []string{"./..."}
@@ -905,7 +920,7 @@ func (s *session) runBinaryOptions(ctx context.Context, bin *consumer, trace, mu
 	if pattern != "" {
 		args = append(args, "-test.run="+pattern)
 	}
-	return runCommandGrace(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
+	return runCommandIsolated(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
 }
 
 func (s *session) killGrace() time.Duration {
@@ -1064,7 +1079,7 @@ func (s *session) goTestBaselineWithCover(ctx context.Context, coverProfile stri
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, cleanEnv(), "go", args...)
+	return runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...)
 }
 
 func (s *session) buildFlags() []string {
@@ -1105,7 +1120,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, cleanEnv(), "go", args...)
+	return runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...)
 }
 
 func (s *session) reachedConsumers() [][]*consumer {

@@ -32,7 +32,7 @@ Conventional Go mutation tools (`gremlins`, `gomutants`, `go-mutants`, `gomu`) a
 ### Requirements & install
 
 - **Go 1.26 or newer** to build `targeted-mutation-go` on **Linux or macOS** (`GOOS`/`GOARCH` must execute natively on the host; target modules declaring `go 1.18` or newer are supported by probes).
-- Run `targeted-mutation-go` only on code you trust: like `go test`, it compiles and executes target packages and tests with your user permissions. `targeted-mutation-go` never modifies target files in your checkout—edits and synthetic files live in temporary `go -overlay` directories. However, tests still execute in their package working directory, so files written by your tests (such as `pgregory.net/rapid` failure files or golden-file updates) remain in the checkout; pass test-level guards like `RAPID_NOFAILFILE=true` and avoid golden `-update` flags. In Git repositories, `targeted-mutation-go` warns on `stderr` if tests create or modify working-tree files during a campaign.
+- Run `targeted-mutation-go` only on code you trust: like `go test`, it compiles and executes target packages and tests with your user permissions. `targeted-mutation-go` never modifies target files in your checkout—edits and synthetic files live in temporary `go -overlay` directories. However, tests still execute in their package working directory, so files written by your tests (such as `pgregory.net/rapid` failure files or golden-file updates) remain in the checkout; pass test-level guards like `RAPID_NOFAILFILE=true` and avoid golden `-update` flags. In Git repositories, `targeted-mutation-go` warns on `stderr` if tests create or modify working-tree files during a campaign. Also note that mutations can delete or invert endpoint overrides, URL guards, or dry-run checks (for example, turning a local fake endpoint back into a real cloud endpoint); run with dummy credentials and pass `--network none` on Linux/macOS to restrict test processes to loopback (`127.0.0.1`/`::1`) only.
 
 ```sh
 # From a local checkout:
@@ -332,6 +332,7 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | `--build-timeout <DUR>` | `5m` | Timeout per `go test`, `go list`, or `go test -c` build command |
 | `--kill-grace <DUR>` | `5s` | Grace period after `SIGTERM` before `SIGKILL` on Unix so `TestMain` / containers can clean up (`0s` for immediate `SIGKILL`) |
 | `--infra-retries <N>` | `0` | Retry baseline or mutant runs up to `N` times when they fail before any test starts (e.g. `TestMain` container startup flakes) |
+| `--network <MODE>` | `inherit` | Network policy for test processes: `inherit` (default) or `none` (loopback-only isolation via `unshare -r -n` on Linux or `sandbox-exec` on macOS; fails closed if unavailable) |
 
 ---
 

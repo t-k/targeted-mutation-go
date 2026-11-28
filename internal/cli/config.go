@@ -25,6 +25,7 @@ type fileConfig struct {
 	BuildTimeout      *time.Duration
 	KillGrace         *time.Duration
 	InfraRetries      *int
+	Network           *string
 	Full              *bool
 	SourceOnly        *bool
 	IncludeGenerated  *bool
@@ -240,6 +241,12 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		cfg.InfraRetries = &n
+	case "network":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.Network = &s
 	case "checkpoint_reset_on_mismatch":
 		b, err := parseTOMLBool(val)
 		if err != nil {
@@ -380,6 +387,9 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	}
 	if fc.InfraRetries != nil && !setFlags["infra-retries"] {
 		cfg.InfraRetries = *fc.InfraRetries
+	}
+	if fc.Network != nil && !setFlags["network"] {
+		cfg.Network = *fc.Network
 	}
 	if fc.CheckpointReset != nil && !setFlags["checkpoint-reset-on-mismatch"] {
 		cfg.CheckpointReset = *fc.CheckpointReset

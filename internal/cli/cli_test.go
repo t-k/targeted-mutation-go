@@ -395,4 +395,9 @@ checkpoint_reset_on_mismatch = true
 	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--infra-retries=-1", "."}, &stdout, &stderr); code != 1 {
 		t.Fatalf("expected exit 1 for negative --infra-retries, got %d", code)
 	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--network=bogus", "."}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for invalid --network, got %d", code)
+	}
 }
