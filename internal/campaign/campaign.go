@@ -944,12 +944,7 @@ func (s *session) runAfterAbnormalExitHook(reason string) {
 	}
 	hookCtx, cancel := context.WithTimeout(context.Background(), hookTimeout)
 	defer cancel()
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(hookCtx, "cmd", "/C", s.cfg.AfterAbnormalExit)
-	} else {
-		cmd = exec.CommandContext(hookCtx, "sh", "-c", s.cfg.AfterAbnormalExit)
-	}
+	cmd := newShellCommand(hookCtx, s.cfg.AfterAbnormalExit)
 	cmd.Dir = s.cfg.Dir
 	cmd.Env = cleanEnv("TMT_ABNORMAL_EXIT_REASON=" + reason)
 	configureProcessGrace(cmd, 2*time.Second)

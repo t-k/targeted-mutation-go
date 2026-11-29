@@ -3,10 +3,20 @@
 package campaign
 
 import (
+	"context"
 	"os"
 	"os/exec"
+	"syscall"
 	"time"
 )
+
+func newShellCommand(ctx context.Context, command string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "cmd.exe")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CmdLine: `cmd.exe /d /s /c "` + command + `"`,
+	}
+	return cmd
+}
 
 const defaultKillGrace = 5 * time.Second
 

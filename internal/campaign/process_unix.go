@@ -3,12 +3,17 @@
 package campaign
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"syscall"
 	"time"
 )
+
+func newShellCommand(ctx context.Context, command string) *exec.Cmd {
+	return exec.CommandContext(ctx, "sh", "-c", command)
+}
 
 const defaultKillGrace = 5 * time.Second
 
