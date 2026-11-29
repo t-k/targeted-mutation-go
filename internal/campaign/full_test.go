@@ -77,6 +77,8 @@ func TestEmptyBodyUsesStaticRejectionOnlyWhenGuaranteed(t *testing.T) {
 			if f.Status != "non-viable" || f.Detail != "missing return" {
 				t.Fatalf("%s: expected missing return, got %+v", rows[i], f)
 			}
+		} else if f.Status == "source-survivor" && strings.HasPrefix(rows[i], "inner\t") {
+			want = "coverage-unreached"
 		}
 		if f.Evidence != want {
 			t.Errorf("%s: got evidence %q, want %q", rows[i], f.Evidence, want)
@@ -146,11 +148,16 @@ func TestFullComparisonRoutesMatchSourceSemantics(t *testing.T) {
 					expected.unreached = fields[1] == "unreached"
 					switch {
 					case fields[1] == "unreached":
+						if mode == "full" {
+							expected.evidence = "coverage-unreached"
+						}
 					case expected.status == "killed" || mode == "verified":
 						expected.evidence = "replayed"
 					default:
 						expected.evidence = "observed"
 					}
+				} else if fields[1] == "unreached" && mode == "full" {
+					expected.evidence = "coverage-unreached"
 				}
 				cases = append(cases, expected)
 			}
@@ -184,7 +191,11 @@ func TestFullComparisonRoutesMatchSourceSemantics(t *testing.T) {
 							raw = f.Status == "non-viable" && f.Evidence == "source-replay"
 						}
 						if f.Line == want.line && f.Rule == "operator-grouping" && strings.Contains(f.Mutation, " < ") {
-							grouped = f.Evidence == "source-replay"
+							wantGroupedEv := "source-replay"
+							if mode == "full" && want.unreached {
+								wantGroupedEv = "coverage-unreached"
+							}
+							grouped = f.Evidence == wantGroupedEv
 						}
 					}
 					if !raw || !grouped {

@@ -14,9 +14,16 @@ func configureProcess(cmd *exec.Cmd) {
 	configureProcessGrace(cmd, defaultKillGrace)
 }
 
-func configureProcessGrace(cmd *exec.Cmd, _ time.Duration) {
+func configureProcessGrace(cmd *exec.Cmd, grace time.Duration) {
+	configureProcessGraceWithOutcome(cmd, grace, nil)
+}
+
+func configureProcessGraceWithOutcome(cmd *exec.Cmd, _ time.Duration, outcome *killGraceOutcome) {
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
+		if outcome != nil {
+			outcome.cancelRan = true
+		}
 		if cmd.Process == nil {
 			return os.ErrProcessDone
 		}
@@ -28,7 +35,11 @@ func cleanupProcess(cmd *exec.Cmd) {
 	cleanupProcessGrace(cmd, 0)
 }
 
-func cleanupProcessGrace(cmd *exec.Cmd, _ time.Duration) {
+func cleanupProcessGrace(cmd *exec.Cmd, grace time.Duration) {
+	cleanupProcessGraceWithOutcome(cmd, grace, nil)
+}
+
+func cleanupProcessGraceWithOutcome(cmd *exec.Cmd, _ time.Duration, _ *killGraceOutcome) {
 	if cmd == nil || cmd.Process == nil || cmd.ProcessState != nil {
 		return
 	}

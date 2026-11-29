@@ -18,8 +18,15 @@ import (
 )
 
 type goEnvironment struct {
-	GOROOT, GOOS, GOARCH, GOFLAGS string
-	GOVERSION, GOWORK, GOMOD      string
+	GOROOT, GOOS, GOARCH, GOFLAGS    string
+	GOVERSION, GOWORK, GOMOD         string
+	GOCACHE, GOTMPDIR, GOMODCACHE    string
+}
+
+type killGraceOutcome struct {
+	cancelRan   bool
+	graceExited bool
+	forcedKill  bool
 }
 
 type commandResult struct {
@@ -30,6 +37,7 @@ type commandResult struct {
 	events           []string
 	inventory        map[string][]string
 	packages         map[string]string
+	pkgElapsed       map[string]time.Duration
 	diagnostics      []compilerDiagnostic
 	moreDiagnostics  bool
 	failedBuilds     map[string]bool
@@ -41,10 +49,12 @@ type commandResult struct {
 	crashed          bool
 	crashReason      string
 	preTestFailed    bool
+	graceExited      bool
+	forcedKill       bool
 }
 
 func environment(ctx context.Context, dir string) (goEnvironment, error) {
-	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOROOT", "GOOS", "GOARCH", "GOFLAGS", "GOVERSION", "GOWORK", "GOMOD")
+	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOROOT", "GOOS", "GOARCH", "GOFLAGS", "GOVERSION", "GOWORK", "GOMOD", "GOCACHE", "GOTMPDIR", "GOMODCACHE")
 	cmd.Dir = dir
 	configureProcess(cmd)
 	out, err := cmd.Output()
@@ -156,16 +166,17 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	cmd.Env = append(env, "PWD="+dir)
 	output := commandOutput{direct: direct}
 	cmd.Stdout, cmd.Stderr = &output, &output
-	configureProcessGrace(cmd, grace)
+	var outcome killGraceOutcome
+	configureProcessGraceWithOutcome(cmd, grace, &outcome)
 	start := time.Now()
 	err := cmd.Run()
 	elapsed := time.Since(start)
 	runCtxErr := ctx.Err()
-	if runCtxErr != nil {
+	if outcome.cancelRan {
 		// cmd.Cancel already sent SIGTERM and waited up to grace; reap any stragglers.
 		cleanupProcessGrace(cmd, 0)
 	} else {
-		cleanupProcessGrace(cmd, grace)
+		cleanupProcessGraceWithOutcome(cmd, grace, &outcome)
 	}
 	if errors.Is(err, exec.ErrWaitDelay) && runCtxErr == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
 		err = nil
@@ -174,7 +185,8 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	deadlineExceeded := runCtxErr == context.DeadlineExceeded
 	testTimedOut := output.timedOut && !output.buildFailed
 	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
-		diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut}
+		pkgElapsed: output.pkgElapsed, diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
+		graceExited: outcome.graceExited, forcedKill: outcome.forcedKill}
 	switch {
 	case deadlineExceeded:
 		result.kind = "timeout"
@@ -277,6 +289,7 @@ type commandOutput struct {
 	diagnostics      []compilerDiagnostic
 	moreDiagnostics  bool
 	failedBuilds     map[string]bool
+	pkgElapsed       map[string]time.Duration
 	maxTestElapsed   time.Duration
 	hasTestElapsed   bool
 }
@@ -453,7 +466,14 @@ func (o *commandOutput) finish() {
 		o.packages[event.Package] = event.Action
 		if event.Action == "pass" && event.Elapsed != nil && *event.Elapsed >= 0 {
 			o.hasTestElapsed = true
-			if d := time.Duration(*event.Elapsed * float64(time.Second)); d > o.maxTestElapsed {
+			d := time.Duration(*event.Elapsed * float64(time.Second))
+			if o.pkgElapsed == nil {
+				o.pkgElapsed = make(map[string]time.Duration)
+			}
+			if event.Package != "" {
+				o.pkgElapsed[event.Package] = d
+			}
+			if d > o.maxTestElapsed {
 				o.maxTestElapsed = d
 			}
 		}

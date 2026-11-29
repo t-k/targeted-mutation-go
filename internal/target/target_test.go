@@ -883,6 +883,27 @@ func TestTargetBoundaryConditions(t *testing.T) {
 	if !eofIgnored[2].All || eofIgnored[2].Reason != "top" || !eofIgnored[3].All || eofIgnored[3].Reason != "indented" {
 		t.Fatalf("unexpected EOF ignore map: %+v", eofIgnored)
 	}
+	// Fine-grained ignore selectors: rule:mutation, rule@col, @col, rule@col:mutation.
+	fg := IgnoreDirective{Rules: map[string]bool{
+		"condition-constant:true": true,
+		"source-operator@12:==":   true,
+		"@20":                     true,
+	}}
+	if !fg.MatchesFinding("condition-constant", "", "true", 5) {
+		t.Fatal("expected condition-constant:true to match")
+	}
+	if fg.MatchesFinding("condition-constant", "", "false", 5) {
+		t.Fatal("expected condition-constant:true NOT to match false")
+	}
+	if !fg.MatchesFinding("source-operator", "", " == ", 12) {
+		t.Fatal("expected source-operator@12:== to match trimmed mutation at col 12")
+	}
+	if fg.MatchesFinding("source-operator", "", "==", 14) {
+		t.Fatal("expected source-operator@12:== NOT to match col 14")
+	}
+	if !fg.MatchesFinding("boundary", "", "x > 0", 20) || fg.MatchesFinding("boundary", "", "x > 0", 21) {
+		t.Fatal("expected @20 to match only col 20")
+	}
 	if !isLineWhitespaceBefore([]byte("//"), 0) || isLineWhitespaceBefore([]byte("a"), -1) || isLineWhitespaceBefore([]byte("a"), 2) {
 		t.Fatal("isLineWhitespaceBefore bounds failed")
 	}

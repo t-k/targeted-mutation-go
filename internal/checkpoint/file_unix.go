@@ -32,3 +32,22 @@ func openLocked(path string) (*os.File, error) {
 	}
 	return file, nil
 }
+
+func openReadOnly(path string) (*os.File, error) {
+	// Nonblocking open lets us reject FIFOs and symlinks without blocking.
+	const flags = syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	fd, err := syscall.Open(path, flags, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open checkpoint", Path: path, Err: err}
+	}
+	file := os.NewFile(uintptr(fd), path)
+	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("checkpoint must be a regular file")
+	}
+	if err != nil {
+		_ = file.Close()
+		return nil, &os.PathError{Op: "open checkpoint", Path: path, Err: err}
+	}
+	return file, nil
+}

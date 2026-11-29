@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -54,29 +55,87 @@ type File struct {
 
 // IgnoreDirective describes an inline tmt:ignore suppression for a single line.
 type IgnoreDirective struct {
-	All    bool
-	Rules  map[string]bool
-	Reason string
+	All         bool
+	Rules       map[string]bool
+	Reason      string
+	CommentLine int
 }
 
 // Matches reports whether this directive suppresses a finding with the given rule and optional category.
 func (d IgnoreDirective) Matches(rule, category string) bool {
+	return d.MatchesFinding(rule, category, "", 0)
+}
+
+// MatchesFinding reports whether this directive suppresses a finding with the given
+// rule, optional category, mutation text, and 1-based column.
+// Supported bracket selectors:
+//   - rule (e.g. boundary)
+//   - rule:category or rule:mutation (e.g. string-literal:messages, condition-constant:true, source-operator:==)
+//   - rule@col (e.g. boolean-operand@15)
+//   - rule@col:qualifier (e.g. condition-constant@15:true)
+//   - @col or @col:qualifier
+func (d IgnoreDirective) MatchesFinding(rule, category, mutation string, column int) bool {
 	if d.All {
 		return true
 	}
 	if len(d.Rules) == 0 {
 		return false
 	}
-	if rule == "" {
-		return d.Rules["unreached"]
-	}
-	if d.Rules[rule] {
-		return true
-	}
-	if category != "" && d.Rules[rule+":"+category] {
+	trimmedMut := strings.TrimSpace(mutation)
+	for spec := range d.Rules {
+		selRule, selCol, selQual, ok := ParseIgnoreSelector(spec)
+		if !ok {
+			continue
+		}
+		if selRule != "" {
+			if rule == "" {
+				if selRule != "unreached" {
+					continue
+				}
+			} else if selRule != rule {
+				continue
+			}
+		}
+		if selCol > 0 && column != selCol {
+			continue
+		}
+		if selQual != "" {
+			if category != selQual && trimmedMut != selQual {
+				continue
+			}
+		}
 		return true
 	}
 	return false
+}
+
+// ParseIgnoreSelector parses a single selector inside tmt:ignore[...].
+func ParseIgnoreSelector(spec string) (rule string, col int, qualifier string, ok bool) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return "", 0, "", false
+	}
+	head, qual, hasQual := strings.Cut(spec, ":")
+	if hasQual {
+		qualifier = strings.TrimSpace(qual)
+		if qualifier == "" {
+			return "", 0, "", false
+		}
+	}
+	if r, colStr, hasCol := strings.Cut(head, "@"); hasCol {
+		rule = strings.TrimSpace(r)
+		n, err := strconv.Atoi(strings.TrimSpace(colStr))
+		if err != nil || n <= 0 {
+			return "", 0, "", false
+		}
+		col = n
+	} else {
+		rule = strings.TrimSpace(head)
+	}
+	if rule == "" && col == 0 {
+		return "", 0, "", false
+	}
+	return rule, col, qualifier, true
 }
 
 type Declaration struct {
@@ -1717,6 +1776,7 @@ func ParseIgnoreComments(fset *token.FileSet, syntax *ast.File, data []byte) map
 				}
 			}
 			if directive, ok := parseIgnoreCommentText(c.Text); ok {
+				directive.CommentLine = startPos.Line
 				directives = append(directives, commentDirective{
 					startLine: startPos.Line,
 					endLine:   endPos.Line,
@@ -1839,7 +1899,7 @@ func parseIgnoreCommentText(text string) (IgnoreDirective, bool) {
 func mergeIgnoreDirective(ignored map[int]IgnoreDirective, line int, incoming IgnoreDirective) {
 	existing, ok := ignored[line]
 	if !ok {
-		cloned := IgnoreDirective{All: incoming.All, Reason: incoming.Reason}
+		cloned := IgnoreDirective{All: incoming.All, Reason: incoming.Reason, CommentLine: incoming.CommentLine}
 		if len(incoming.Rules) != 0 {
 			cloned.Rules = make(map[string]bool, len(incoming.Rules))
 			for r := range incoming.Rules {
@@ -1852,6 +1912,9 @@ func mergeIgnoreDirective(ignored map[int]IgnoreDirective, line int, incoming Ig
 	existing.All = existing.All || incoming.All
 	if existing.Reason == "" {
 		existing.Reason = incoming.Reason
+	}
+	if existing.CommentLine == 0 {
+		existing.CommentLine = incoming.CommentLine
 	}
 	if len(incoming.Rules) != 0 {
 		if existing.Rules == nil {

@@ -5,12 +5,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/t-k/targeted-mutation-go/internal/target"
 )
 
 type coverBlock struct {
@@ -187,3 +192,153 @@ func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, 
 	}
 	return deps, result
 }
+
+// detectSubprocessTestedPackages identifies target packages whose tests spawn
+// subprocesses (such as re-executing os.Args[0], running `go build`/`go run`,
+// calling os.StartProcess/syscall.ForkExec, or testing a `main` package via
+// os/exec). Go's -coverprofile on the parent test binary does not capture
+// coverage from child processes, so coverage-only source pruning must be
+// disabled for these packages.
+func (s *session) detectSubprocessTestedPackages() map[string]bool {
+	mainTargetPkgs := make(map[string]bool)
+	for _, pkg := range s.packages {
+		if pkg.Name == "main" && pkg.Path != "" {
+			mainTargetPkgs[pkg.Path] = true
+		}
+	}
+	subprocessTestPkgs := make(map[string]bool)
+	for _, tp := range s.testPackages {
+		if tp.Dir == "" || tp.Path == "" {
+			continue
+		}
+		isMainPkg := tp.Name == "main" || mainTargetPkgs[tp.Path]
+		if dirHasSubprocessTests(tp.Dir, isMainPkg) {
+			subprocessTestPkgs[tp.Path] = true
+		}
+	}
+	if len(subprocessTestPkgs) == 0 {
+		return nil
+	}
+	affected := make(map[string]bool)
+	for tp := range subprocessTestPkgs {
+		affected[tp] = true
+	}
+	for targetPkg, tps := range s.testPkgsForTarget {
+		for _, tp := range tps {
+			if subprocessTestPkgs[tp] {
+				affected[targetPkg] = true
+				break
+			}
+		}
+	}
+	return affected
+}
+
+func dirHasSubprocessTests(dir string, isMainPkg bool) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, filepath.Join(dir, entry.Name()), nil, parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+		if fileHasSubprocessTest(file, isMainPkg) {
+			return true
+		}
+	}
+	return false
+}
+
+func fileHasSubprocessTest(file *ast.File, isMainPkg bool) bool {
+	hasExecImport := false
+	execNames := make(map[string]bool)
+	osNames := make(map[string]bool)
+	syscallNames := make(map[string]bool)
+	for _, imp := range file.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		alias := filepath.Base(path)
+		if imp.Name != nil {
+			alias = imp.Name.Name
+		}
+		switch path {
+		case "os/exec":
+			hasExecImport = true
+			if alias != "_" && alias != "." {
+				execNames[alias] = true
+			}
+		case "os":
+			if alias != "_" && alias != "." {
+				osNames[alias] = true
+			}
+		case "syscall":
+			if alias != "_" && alias != "." {
+				syscallNames[alias] = true
+			}
+		}
+	}
+	if isMainPkg && hasExecImport {
+		return true
+	}
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.IndexExpr:
+			// Match os.Args[0]
+			if sel, ok := node.X.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && osNames[id.Name] && sel.Sel.Name == "Args" {
+					if lit, ok := node.Index.(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {
+						found = true
+						return false
+					}
+				}
+			}
+		case *ast.CallExpr:
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			pkgIdent, ok := sel.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			// Match os.StartProcess / os.Executable / syscall.ForkExec
+			if (osNames[pkgIdent.Name] && (sel.Sel.Name == "StartProcess" || sel.Sel.Name == "Executable")) ||
+				(syscallNames[pkgIdent.Name] && sel.Sel.Name == "ForkExec") {
+				found = true
+				return false
+			}
+			// Match exec.Command("go", ...) or exec.CommandContext(ctx, "go", ...)
+			if execNames[pkgIdent.Name] && (sel.Sel.Name == "Command" || sel.Sel.Name == "CommandContext") {
+				cmdArgIdx := 0
+				if sel.Sel.Name == "CommandContext" {
+					cmdArgIdx = 1
+				}
+				if len(node.Args) > cmdArgIdx {
+					if lit, ok := node.Args[cmdArgIdx].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if unq, err := strconv.Unquote(lit.Value); err == nil && unq == "go" {
+							found = true
+							return false
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// Keep target import referenced.
+var _ = target.Package{}

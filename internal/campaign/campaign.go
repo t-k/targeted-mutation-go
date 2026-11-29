@@ -36,18 +36,21 @@ type Config struct {
 	ExcludeFiles           []string
 	List                   bool
 	Shard                  string
-	Checkpoint             string
-	CheckpointReset        bool
-	Audit                  int
-	Tags, Since            string
-	Comparison             string
-	Jobs                   int
-	Timeout                time.Duration
-	TimeoutExplicit        bool
-	TimeoutRecheck         string
-	BuildTimeout           time.Duration
-	KillGrace              time.Duration
-	KillGraceExplicit      bool
+	Checkpoint              string
+	CheckpointReset         bool
+	ReportOnly              bool
+	Audit                   int
+	Tags, Since             string
+	Comparison              string
+	Jobs                    int
+	Timeout                 time.Duration
+	TimeoutExplicit         bool
+	TimeoutRecheck          string
+	BuildTimeout            time.Duration
+	BaselineTimeout         time.Duration
+	BaselineTimeoutExplicit bool
+	KillGrace               time.Duration
+	KillGraceExplicit       bool
 	InfraRetries           int
 	Network                string
 	Full                   bool
@@ -90,6 +93,18 @@ type jobResult struct {
 	deadlineExceeded bool
 }
 
+type killGraceCounter struct {
+	exited  atomic.Int64
+	expired atomic.Int64
+}
+
+type ignoreLocation struct {
+	file string
+	line int
+}
+
+const defaultBaselineTimeout = 2 * time.Minute
+
 type session struct {
 	cfg                  Config
 	env                  goEnvironment
@@ -105,6 +120,7 @@ type session struct {
 	replacements         []target.Replacement
 	anchors              map[string][]sourceAnchor
 	ignored              map[string]map[int]target.IgnoreDirective
+	killedIgnored        map[ignoreLocation]int
 	idRoot               string
 	excludedFileCount    int
 	shard                shardSelection
@@ -114,12 +130,42 @@ type session struct {
 	virtualDirs          map[string]string
 	testedDeps           map[string]bool
 	testPkgsForTarget    map[string][]string
+	subprocessTestedPkgs map[string]bool
 	coverage             coverageIndex
 	workerProcs          int
+	killGraceStats       *killGraceCounter
 }
 
 func Run(ctx context.Context, cfg Config) (Report, error) {
 	report := Report{Schema: 1, Findings: make([]Finding, 0)}
+	if cfg.ReportOnly {
+		if cfg.Checkpoint == "" {
+			return report, fmt.Errorf("--report-only requires --checkpoint")
+		}
+		if cfg.List {
+			return report, fmt.Errorf("--report-only is incompatible with --list")
+		}
+		if cfg.CheckpointReset {
+			return report, fmt.Errorf("--report-only is incompatible with --checkpoint-reset-on-mismatch")
+		}
+		saved, err := checkpoint.ReadAll[Finding](cfg.Checkpoint)
+		if err != nil {
+			return report, err
+		}
+		if cfg.Warn != nil {
+			fmt.Fprintln(cfg.Warn, "note: --report-only renders cached checkpoint verdicts only and does not verify whether all candidates were evaluated")
+		}
+		roSession := session{cfg: cfg, ignored: loadIgnoreDirectivesForFindings(cfg.Dir, saved)}
+		report.Evaluation = "checkpoint-report"
+		report.Resumed = len(saved)
+		for _, f := range saved {
+			roSession.recordFinding(&report, f, f.Detail == "killed by timeout")
+		}
+		roSession.warnKilledIgnored()
+		slices.SortStableFunc(report.Findings, compareFindings)
+		report.Reconcile()
+		return report, nil
+	}
 	if cfg.Jobs <= 0 {
 		cfg.Jobs = min(4, runtime.GOMAXPROCS(0))
 	}
@@ -135,6 +181,12 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if cfg.BuildTimeout <= 0 {
 		cfg.BuildTimeout = 5 * time.Minute
+	}
+	if cfg.BaselineTimeoutExplicit && cfg.BaselineTimeout <= 0 {
+		return report, fmt.Errorf("baseline-timeout must be positive")
+	}
+	if !cfg.BaselineTimeoutExplicit && cfg.BaselineTimeout <= 0 {
+		cfg.BaselineTimeout = defaultBaselineTimeout
 	}
 	if !cfg.KillGraceExplicit && cfg.KillGrace == 0 {
 		cfg.KillGrace = defaultKillGrace
@@ -259,7 +311,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Jobs > 1 {
 		workerProcs = max(1, runtime.GOMAXPROCS(0)/cfg.Jobs)
 	}
-	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs}
+	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}}
 	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
 	if testPackages != nil {
 		s.testPackages = testPackages
@@ -301,22 +353,17 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	var beforeDirty map[string][32]byte
 	if cfg.Warn != nil {
-		var ignorePath string
-		if cfg.Checkpoint != "" {
-			if absCkpt, absErr := filepath.Abs(cfg.Checkpoint); absErr == nil {
-				if resolvedCkpt, evalErr := filepath.EvalSymlinks(filepath.Dir(absCkpt)); evalErr == nil {
-					absCkpt = filepath.Join(resolvedCkpt, filepath.Base(absCkpt))
-				}
-				ignorePath = absCkpt
-			}
-		}
-		beforeDirty = gitStatusSnapshot(ctx, cfg.Dir, ignorePath)
+		ignorePaths := collectDirtyIgnorePaths(cfg, env)
+		beforeDirty = gitStatusSnapshot(ctx, cfg.Dir, ignorePaths)
 		defer func() {
 			if beforeDirty != nil {
-				warnDirtyWorkingTree(ctx, cfg.Dir, beforeDirty, ignorePath, cfg.Warn)
+				checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				warnDirtyWorkingTree(checkCtx, cfg.Dir, beforeDirty, ignorePaths, cfg.Warn)
 			}
 		}()
 	}
+	s.warnUnknownIgnoreRules()
 	if cfg.Checkpoint != "" {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
 		err := s.openCheckpoint(setup)
@@ -330,11 +377,25 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
 		s.testedDeps, s.testPkgsForTarget = s.resolveTestPackageDeps(setup)
 		cancel()
+		s.subprocessTestedPkgs = s.detectSubprocessTestedPackages()
+		if len(s.subprocessTestedPkgs) > 0 && cfg.Warn != nil {
+			pkgs := make([]string, 0, len(s.subprocessTestedPkgs))
+			for p := range s.subprocessTestedPkgs {
+				pkgs = append(pkgs, p)
+			}
+			slices.Sort(pkgs)
+			fmt.Fprintf(cfg.Warn, "note: subprocess-executing tests detected for %s; disabling coverage-only source pruning for those package(s)\n", strings.Join(pkgs, ", "))
+		}
 	}
 	baselineConfig := s
 	baselineConfig.workerProcs = 0
-	if !explicitTimeout {
-		baselineConfig.cfg.Timeout = min(s.cfg.BuildTimeout, 2*time.Minute)
+	if cfg.BaselineTimeoutExplicit {
+		baselineConfig.cfg.Timeout = cfg.BaselineTimeout
+		if baselineConfig.cfg.BuildTimeout < cfg.BaselineTimeout {
+			baselineConfig.cfg.BuildTimeout = cfg.BaselineTimeout
+		}
+	} else if !explicitTimeout {
+		baselineConfig.cfg.Timeout = min(s.cfg.BuildTimeout, cfg.BaselineTimeout)
 	}
 	var coverPath string
 	var coverPkgs []string
@@ -356,7 +417,16 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		return baselineConfig.goTest(ctx, "", s.testPatterns()...)
 	})
 	if base.kind != "passed" {
+		if base.kind == "timeout" {
+			if base.deadlineExceeded && !base.testTimedOut {
+				return report, fmt.Errorf("ordinary Go test baseline timeout (exceeded --build-timeout %s; raise --build-timeout or --baseline-timeout):\n%s", baselineConfig.cfg.BuildTimeout, base.detail)
+			}
+			return report, fmt.Errorf("ordinary Go test baseline timeout (per-package limit %s; raise with --baseline-timeout):\n%s", baselineConfig.cfg.Timeout, base.detail)
+		}
 		return report, fmt.Errorf("ordinary Go test baseline %s:\n%s", base.kind, base.detail)
+	}
+	if slices.Contains(cfg.TestPatterns, "importers") && cfg.Warn != nil && len(base.pkgElapsed) > 0 {
+		s.warnImportersCost(base.pkgElapsed)
 	}
 	if coverPath != "" {
 		s.coverage = parseCoverProfile(coverPath)
@@ -495,8 +565,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		return res
 	})
 	probeProgress.stop()
-	if err := ctx.Err(); err != nil {
-		return report, err
+	if ctx.Err() != nil {
+		s.finalizePartialReport(&report, probeJobs, results, nil, true)
+		return report, nil
 	}
 	probeRechecks := 0
 	if s.cfg.TimeoutRecheck == "serial" && s.cfg.Jobs > 1 {
@@ -508,6 +579,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	probeRecheckProgress := startProgress(s.cfg.Warn, "serial timeout rechecks", probeRechecks)
 	for i := range results {
+		if ctx.Err() != nil {
+			probeRecheckProgress.stop()
+			s.finalizePartialReport(&report, probeJobs[i:], results[i:], nil, true)
+			return report, nil
+		}
 		item := &results[i]
 		if item.err != nil {
 			probeRecheckProgress.stop()
@@ -519,6 +595,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				serialSession.cfg.Jobs = 1
 				serialSession.workerProcs = 0
 				rechecked := serialSession.replay(ctx, probeJobs[i])
+				if ctx.Err() != nil {
+					probeRecheckProgress.stop()
+					s.finalizePartialReport(&report, probeJobs[i:], results[i:], nil, true)
+					return report, nil
+				}
 				if rechecked.err != nil {
 					probeRecheckProgress.stop()
 					return report, rechecked.err
@@ -576,8 +657,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		return res
 	})
 	sourceProgress.stop()
-	if err := ctx.Err(); err != nil {
-		return report, err
+	if ctx.Err() != nil {
+		s.finalizePartialReport(&report, nil, nil, sourceResults, false)
+		return report, nil
 	}
 	sourceRechecks := 0
 	if s.cfg.TimeoutRecheck == "serial" && s.cfg.Jobs > 1 {
@@ -589,6 +671,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	sourceRecheckProgress := startProgress(s.cfg.Warn, "serial timeout rechecks", sourceRechecks)
 	for i := range sourceResults {
+		if ctx.Err() != nil {
+			sourceRecheckProgress.stop()
+			s.finalizePartialReport(&report, nil, nil, sourceResults[i:], false)
+			return report, nil
+		}
 		item := &sourceResults[i]
 		if item.err != nil {
 			sourceRecheckProgress.stop()
@@ -602,6 +689,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				serialSession.workerProcs = 0
 				if job.edit != nil && job.edit.Site != nil {
 					rechecked := serialSession.runSourceComparison(ctx, job, reached[job.edit.Site.ID], base)
+					if ctx.Err() != nil {
+						sourceRecheckProgress.stop()
+						s.finalizePartialReport(&report, nil, nil, sourceResults[i:], false)
+						return report, nil
+					}
 					if rechecked.err != nil {
 						sourceRecheckProgress.stop()
 						return report, rechecked.err
@@ -613,6 +705,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					item.timedOutKilled = rechecked.timedOutKilled
 				} else {
 					rechecked := serialSession.runSource(ctx, job, base)
+					if ctx.Err() != nil {
+						sourceRecheckProgress.stop()
+						s.finalizePartialReport(&report, nil, nil, sourceResults[i:], false)
+						return report, nil
+					}
 					if rechecked.err != nil {
 						sourceRecheckProgress.stop()
 						return report, rechecked.err
@@ -653,6 +750,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Audit != 0 {
 		beforeAuditLen := len(report.Findings)
 		if err := s.auditProbes(ctx, &report, probeJobs, results, sourceResults, base); err != nil {
+			if ctx.Err() != nil {
+				s.finalizePartialReport(&report, nil, nil, nil, false)
+				return report, nil
+			}
 			return report, err
 		}
 		for _, added := range report.Findings[beforeAuditLen:] {
@@ -661,6 +762,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if len(previous) != 0 {
 		if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, allObserved, false); err != nil {
+			if ctx.Err() != nil {
+				s.finalizePartialReport(&report, nil, nil, nil, false)
+				return report, nil
+			}
 			return report, err
 		}
 	}
@@ -675,7 +780,13 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err := s.validateSnapshots(); err != nil {
 		return report, err
 	}
+	if ctx.Err() != nil {
+		s.finalizePartialReport(&report, nil, nil, nil, false)
+		return report, nil
+	}
 	slices.SortStableFunc(report.Findings, compareFindings)
+	s.applyKillGraceStats(&report)
+	s.warnKilledIgnored()
 	report.Reconcile()
 	if s.cfg.RequireReached {
 		if len(probeJobs)+len(s.sources) == 0 && report.Unreached == 0 {
@@ -685,7 +796,145 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			return report, fmt.Errorf("0 target sites reached by tests (%d unreached across %d site(s))", report.Unreached, report.Sites)
 		}
 	}
-	return report, ctx.Err()
+	return report, nil
+}
+
+func loadIgnoreDirectivesForFindings(dir string, findings []Finding) map[string]map[int]target.IgnoreDirective {
+	if dir == "" || len(findings) == 0 {
+		return nil
+	}
+	ignored := make(map[string]map[int]target.IgnoreDirective)
+	seen := make(map[string]bool)
+	fset := token.NewFileSet()
+	for _, f := range findings {
+		if f.File == "" || seen[f.File] {
+			continue
+		}
+		seen[f.File] = true
+		path := f.File
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, filepath.FromSlash(path))
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		syntax, err := parser.ParseFile(fset, path, data, parser.ParseComments|parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+		if dirs := target.ParseIgnoreComments(fset, syntax, data); len(dirs) > 0 {
+			ignored[f.File] = dirs
+		}
+	}
+	return ignored
+}
+
+func (s *session) finalizePartialReport(report *Report, probeJobs []probeJob, probeResults []sourceResult, sourceResults []sourceResult, sourcesPending bool) {
+	unevaluated := 0
+	for i, job := range probeJobs {
+		if len(job.consumers) == 0 {
+			continue
+		}
+		item := probeResults[i]
+		if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
+			report.Replays += item.replays
+			if item.resumed {
+				report.Resumed++
+			}
+			s.recordFinding(report, item.finding, item.timedOutKilled)
+		} else {
+			unevaluated++
+		}
+	}
+	if sourcesPending {
+		// Any queued source jobs were not reached before interrupt.
+		unevaluated += len(s.sources)
+	}
+	for i := range sourceResults {
+		item := sourceResults[i]
+		if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
+			report.SourceRuns += item.runs
+			report.Replays += item.replays
+			report.Skipped += item.skipped
+			if item.resumed {
+				report.Resumed++
+			}
+			s.recordFinding(report, item.finding, item.timedOutKilled)
+		} else {
+			unevaluated++
+		}
+	}
+	report.Interrupted = true
+	report.Unevaluated += unevaluated
+	report.Incomplete += unevaluated
+	if report.Incomplete == 0 {
+		report.Incomplete = 1
+	}
+	report.Evaluation = "incomplete"
+	s.applyKillGraceStats(report)
+	s.warnKilledIgnored()
+	slices.SortStableFunc(report.Findings, compareFindings)
+	report.Reconcile()
+}
+
+func (s *session) applyKillGraceStats(report *Report) {
+	if s.killGraceStats == nil {
+		return
+	}
+	report.KillGraceExited = int(s.killGraceStats.exited.Load())
+	report.KillGraceExpired = int(s.killGraceStats.expired.Load())
+}
+
+func (s *session) recordKillGrace(res commandResult) commandResult {
+	if s.killGraceStats != nil {
+		if res.graceExited {
+			s.killGraceStats.exited.Add(1)
+		}
+		if res.forcedKill {
+			s.killGraceStats.expired.Add(1)
+		}
+	}
+	return res
+}
+
+func (s *session) warnImportersCost(pkgElapsed map[string]time.Duration) {
+	type pkgTiming struct {
+		pkg     string
+		elapsed time.Duration
+	}
+	timings := make([]pkgTiming, 0, len(pkgElapsed))
+	var maxElapsed, totalElapsed time.Duration
+	for pkg, d := range pkgElapsed {
+		timings = append(timings, pkgTiming{pkg: pkg, elapsed: d})
+		totalElapsed += d
+		if d > maxElapsed {
+			maxElapsed = d
+		}
+	}
+	slices.SortFunc(timings, func(a, b pkgTiming) int {
+		if a.elapsed != b.elapsed {
+			if a.elapsed > b.elapsed {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.pkg, b.pkg)
+	})
+	parts := make([]string, 0, min(len(timings), 8))
+	for i, t := range timings {
+		if i >= 8 {
+			parts = append(parts, fmt.Sprintf("+%d more", len(timings)-8))
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s (%s)", t.pkg, t.elapsed.Round(10*time.Millisecond)))
+	}
+	expandedCount := len(s.resolvedTestPatterns)
+	if expandedCount == 0 {
+		expandedCount = len(timings)
+	}
+	fmt.Fprintf(s.cfg.Warn, "note: --test-package importers expanded to %d package(s) (sites: %d, source edits: %d; slowest baseline: %s, total baseline: %s): %s\n",
+		expandedCount, len(s.sites), len(s.sources), maxElapsed.Round(10*time.Millisecond), totalElapsed.Round(10*time.Millisecond), strings.Join(parts, ", "))
 }
 
 func (s *session) warnNoSites(ctx context.Context, scope target.Scope) {
@@ -1095,7 +1344,60 @@ func (s *session) isIgnored(f Finding) bool {
 		return false
 	}
 	directive, ok := lines[f.Line]
-	return ok && directive.Matches(f.Rule, f.RuleCategory)
+	return ok && directive.MatchesFinding(f.Rule, f.RuleCategory, f.Mutation, f.Column)
+}
+
+func (s *session) warnUnknownIgnoreRules() {
+	if s.cfg.Warn == nil || len(s.ignored) == 0 {
+		return
+	}
+	validRules := append(slices.Clone(knownRules), "unreached")
+	type warnKey struct {
+		file string
+		line int
+		spec string
+	}
+	seen := make(map[warnKey]bool)
+	var keys []warnKey
+	for file, lines := range s.ignored {
+		for line, d := range lines {
+			reportLine := d.CommentLine
+			if reportLine <= 0 {
+				reportLine = line
+			}
+			for spec := range d.Rules {
+				rule, _, _, ok := target.ParseIgnoreSelector(spec)
+				if !ok || (rule != "" && !slices.Contains(validRules, rule)) {
+					k := warnKey{file: file, line: reportLine, spec: spec}
+					if !seen[k] {
+						seen[k] = true
+						keys = append(keys, k)
+					}
+				}
+			}
+		}
+	}
+	slices.SortFunc(keys, func(a, b warnKey) int {
+		if c := strings.Compare(a.file, b.file); c != 0 {
+			return c
+		}
+		if a.line != b.line {
+			return a.line - b.line
+		}
+		return strings.Compare(a.spec, b.spec)
+	})
+	for _, k := range keys {
+		rule, _, _, ok := target.ParseIgnoreSelector(k.spec)
+		if !ok {
+			fmt.Fprintf(s.cfg.Warn, "warning: invalid tmt:ignore selector %q at %s:%d\n", k.spec, k.file, k.line)
+			continue
+		}
+		if suggestion := closestString(rule, validRules); suggestion != "" {
+			fmt.Fprintf(s.cfg.Warn, "warning: unknown rule %q in tmt:ignore[%s] at %s:%d; did you mean %q?\n", rule, k.spec, k.file, k.line, suggestion)
+		} else {
+			fmt.Fprintf(s.cfg.Warn, "warning: unknown rule %q in tmt:ignore[%s] at %s:%d\n", rule, k.spec, k.file, k.line)
+		}
+	}
 }
 
 func (s *session) collect(reverts map[string][]target.Replacement) []target.Replacement {
@@ -1313,7 +1615,7 @@ func (s *session) runBinaryOptions(ctx context.Context, bin *consumer, trace, mu
 	if pattern != "" {
 		args = append(args, "-test.run="+pattern)
 	}
-	return runCommandIsolated(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
+	return s.recordKillGrace(runCommandIsolated(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...))
 }
 
 func (s *session) killGrace() time.Duration {
@@ -1387,7 +1689,66 @@ func (s *session) appendUntestedPackageFindings(report *Report, jobs []sourceJob
 	}
 }
 
-func gitStatusSnapshot(ctx context.Context, dir, ignoreAbsPath string) map[string][32]byte {
+func collectDirtyIgnorePaths(cfg Config, env goEnvironment) []string {
+	cwdPaths := append([]string{cfg.Checkpoint}, cfg.ExcludeCheckpointPaths...)
+	dirPaths := []string{
+		env.GOCACHE,
+		env.GOTMPDIR,
+		env.GOMODCACHE,
+		os.Getenv("GOCACHE"),
+		os.Getenv("GOTMPDIR"),
+		os.Getenv("GOMODCACHE"),
+	}
+	var out []string
+	seen := make(map[string]bool)
+	addPath := func(p, baseDir string) {
+		if strings.TrimSpace(p) == "" {
+			return
+		}
+		if !filepath.IsAbs(p) && baseDir != "" {
+			p = filepath.Join(baseDir, p)
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return
+		}
+		if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+			abs = resolved
+		} else if resolvedParent, evalErr := filepath.EvalSymlinks(filepath.Dir(abs)); evalErr == nil {
+			abs = filepath.Join(resolvedParent, filepath.Base(abs))
+		}
+		abs = filepath.Clean(abs)
+		if !seen[abs] {
+			seen[abs] = true
+			out = append(out, abs)
+		}
+	}
+	for _, p := range cwdPaths {
+		addPath(p, "")
+	}
+	for _, p := range dirPaths {
+		addPath(p, cfg.Dir)
+	}
+	return out
+}
+
+func isIgnoredDirtyPath(full string, ignorePaths []string) bool {
+	cleanFull := filepath.Clean(full)
+	for _, ig := range ignorePaths {
+		if ig == "" {
+			continue
+		}
+		if cleanFull == ig {
+			return true
+		}
+		if rel, err := filepath.Rel(ig, cleanFull); err == nil && filepath.IsLocal(rel) && rel != "." {
+			return true
+		}
+	}
+	return false
+}
+
+func gitStatusSnapshot(ctx context.Context, dir string, ignorePaths []string) map[string][32]byte {
 	rootCmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel")
 	rootCmd.Env = cleanEnv()
 	rootOut, err := rootCmd.Output()
@@ -1418,7 +1779,7 @@ func gitStatusSnapshot(ctx context.Context, dir, ignoreAbsPath string) map[strin
 			i++
 		}
 		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
-		if ignoreAbsPath != "" && filepath.Clean(full) == filepath.Clean(ignoreAbsPath) {
+		if isIgnoredDirtyPath(full, ignorePaths) {
 			continue
 		}
 		var digest [32]byte
@@ -1430,11 +1791,11 @@ func gitStatusSnapshot(ctx context.Context, dir, ignoreAbsPath string) map[strin
 	return snap
 }
 
-func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string][32]byte, ignoreAbsPath string, warn io.Writer) {
+func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string][32]byte, ignorePaths []string, warn io.Writer) {
 	if before == nil || warn == nil {
 		return
 	}
-	after := gitStatusSnapshot(ctx, dir, ignoreAbsPath)
+	after := gitStatusSnapshot(ctx, dir, ignorePaths)
 	if after == nil {
 		return
 	}
@@ -1472,7 +1833,7 @@ func (s *session) goTestBaselineWithCover(ctx context.Context, coverProfile stri
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...)
+	return s.recordKillGrace(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...))
 }
 
 func (s *session) buildFlags() []string {
@@ -1513,7 +1874,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...)
+	return s.recordKillGrace(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...))
 }
 
 func (s *session) reachedConsumers() [][]*consumer {
@@ -1760,10 +2121,36 @@ func (s *session) recordFinding(r *Report, f Finding, timedOutKilled bool) {
 		r.Suppressed++
 		return
 	}
+	if f.Status == "killed" && s.isIgnored(f) {
+		if s.killedIgnored == nil {
+			s.killedIgnored = make(map[ignoreLocation]int)
+		}
+		s.killedIgnored[ignoreLocation{file: f.File, line: f.Line}]++
+	}
 	if (timedOutKilled || f.Detail == "killed by timeout") && f.Status == "killed" {
 		r.TimedOut++
 	}
 	r.add(f, s.cfg.KilledFindings)
+}
+
+func (s *session) warnKilledIgnored() {
+	if s.cfg.Warn == nil || len(s.killedIgnored) == 0 {
+		return
+	}
+	locs := make([]ignoreLocation, 0, len(s.killedIgnored))
+	for loc := range s.killedIgnored {
+		locs = append(locs, loc)
+	}
+	slices.SortFunc(locs, func(a, b ignoreLocation) int {
+		if c := strings.Compare(a.file, b.file); c != 0 {
+			return c
+		}
+		return a.line - b.line
+	})
+	for _, loc := range locs {
+		fmt.Fprintf(s.cfg.Warn, "warning: tmt:ignore at %s:%d also matched %d killed mutation(s); narrow with tmt:ignore[rule:mutation] or tmt:ignore[rule@col]\n",
+			loc.file, loc.line, s.killedIgnored[loc])
+	}
 }
 
 func (r *Report) add(f Finding, killedFindings bool) {

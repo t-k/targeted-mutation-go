@@ -15,7 +15,7 @@ func checkNetworkIsolation(ctx context.Context) error {
 	}
 	cmd := exec.CommandContext(ctx, unsharePath, "--user", "--map-root-user", "--net", "--", "true")
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("--network none probe failed via unshare (user/net namespaces may be disabled): %v (%s)", err, string(out))
+		return fmt.Errorf("--network none probe failed via unshare (user/net namespaces may be disabled; on Ubuntu 24.04+, check sysctl kernel.apparmor_restrict_unprivileged_userns or configure an AppArmor profile permitting userns for unshare): %v (%s)", err, string(out))
 	}
 	return nil
 }

@@ -42,6 +42,10 @@ type Report struct {
 	Unreached         int                   `json:"unreached"`
 	Rejected          int                   `json:"non_viable,omitempty"`
 	Incomplete        int                   `json:"incomplete"`
+	Interrupted       bool                  `json:"interrupted,omitempty"`
+	Unevaluated       int                   `json:"unevaluated,omitempty"`
+	KillGraceExited   int                   `json:"kill_grace_exited,omitempty"`
+	KillGraceExpired  int                   `json:"kill_grace_expired,omitempty"`
 	WeakenedCheck     *WeakenedCheckPreview `json:"weakened_check,omitempty"`
 	WitnessFiles      []WitnessFile         `json:"witness_files,omitempty"`
 	Findings          []Finding             `json:"findings"`
@@ -86,7 +90,7 @@ type Finding struct {
 	Expression    string         `json:"expression,omitempty"`
 	Mutation      string         `json:"mutation,omitempty"`
 	Rule          string         `json:"rule,omitempty"`
-	RuleCategory  string         `json:"-"`
+	RuleCategory  string         `json:"rule_category,omitempty"`
 	Detail        string         `json:"detail,omitempty"`
 	Packages      []string       `json:"packages,omitempty"`
 	Tests         []string       `json:"tests,omitempty"`

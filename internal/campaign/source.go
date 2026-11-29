@@ -30,7 +30,7 @@ type sourceResult struct {
 func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reached []*consumer, baseline commandResult) sourceResult {
 	site := job.edit.Site
 	if len(reached) == 0 {
-		if site != nil && site.IsSchemata() && !s.cfg.VerifySurvivors && !s.cfg.Conventional {
+		if site != nil && site.IsSchemata() && !s.cfg.VerifySurvivors && !s.cfg.Conventional && !s.subprocessTestedPkgs[job.pkgPath] {
 			f := job.finding
 			f.Status, f.Evidence = "source-survivor", "observed"
 			return sourceResult{jobResult: jobResult{finding: f}, skipped: 1}
@@ -53,7 +53,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		}
 		probe.predicted = len(probe.consumers) == 0
 		result = sourceResult{skipped: len(reached) - len(probe.consumers)}
-		if probe.predicted && (s.cfg.VerifySurvivors || s.cfg.Conventional) {
+		if probe.predicted && (s.cfg.VerifySurvivors || s.cfg.Conventional || s.subprocessTestedPkgs[job.pkgPath]) {
 			probe.consumers = reached
 			result.skipped = 0
 		}
@@ -72,7 +72,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		}
 		probe.predicted = len(probe.consumers) == 0
 		result = sourceResult{skipped: len(reached) - len(probe.consumers)}
-		if probe.predicted && (s.cfg.VerifySurvivors || s.cfg.Conventional) {
+		if probe.predicted && (s.cfg.VerifySurvivors || s.cfg.Conventional || s.subprocessTestedPkgs[job.pkgPath]) {
 			probe.consumers = reached
 			result.skipped = 0
 		}
@@ -205,6 +205,7 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 	// If baseline coverage proves this AST edit lies entirely inside uncovered code,
 	// verify compilation without starting TestMain / external test dependencies.
 	if job.edit != nil && !s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional &&
+		!s.subprocessTestedPkgs[job.pkgPath] &&
 		s.coverage.isUncovered(job.pkgPath, job.edit.File, job.edit.StartLine, job.edit.Column, job.edit.EndLine) {
 		check := serial.compilePackageOverlay(ctx, dir, overlay, job.pkgPath)
 		result.runs++
@@ -220,11 +221,13 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 				result.runs++
 			}
 		}
-		result.finding.Evidence = "source-replay"
 		if check.kind == "passed" {
+			result.finding.Evidence = "coverage-unreached"
 			result.finding.Status = "source-survivor"
+			result.finding.Detail = "not executed in baseline coverage; pass --verify-survivors to replay"
 			return result
 		}
+		result.finding.Evidence = "source-replay"
 		if reason, ok := nonViableReason(check); ok {
 			result.finding.Status, result.finding.Detail = "non-viable", reason
 		} else {
@@ -394,5 +397,5 @@ func (s *session) compilePackageOverlay(ctx context.Context, dir, overlay, pkgPa
 	args := []string{"test", "-json", "-c", "-o", outBin, "-p=1", "-vet=off", "-overlay=" + overlay}
 	args = append(args, s.buildFlags()...)
 	args = append(args, pkgPath)
-	return runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, s.workerEnv(), "go", args...)
+	return s.recordKillGrace(runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, s.workerEnv(), "go", args...))
 }

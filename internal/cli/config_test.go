@@ -137,4 +137,16 @@ exclude_rules = ["negation"]
 	if code != 1 {
 		t.Fatalf("expected error for missing --config, got code=%d", code)
 	}
+
+	// 6. Unknown config key error includes running version string.
+	badCfg := filepath.Join(dir, "bad.toml")
+	if err := os.WriteFile(badCfg, []byte("[analyze]\nfuture_key = true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--config", badCfg, "--list"}, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "unknown config key") || !strings.Contains(errOut.String(), "targeted-mutation-go") {
+		t.Fatalf("expected unknown config key error with version, got code=%d stderr=%q", code, errOut.String())
+	}
 }

@@ -165,13 +165,14 @@ Each evaluated finding carries an `evidence` tag in text (`[...]`) and JSON:
 - `observed` — proven equivalent on the recorded runtime comparison summary without re-running tests.
 - `replayed` — executed against an instrumented `.test` binary with activation and infection flags confirmed in shared memory.
 - `source-replay` — compiled and tested in an isolated per-mutant `go test -overlay` run.
+- `coverage-unreached` — compiled in `--full` without running tests because baseline `-coverprofile` did not execute the edited lines (pass `--verify-survivors` to force replay; automatically disabled for packages whose tests spawn subprocesses such as `os.Args[0]` re-exec or `package main` + `os/exec`).
 - `previous-tests` — compared against test files restored from `--since`.
 - `static` — rejected statically without invoking the compiler (for example, emptying a function body whose signature requires return values).
 
 ### Impossible-value filtering, inline suppressions & witness synthesis
 
 - **Attainability constraints & hole-jumping:** When the non-constant side of an integer comparison uses bitwise masks (`x & 0xF0`, negative masks like `x & -2`), bit-clear (`x &^ 1`), left shifts (`x << 2`), remainders (`x % 3`, `x % -3`), `len(xs)` / `cap(xs)` (bounded `>= 0`), or nested combinations (`(x & 3) & 8`), the planner computes exact domain bounds and `ZeroBits` and jumps across unreachable holes (`PrevPossible` / `NextPossible`) to propose the nearest reachable threshold (e.g., `(flags & 0xF0) >= 0x20` proposes `16` rather than impossible `31`).
-- **Inline suppressions (`// tmt:ignore`):** Place `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of a line to suppress all rules on that line, or scope it to specific rules with `// tmt:ignore[boundary] <reason>` / `// tmt:ignore[boundary,margin] <reason>` (also supported on consecutive standalone comment lines immediately above a statement). Suppressed gaps increment `suppressed` (and `survivor_breakdown.suppressed`) and do not trigger exit code `2`.
+- **Inline suppressions (`// tmt:ignore`):** Place `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of a line (or on consecutive standalone comment lines immediately above a statement) to suppress all rules on that line. Narrow suppressions with bracket selectors: `// tmt:ignore[boundary] <reason>`, `// tmt:ignore[condition-constant:true] <reason>` (rule + specific mutation or category such as `string-literal:messages`), `// tmt:ignore[boolean-operand@15] <reason>` (rule + 1-based column), or `// tmt:ignore[@15] <reason>`. Unknown rule names and directives that also match `killed` mutations emit warnings on `stderr`. Suppressed gaps increment `suppressed` (and `survivor_breakdown.suppressed`) and do not trigger exit code `2`.
 - **Comparison witnesses (`--verify-witnesses`):** Synthesizes and verifies direct calls for non-generic package functions whose body returns the comparison directly and whose parameters (up to 8) are basic scalars (`bool`, `string`, numeric types).
 - **Assertion attribution (`--suggest-assertions`):** Filters out sites touched during package `init` or `TestMain` (via `-test.run=^$`), attributes parent tests directly when setup before `t.Run` already flips the site (`^TestParent$/^$`) rather than falsely attributing sibling subtests, isolates up to **32** leaf tests per assertion gap, and verifies a concrete assertion when callable.
 - **Source witnesses (`--verify-witnesses` / `--suggest-assertions`):** Searches up to **80** literal-seeded input combinations (including large integer constants up to $10^9$) across up to **8** surviving AST-screened source edits inside an isolated temporary working directory.
@@ -247,7 +248,14 @@ if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then exit "$rc"; fi
 targeted-mutation-go analyze --full --shard 0/4 --format jsonl ./...
 
 # Resumable long campaign with crash-safe checkpoint journal and probe-vs-source self-audit
+# Re-running with the same --checkpoint resumes and evaluates only remaining candidates.
 targeted-mutation-go analyze --full --checkpoint .tmt-campaign.jsonl --audit 5 ./...
+
+# Render a JSON report from an existing (or interrupted) checkpoint without re-running tests
+targeted-mutation-go analyze --checkpoint .tmt-campaign.jsonl --report-only --format json
+
+# Narrow heavy importers explicitly instead of running every slow integration importer
+targeted-mutation-go analyze --full --test-package ./internal/platform --test-package ./internal/httpapi ./internal/platform
 ```
 
 ### Project configuration (`.tmt.toml`)
@@ -288,7 +296,7 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | `--since <REV>` | — | Restrict ordinary findings to lines changed since Git `<REV>` and check modified tests for weakening |
 | `--undo-changes` | `false` | Restore modified tracked Go hunks and matched AST sub-hunks to `--since` (requires `--since`) |
 | `--lines <SPEC>` | — | Restrict mutations to `FILE`, `FILE:LINE`, or `FILE:FROM-TO` (repeatable; intersects `--since`) |
-| `--test-package <PKG>` | target patterns | Independent Go package pattern(s) to execute as the test suite (repeatable; pass `importers` to automatically select module packages with tests that import the target; unimported targets are still compile-checked) |
+| `--test-package <PKG>` | target patterns | Independent Go package pattern(s) to execute as the test suite (repeatable; pass `importers` to automatically select module packages with tests that import the target, printing per-package baseline durations and a rough cost estimate to `stderr`; pass explicit `--test-package` flags to exclude slow integration importers) |
 | `--require-tests` | `false` | Fail with exit code `1` if target sites/candidates exist but `0` runnable tests run (including all-skipped test selections; otherwise emits a warning on `stderr` and reports `untested` packages without running futile source mutations) |
 | `--require-reached` | `false` | Fail with exit code `1` if `0` runnable tests run, `0` mutation candidates are selected, or `0` target sites are reached (distinct diagnostics per stage) |
 | `--test <REGEX>` | — | Filter tests and subtests via Go's `-run` regular expression (errors if zero tests match) |
@@ -328,15 +336,33 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | `--baseline <FILE>` | — | Suppress known gap IDs listed in `<FILE>` from output and exit status (accepts both legacy string arrays and rich `{id, file, rule, expression, mutation, reason}` entries) |
 | `--write-baseline <FILE>` | — | Atomically write current gaps from a complete campaign (`incomplete == 0`) as rich entries with `reason` fields (preserving existing `reason` values, preserving out-of-scope entries on scoped runs, and refusing to wipe a non-empty baseline from an unevaluated `no-sites`/`no-tests` run) |
 | `--shard <K/N>` | — | Deterministically assign candidate IDs to zero-based shard `K` of `N` (`0 <= K < N`) |
-| `--checkpoint <FILE>` | — | Lock and resume completed verdicts from a crash-safe JSONL journal when the campaign fingerprint matches |
+| `--checkpoint <FILE>` | — | Lock and resume completed verdicts from a crash-safe JSONL journal when the campaign fingerprint matches (re-running evaluates only remaining/unevaluated candidates) |
 | `--checkpoint-reset-on-mismatch` | `false` | Warn and reset the checkpoint journal instead of failing when the campaign fingerprint does not match |
+| `--report-only` | `false` | Render a report directly from an existing `--checkpoint <FILE>` without running tests (`.tmt.toml`: `report_only`) |
 | `--jobs <N>` | `min(4, GOMAXPROCS)` | Maximum concurrent build or mutation worker goroutines (budgets compile-worker `GOMAXPROCS` when `N > 1` while keeping test `GOMAXPROCS` identical to baseline) |
 | `--timeout <DUR>` | `5s + 5×test_runtime` | Per-test-package timeout derived from pure baseline test execution time (warns on stderr if baseline test runtime meets or exceeds an explicit `--timeout`) |
 | `--timeout-recheck <MODE>` | `serial` | Recheck parallel worker timeouts serially (`serial`) or leave unconfirmed (`none`) |
 | `--build-timeout <DUR>` | `5m` | Timeout per `go test`, `go list`, or `go test -c` build command |
-| `--kill-grace <DUR>` | `5s` | Grace period after `SIGTERM` before `SIGKILL` on Unix so `TestMain` / containers can clean up (`0s` for immediate `SIGKILL`) |
+| `--baseline-timeout <DUR>` | `min(--build-timeout, 2m)` | Timeout for the ordinary Go test baseline (`.tmt.toml`: `baseline_timeout`) |
+| `--kill-grace <DUR>` | `5s` | Grace period after `SIGTERM` before `SIGKILL` on Unix (`0s` for immediate `SIGKILL`). Go test binaries terminate immediately on `SIGTERM` unless tests register `signal.Notify` in `TestMain` or a helper; `kill_grace_exited` and `kill_grace_expired` in JSON report how many processes exited within grace vs required `SIGKILL` |
 | `--infra-retries <N>` | `0` | Retry baseline or mutant runs up to `N` times when they fail before any test starts (e.g. `TestMain` container startup flakes) |
-| `--network <MODE>` | `inherit` | Network policy for test processes: `inherit` (default) or `none` (loopback-only isolation via `unshare -r -n` on Linux or `sandbox-exec` on macOS; fails closed if unavailable) |
+| `--network <MODE>` | `inherit` | Network policy for test processes: `inherit` (default) or `none` (loopback-only isolation via `unshare -r -n` on Linux or `sandbox-exec` on macOS; fails closed if unavailable). On Linux, an isolated network namespace's loopback cannot reach ports published on the host's `127.0.0.1` (such as testcontainers), and Ubuntu 24.04+ requires relaxing `kernel.apparmor_restrict_unprivileged_userns` or permitting `unshare` via AppArmor |
+
+#### Graceful termination (`--kill-grace`) and interrupted runs (`SIGINT` / `SIGTERM`)
+
+- **Cleaning up containers on `SIGTERM`:** By default, Go test binaries exit immediately on `SIGTERM` without running `defer`s or `TestMain` teardown. To let `--kill-grace` clean up testcontainers or external resources, trap `SIGTERM` in `TestMain` or a test helper:
+
+```go
+sigCh := make(chan os.Signal, 1)
+signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+go func() {
+    <-sigCh
+    cleanupContainers()
+    os.Exit(1)
+}()
+```
+
+- **Partial reports on interrupt:** Sending `SIGINT` or `SIGTERM` (for example via `timeout 50m`) during mutation evaluation writes a valid partial report (`"interrupted": true`, `"unevaluated": N`, `"evaluation": "incomplete"`) in the requested `--format` and exits with code `3` instead of truncating output to 0 bytes. Combined with `--checkpoint <FILE>`, you can either resume by re-running the same command or reconstruct a report without running tests via `--checkpoint <FILE> --report-only`.
 
 ---
 

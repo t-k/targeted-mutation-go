@@ -48,3 +48,19 @@ func openLocked(path string) (*os.File, error) {
 	}
 	return file, nil
 }
+
+func openReadOnly(path string) (*os.File, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("checkpoint must be a regular file")
+	}
+	if err != nil {
+		_ = file.Close()
+		return nil, &os.PathError{Op: "open checkpoint", Path: path, Err: err}
+	}
+	return file, nil
+}

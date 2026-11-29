@@ -496,3 +496,46 @@ exclude_files = ["sample.go"]
 		t.Fatalf("expected exit 1 for invalid --exclude-file glob, got %d", code)
 	}
 }
+
+func TestCLIV07BaselineTimeoutAndReportOnly(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.org/cliv07\n\ngo 1.26.0\n",
+		".tmt.toml": `[analyze]
+baseline_timeout = "30s"
+`,
+		"lib.go":      "package cliv07\nfunc Ok(x int) bool { return x >= 1 }\n",
+		"lib_test.go": "package cliv07\nimport \"testing\"\nfunc TestOk(t *testing.T) { if !Ok(1) || Ok(0) { t.Fatal(\"fail\") } }\n",
+	}
+	for path, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ckpt := filepath.Join(dir, "ckpt.jsonl")
+	var stdout, stderr bytes.Buffer
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--checkpoint", ckpt, "--jobs=1", "."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected exit 0, got %d: %s", code, &stderr)
+	}
+	// --report-only without --checkpoint fails with exit 1
+	stdout.Reset()
+	stderr.Reset()
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--report-only"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for --report-only without --checkpoint, got %d", code)
+	}
+	// --report-only with --checkpoint renders valid JSON without running tests
+	stdout.Reset()
+	stderr.Reset()
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--checkpoint", ckpt, "--report-only", "--format", "json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected exit 0 for --report-only, got %d: %s", code, &stderr)
+	}
+	if !strings.Contains(stdout.String(), `"evaluation": "checkpoint-report"`) {
+		t.Fatalf("expected checkpoint-report JSON, got: %s", stdout.String())
+	}
+	// Negative --baseline-timeout fails with exit 1
+	stdout.Reset()
+	stderr.Reset()
+	if code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--baseline-timeout=-1s", "."}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for negative --baseline-timeout, got %d", code)
+	}
+}

@@ -64,6 +64,9 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	cfg := s.cfg
 	cfg.Checkpoint = ""
 	cfg.CheckpointReset = false
+	cfg.ReportOnly = false
+	cfg.BaselineTimeout = 0
+	cfg.BaselineTimeoutExplicit = false
 	cfg.KillGrace = 0
 	cfg.KillGraceExplicit = false
 	cfg.InfraRetries = 0
@@ -516,6 +519,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 	key := stableHash(f.ID, s.baselineKey, trace)
 	if saved, ok := s.journal.Get(key); ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout" {
 		saved.LegacyID = f.LegacyID
+		saved.RuleCategory = f.RuleCategory
 		return sourceResult{jobResult: jobResult{finding: saved}, resumed: true}
 	}
 	result := run()

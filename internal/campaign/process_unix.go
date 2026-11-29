@@ -21,9 +21,16 @@ func configureProcess(cmd *exec.Cmd) {
 }
 
 func configureProcessGrace(cmd *exec.Cmd, grace time.Duration) {
+	configureProcessGraceWithOutcome(cmd, grace, nil)
+}
+
+func configureProcessGraceWithOutcome(cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
+		if outcome != nil {
+			outcome.cancelRan = true
+		}
 		if cmd.Process == nil || cmd.Process.Pid <= 1 {
 			return os.ErrProcessDone
 		}
@@ -42,13 +49,22 @@ func configureProcessGrace(cmd *exec.Cmd, grace time.Duration) {
 		deadline := time.Now().Add(grace)
 		for time.Now().Before(deadline) {
 			if errors.Is(killProcessGroup(pid, 0), syscall.ESRCH) {
+				if outcome != nil {
+					outcome.graceExited = true
+				}
 				return nil
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		err = killProcessGroup(pid, syscall.SIGKILL)
 		if errors.Is(err, syscall.ESRCH) {
+			if outcome != nil {
+				outcome.graceExited = true
+			}
 			return nil
+		}
+		if outcome != nil {
+			outcome.forcedKill = true
 		}
 		return err
 	}
@@ -59,6 +75,10 @@ func cleanupProcess(cmd *exec.Cmd) {
 }
 
 func cleanupProcessGrace(cmd *exec.Cmd, grace time.Duration) {
+	cleanupProcessGraceWithOutcome(cmd, grace, nil)
+}
+
+func cleanupProcessGraceWithOutcome(cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 1 {
 		return
 	}
@@ -71,12 +91,22 @@ func cleanupProcessGrace(cmd *exec.Cmd, grace time.Duration) {
 		deadline := time.Now().Add(grace)
 		for time.Now().Before(deadline) {
 			if errors.Is(killProcessGroup(pid, 0), syscall.ESRCH) {
+				if outcome != nil {
+					outcome.graceExited = true
+				}
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	_ = killProcessGroup(pid, syscall.SIGKILL)
+	err := killProcessGroup(pid, syscall.SIGKILL)
+	if grace > 0 && outcome != nil {
+		if !errors.Is(err, syscall.ESRCH) {
+			outcome.forcedKill = true
+		} else {
+			outcome.graceExited = true
+		}
+	}
 	for range 25 {
 		if errors.Is(killProcessGroup(pid, 0), syscall.ESRCH) {
 			return
