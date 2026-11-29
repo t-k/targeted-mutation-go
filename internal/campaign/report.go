@@ -22,15 +22,19 @@ type WitnessFile struct {
 }
 
 type BaselinePackageStatus struct {
-	Package       string   `json:"package"`
-	Status        string   `json:"status"`
-	ElapsedSec    float64  `json:"elapsed_seconds,omitempty"`
-	FailedTests   []string `json:"failed_tests,omitempty"`
-	TimedOutTests []string `json:"timed_out_tests,omitempty"`
-	PanicLines    []string `json:"panic_lines,omitempty"`
+	Package            string   `json:"package"`
+	Status             string   `json:"status"`
+	ElapsedSec         float64  `json:"elapsed_seconds,omitempty"`
+	Detail             string   `json:"detail,omitempty"`
+	FailedTests        []string `json:"failed_tests,omitempty"`
+	TimedOutTests      []string `json:"timed_out_tests,omitempty"`
+	PanicLines         []string `json:"panic_lines,omitempty"`
+	OnlyInBaseline     []string `json:"only_in_baseline,omitempty"`
+	OnlyInInstrumented []string `json:"only_in_instrumented,omitempty"`
 }
 
 type BaselineFailure struct {
+	Phase    string                  `json:"phase,omitempty"`
 	Kind     string                  `json:"kind"`
 	Message  string                  `json:"message"`
 	Packages []BaselinePackageStatus `json:"packages,omitempty"`

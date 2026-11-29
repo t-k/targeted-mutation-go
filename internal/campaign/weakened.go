@@ -116,7 +116,14 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 	if err := prior.setVirtualDirs(ctx, files); err != nil {
 		return err
 	}
-	base := prior.goTest(ctx, baselineOverlay, prior.testPatterns()...)
+	priorBase := prior
+	if prior.baselineTimeout > 0 {
+		priorBase.cfg.Timeout = prior.baselineTimeout
+		if priorBase.cfg.BuildTimeout < prior.baselineTimeout {
+			priorBase.cfg.BuildTimeout = prior.baselineTimeout
+		}
+	}
+	base := priorBase.goTest(ctx, baselineOverlay, prior.testPatterns()...)
 	report.PreviousRuns++
 	if base.kind != "passed" {
 		if err := ctx.Err(); err != nil {
@@ -136,7 +143,8 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 			return err
 		}
 		var scratchReport Report
-		if err := prior.prepare(ctx, base, &scratchReport); err != nil {
+		priorInstrTimeout := max(prior.cfg.Timeout, prior.baselineTimeout)
+		if err := prior.prepare(ctx, base, priorInstrTimeout, &scratchReport); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

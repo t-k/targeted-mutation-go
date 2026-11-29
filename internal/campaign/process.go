@@ -44,7 +44,8 @@ type commandResult struct {
 	pkgFailedTests     map[string][]string
 	pkgFailureLines    map[string][]string
 	pkgPanicLines      map[string][]string
-	inflightByPkg    map[string][]string
+	inflight           []string
+	inflightByPkg      map[string][]string
 	diagnostics      []compilerDiagnostic
 	moreDiagnostics  bool
 	failedBuilds     map[string]bool
@@ -164,6 +165,7 @@ func runCommandGrace(ctx context.Context, limit, grace time.Duration, dir string
 }
 
 func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolateNetwork bool, dir string, env []string, path string, args ...string) commandResult {
+	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	direct := filepath.IsAbs(path)
@@ -183,6 +185,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	endTime := time.Now()
 	elapsed := endTime.Sub(start)
 	runCtxErr := ctx.Err()
+	parentCtxErr := parentCtx.Err()
 	if outcome.cancelRan {
 		// cmd.Cancel already sent SIGTERM and waited up to grace; reap any stragglers.
 		cleanupProcessGrace(cmd, 0)
@@ -193,7 +196,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 		err = nil
 	}
 	output.finish()
-	deadlineExceeded := runCtxErr == context.DeadlineExceeded
+	deadlineExceeded := runCtxErr == context.DeadlineExceeded && parentCtxErr == nil
 	testTimedOut := output.timedOut && !output.buildFailed
 	exitCode := 0
 	if cmd.ProcessState != nil {
@@ -206,9 +209,10 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 		}
 	}
 	inflightByPkg := output.allInflightByPkg()
+	inflight := output.inflightTests()
 	pkgObservedElapsed := output.observedElapsed(observedEnd)
 	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
-		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflightByPkg: inflightByPkg,
+		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflight: inflight, inflightByPkg: inflightByPkg,
 		diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
 		graceExited: outcome.graceExited, forcedKill: outcome.forcedKill, exitCode: exitCode}
 	switch {
@@ -689,6 +693,7 @@ func (o *commandOutput) finish() {
 func (o *commandOutput) recordBinary(line string) {
 	if strings.HasPrefix(line, "panic: test timed out after ") {
 		o.timedOut = true
+		o.notePanicLine("", line)
 		return
 	}
 	o.noteCrash("", line)

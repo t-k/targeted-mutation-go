@@ -588,6 +588,14 @@ func TestBaselineFailedJSONAndJSONLOutput(t *testing.T) {
 	if header["type"] != "summary" {
 		t.Fatalf("expected summary record, got %v", header["type"])
 	}
+	repJSONL, ok := header["report"].(map[string]any)
+	if !ok || repJSONL["evaluation"] != "baseline-failed" {
+		t.Fatalf("expected evaluation=baseline-failed in JSONL summary report, got %+v", header["report"])
+	}
+	bfJSONL, ok := repJSONL["baseline_failure"].(map[string]any)
+	if !ok || bfJSONL["phase"] != "ordinary" {
+		t.Fatalf("expected ordinary baseline_failure in JSONL summary, got %+v", repJSONL["baseline_failure"])
+	}
 }
 
 func TestNetworkNoneDisallowsAutoLoadedAfterAbnormalExit(t *testing.T) {
@@ -608,5 +616,81 @@ func TestNetworkNoneDisallowsAutoLoadedAfterAbnormalExit(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "after_abnormal_exit from auto-loaded .tmt.toml is disallowed with --network none") {
 		t.Fatalf("unexpected stderr: %s", stderr.String())
+	}
+}
+
+func TestCLIInstrumentedBaselineFailedJSONAndJSONL(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod": "module example.org/cliinstfail\n\ngo 1.26.0\n",
+		"app.go": "package cliinstfail\n\nfunc Ok(x int) bool { return x > 0 }\n",
+		"app_test.go": `package cliinstfail
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDiff(t *testing.T) {
+	if !Ok(1) || Ok(0) {
+		t.Fatal("unexpected")
+	}
+	if os.Getenv("TMT_GO_TRACE") == "" {
+		t.Run("base_only", func(t *testing.T) {})
+	} else {
+		t.Run("inst_only", func(t *testing.T) {})
+	}
+}
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--format", "json", "."}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on instrumented baseline mismatch, got %d (stderr=%s)", code, stderr.String())
+	}
+	var report map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("expected non-empty valid JSON on instrumented baseline failure, got err=%v\nstdout=%s", err, stdout.String())
+	}
+	if report["evaluation"] != "baseline-failed" {
+		t.Fatalf("expected evaluation=baseline-failed, got %v", report["evaluation"])
+	}
+	bf, ok := report["baseline_failure"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected baseline_failure object, got %T (%v)", report["baseline_failure"], report["baseline_failure"])
+	}
+	if bf["phase"] != "instrumented" || bf["kind"] != "inventory-mismatch" {
+		t.Fatalf("expected phase=instrumented kind=inventory-mismatch, got %+v", bf)
+	}
+	if !strings.Contains(stderr.String(), "base_only") || !strings.Contains(stderr.String(), "inst_only") {
+		t.Fatalf("expected diff test names in stderr, got:\n%s", stderr.String())
+	}
+
+	// JSONL should also emit a valid summary record.
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--format", "jsonl", "."}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on jsonl instrumented baseline failure, got %d", code)
+	}
+	var header map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &header); err != nil {
+		t.Fatalf("expected valid JSONL summary line, got err=%v\nstdout=%s", err, stdout.String())
+	}
+	if header["type"] != "summary" {
+		t.Fatalf("expected summary record, got %v", header["type"])
+	}
+	repJSONL, ok := header["report"].(map[string]any)
+	if !ok || repJSONL["evaluation"] != "baseline-failed" {
+		t.Fatalf("expected evaluation=baseline-failed in JSONL summary report, got %+v", header["report"])
+	}
+	bfJSONL, ok := repJSONL["baseline_failure"].(map[string]any)
+	if !ok || bfJSONL["phase"] != "instrumented" || bfJSONL["kind"] != "inventory-mismatch" {
+		t.Fatalf("expected instrumented inventory-mismatch baseline_failure in JSONL summary, got %+v", repJSONL["baseline_failure"])
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -136,6 +137,7 @@ type session struct {
 	subprocessTestedPkgs map[string]bool
 	coverage             coverageIndex
 	workerProcs          int
+	baselineTimeout      time.Duration
 	killGraceStats       *killGraceCounter
 	abnormalHookMu       *sync.Mutex
 }
@@ -425,6 +427,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	} else if !explicitTimeout {
 		baselineConfig.cfg.Timeout = min(s.cfg.BuildTimeout, cfg.BaselineTimeout)
 	}
+	s.baselineTimeout = baselineConfig.cfg.Timeout
 	var coverPath string
 	var coverPkgs []string
 	if len(s.sources) > 0 && (!s.cfg.SourceOnly || s.cfg.RequireReached) && !s.cfg.VerifySurvivors && !s.cfg.Conventional && len(s.virtualDirs) == 0 {
@@ -450,6 +453,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		report.BaselineFailure = bf
 		s.applyKillGraceStats(&report)
 		report.Reconcile()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return report, fmt.Errorf("%s: %w", msg, ctxErr)
+		}
 		return report, fmt.Errorf("%s", msg)
 	}
 	if slices.Contains(cfg.TestPatterns, "importers") && cfg.Warn != nil && len(base.pkgElapsed) > 0 {
@@ -565,7 +571,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		if err != nil {
 			return report, err
 		}
-		if err := s.prepare(ctx, base, &report); err != nil {
+		instrTimeout := max(s.cfg.Timeout, baselineConfig.cfg.Timeout)
+		if err := s.prepare(ctx, base, instrTimeout, &report); err != nil {
 			return report, err
 		}
 	}
@@ -1079,6 +1086,7 @@ func (s *session) buildBaselineFailure(base commandResult, pkgLimit, buildLimit 
 	})
 
 	bf := &BaselineFailure{
+		Phase:    "ordinary",
 		Kind:     base.kind,
 		Message:  header,
 		Packages: pkgStatuses,
@@ -1742,7 +1750,22 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 	return replacements
 }
 
-func (s *session) prepare(ctx context.Context, base commandResult, report *Report) error {
+type prepareOutcome struct {
+	pkg                string
+	status             string
+	kind               string
+	elapsed            time.Duration
+	failedTests        []string
+	timedOutTests      []string
+	panicLines         []string
+	onlyInBaseline     []string
+	onlyInInstrumented []string
+	detail             string
+	lineTruncated      bool
+	err                error
+}
+
+func (s *session) prepare(ctx context.Context, base commandResult, instrTimeout time.Duration, report *Report) error {
 	known := make(map[string]bool, len(s.testPackages))
 	for i, pkg := range s.testPackages {
 		known[pkg.Path] = true
@@ -1757,13 +1780,55 @@ func (s *session) prepare(ctx context.Context, base commandResult, report *Repor
 	}
 	for pkg, disposition := range base.packages {
 		if disposition == "pass" && !known[pkg] {
-			return fmt.Errorf("ordinary baseline ran an undiscovered test package: %s", pkg)
+			msg := fmt.Sprintf("ordinary baseline ran an undiscovered test package: %s", pkg)
+			report.Evaluation = "baseline-failed"
+			report.BaselineFailure = &BaselineFailure{
+				Phase:   "instrumented",
+				Kind:    "error",
+				Message: msg,
+			}
+			s.applyKillGraceStats(report)
+			report.Reconcile()
+			return fmt.Errorf("%s", msg)
 		}
 	}
-	results := parallel(ctx, s.cfg.Jobs, len(s.consumers), func(i int) error {
+	outcomes := parallel(ctx, s.cfg.Jobs, len(s.consumers), func(i int) prepareOutcome {
 		bin := &s.consumers[i]
 		if err := s.buildTest(ctx, s.overlay, bin, 1, s.virtualDirs[bin.pkg] != ""); err != nil {
-			return err
+			var be *testBuildError
+			if errors.As(err, &be) {
+				kind := "build-error"
+				status := "build-error"
+				switch {
+				case be.kind == "cancelled":
+					kind = "cancelled"
+					status = "interrupted"
+				case be.kind == "timeout":
+					kind = "build-timeout"
+					status = "build-timeout"
+				}
+				return prepareOutcome{
+					pkg:     bin.pkg,
+					status:  status,
+					kind:    kind,
+					elapsed: be.elapsed,
+					detail:  be.detail,
+					err:     err,
+				}
+			}
+			kind := "error"
+			status := "error"
+			if ctx.Err() != nil {
+				kind = "cancelled"
+				status = "interrupted"
+			}
+			return prepareOutcome{
+				pkg:    bin.pkg,
+				status: status,
+				kind:   kind,
+				detail: err.Error(),
+				err:    err,
+			}
 		}
 		var trace string
 		var traceErr error
@@ -1779,23 +1844,82 @@ func (s *session) prepare(ctx context.Context, base commandResult, report *Repor
 				return commandResult{kind: "error", detail: err.Error()}
 			}
 			trace = tpath
-			return s.runBinary(ctx, bin, trace, "", "")
+			return s.runBinaryOptionsWithTimeout(ctx, bin, trace, "", s.cfg.TestRun, false, instrTimeout)
 		})
 		if trace != "" {
 			defer os.Remove(trace)
 		}
 		if traceErr != nil {
-			return traceErr
+			return prepareOutcome{
+				pkg:     bin.pkg,
+				status:  "error",
+				kind:    "error",
+				elapsed: run.elapsed,
+				detail:  traceErr.Error(),
+				err:     traceErr,
+			}
 		}
 		if run.kind != "passed" {
-			return fmt.Errorf("instrumented baseline %s for %s:\n%s", run.kind, bin.pkg, run.detail)
+			kind := run.kind
+			status := "error"
+			switch {
+			case run.kind == "cancelled":
+				kind = "cancelled"
+				status = "interrupted"
+			case run.kind == "timeout":
+				kind = "timeout"
+				status = "timed-out"
+			case run.kind == "failed":
+				kind = "failed"
+				status = "failed"
+			case run.kind == "build-error":
+				kind = "build-error"
+				status = "build-error"
+			default:
+				if kind == "" {
+					kind = "error"
+				}
+			}
+			var timedOutTests []string
+			if status == "timed-out" || status == "interrupted" {
+				timedOutTests = slices.Clone(run.inflight)
+			}
+			return prepareOutcome{
+				pkg:           bin.pkg,
+				status:        status,
+				kind:          kind,
+				elapsed:       run.elapsed,
+				failedTests:   slices.Clone(run.failed),
+				timedOutTests: timedOutTests,
+				panicLines:    slices.Clone(run.pkgPanicLines[""]),
+				detail:        run.detail,
+				err:           fmt.Errorf("instrumented baseline %s for %s", kind, bin.pkg),
+			}
 		}
 		if !sameInventory(base.inventory[bin.pkg], run.events) {
-			return fmt.Errorf("instrumented baseline ran different test cases in %s", bin.pkg)
+			onlyBase, onlyInst := diffInventory(base.inventory[bin.pkg], run.events)
+			return prepareOutcome{
+				pkg:                bin.pkg,
+				status:             "inventory-mismatch",
+				kind:               "inventory-mismatch",
+				elapsed:            run.elapsed,
+				onlyInBaseline:     onlyBase,
+				onlyInInstrumented: onlyInst,
+				detail:             run.detail,
+				lineTruncated:      run.moreDiagnostics,
+				err:                fmt.Errorf("instrumented baseline ran different test cases in %s", bin.pkg),
+			}
 		}
 		data, err := readTrace(trace, len(s.sites))
 		if err != nil {
-			return err
+			return prepareOutcome{
+				pkg:     bin.pkg,
+				status:  "error",
+				kind:    "error",
+				elapsed: run.elapsed,
+				detail:  err.Error(),
+				err:     err,
+			}
 		}
 		bin.tests = run.events
 		bin.seen = make(map[int]analysis.Summary)
@@ -1805,15 +1929,35 @@ func (s *session) prepare(ctx context.Context, base commandResult, report *Repor
 				bin.seen[i] = obs
 			}
 		}
-		return nil
-	})
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	for _, err := range results {
-		if err != nil {
-			return err
+		return prepareOutcome{
+			pkg:     bin.pkg,
+			status:  "passed",
+			kind:    "passed",
+			elapsed: run.elapsed,
 		}
+	})
+	ctxErr := ctx.Err()
+	hasFailure := ctxErr != nil
+	for i := range outcomes {
+		if outcomes[i].pkg == "" && i < len(s.consumers) {
+			outcomes[i].pkg = s.consumers[i].pkg
+			outcomes[i].status = "interrupted"
+			outcomes[i].kind = "cancelled"
+		}
+		if outcomes[i].err != nil {
+			hasFailure = true
+		}
+	}
+	if hasFailure {
+		bf, msg := s.buildInstrumentedBaselineFailure(outcomes, instrTimeout, ctxErr)
+		report.Evaluation = "baseline-failed"
+		report.BaselineFailure = bf
+		s.applyKillGraceStats(report)
+		report.Reconcile()
+		if ctxErr != nil {
+			return fmt.Errorf("%s: %w", msg, ctxErr)
+		}
+		return fmt.Errorf("%s", msg)
 	}
 	report.Builds = len(s.consumers)
 	return nil
@@ -1824,6 +1968,243 @@ func sameInventory(first, second []string) bool {
 	slices.Sort(a)
 	slices.Sort(b)
 	return slices.Equal(a, b)
+}
+
+func diffInventory(baseline, instrumented []string) (onlyInBaseline, onlyInInstrumented []string) {
+	baseCounts := make(map[string]int, len(baseline))
+	for _, ev := range baseline {
+		baseCounts[ev]++
+	}
+	instCounts := make(map[string]int, len(instrumented))
+	for _, ev := range instrumented {
+		instCounts[ev]++
+	}
+	for ev, bc := range baseCounts {
+		ic := instCounts[ev]
+		if bc > ic {
+			if ic == 0 {
+				onlyInBaseline = append(onlyInBaseline, ev)
+			} else {
+				onlyInBaseline = append(onlyInBaseline, fmt.Sprintf("%s (baseline %d vs instrumented %d)", ev, bc, ic))
+			}
+		}
+	}
+	for ev, ic := range instCounts {
+		bc := baseCounts[ev]
+		if ic > bc {
+			if bc == 0 {
+				onlyInInstrumented = append(onlyInInstrumented, ev)
+			} else {
+				onlyInInstrumented = append(onlyInInstrumented, fmt.Sprintf("%s (instrumented %d vs baseline %d)", ev, ic, bc))
+			}
+		}
+	}
+	slices.Sort(onlyInBaseline)
+	slices.Sort(onlyInInstrumented)
+	return onlyInBaseline, onlyInInstrumented
+}
+
+func conciseDetailLines(detail string, maxLines int) []string {
+	if detail == "" || maxLines <= 0 {
+		return nil
+	}
+	var excerpt []string
+	for _, line := range strings.Split(detail, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		excerpt = append(excerpt, trimmed)
+		if len(excerpt) >= maxLines {
+			break
+		}
+	}
+	return excerpt
+}
+
+func (s *session) buildInstrumentedBaselineFailure(outcomes []prepareOutcome, limit time.Duration, ctxErr error) (*BaselineFailure, string) {
+	kindRank := func(k string) int {
+		switch k {
+		case "timeout":
+			return 0
+		case "build-timeout":
+			return 1
+		case "inventory-mismatch":
+			return 2
+		case "failed":
+			return 3
+		case "build-error":
+			return 4
+		case "error":
+			return 5
+		case "cancelled":
+			return 6
+		default:
+			return 7
+		}
+	}
+	primaryKind := ""
+	for _, o := range outcomes {
+		if o.kind == "" || o.kind == "passed" {
+			continue
+		}
+		if primaryKind == "" || kindRank(o.kind) < kindRank(primaryKind) {
+			primaryKind = o.kind
+		}
+	}
+	if primaryKind == "" {
+		if ctxErr != nil {
+			primaryKind = "cancelled"
+		} else {
+			primaryKind = "error"
+		}
+	}
+
+	var header string
+	switch primaryKind {
+	case "timeout":
+		header = fmt.Sprintf("instrumented baseline timeout (per-package limit %s; raise with --baseline-timeout or --timeout)", limit)
+	case "build-timeout":
+		header = fmt.Sprintf("instrumented baseline build timeout (build limit %s; raise with --build-timeout)", s.cfg.BuildTimeout)
+	case "inventory-mismatch":
+		header = fmt.Sprintf("instrumented baseline ran different test cases (per-package limit %s)", limit)
+	case "cancelled":
+		header = "instrumented baseline cancelled"
+	default:
+		header = fmt.Sprintf("instrumented baseline %s", primaryKind)
+	}
+
+	statusRank := func(st string) int {
+		switch st {
+		case "timed-out":
+			return 0
+		case "build-timeout":
+			return 1
+		case "inventory-mismatch":
+			return 2
+		case "failed":
+			return 3
+		case "build-error":
+			return 4
+		case "error":
+			return 5
+		case "interrupted":
+			return 6
+		case "passed":
+			return 7
+		default:
+			return 8
+		}
+	}
+	sorted := slices.Clone(outcomes)
+	slices.SortFunc(sorted, func(a, b prepareOutcome) int {
+		if ra, rb := statusRank(a.status), statusRank(b.status); ra != rb {
+			return ra - rb
+		}
+		if a.elapsed != b.elapsed {
+			if a.elapsed > b.elapsed {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.pkg, b.pkg)
+	})
+
+	pkgStatuses := make([]BaselinePackageStatus, 0, len(sorted))
+	for _, o := range sorted {
+		var elapsedSec float64
+		if o.elapsed > 0 {
+			elapsedSec = float64(o.elapsed.Round(10*time.Millisecond)) / float64(time.Second)
+		}
+		var detailSummary string
+		if o.status == "build-error" || o.status == "build-timeout" || o.status == "error" {
+			if lines := conciseDetailLines(o.detail, 5); len(lines) > 0 {
+				detailSummary = strings.Join(lines, "\n")
+			}
+		}
+		pkgStatuses = append(pkgStatuses, BaselinePackageStatus{
+			Package:            o.pkg,
+			Status:             o.status,
+			ElapsedSec:         elapsedSec,
+			Detail:             detailSummary,
+			FailedTests:        slices.Clone(o.failedTests),
+			TimedOutTests:      slices.Clone(o.timedOutTests),
+			PanicLines:         slices.Clone(o.panicLines),
+			OnlyInBaseline:     slices.Clone(o.onlyInBaseline),
+			OnlyInInstrumented: slices.Clone(o.onlyInInstrumented),
+		})
+	}
+
+	bf := &BaselineFailure{
+		Phase:    "instrumented",
+		Kind:     primaryKind,
+		Message:  header,
+		Packages: pkgStatuses,
+	}
+
+	var sb strings.Builder
+	sb.WriteString(header)
+	hasRawDetail := false
+	if len(sorted) > 0 {
+		sb.WriteString("\ninstrumented baseline packages:")
+		for i, o := range sorted {
+			ps := pkgStatuses[i]
+			sb.WriteString("\n  ")
+			sb.WriteString(ps.Package)
+			sb.WriteString(": ")
+			switch {
+			case ps.ElapsedSec > 0:
+				fmt.Fprintf(&sb, "%.2fs (%s", ps.ElapsedSec, ps.Status)
+			case ps.Status == "timed-out":
+				fmt.Fprintf(&sb, ">%s (timed out", limit)
+			case ps.Status == "build-timeout":
+				fmt.Fprintf(&sb, ">%s (build timed out", s.cfg.BuildTimeout)
+			default:
+				fmt.Fprintf(&sb, "(%s", ps.Status)
+			}
+			if len(ps.TimedOutTests) > 0 {
+				fmt.Fprintf(&sb, "; running: %s", summarizeList(ps.TimedOutTests, 5))
+			}
+			if len(ps.FailedTests) > 0 {
+				fmt.Fprintf(&sb, "; failed: %s", summarizeList(ps.FailedTests, 5))
+			}
+			sb.WriteString(")")
+			if len(ps.OnlyInBaseline) > 0 {
+				fmt.Fprintf(&sb, "\n    only in ordinary baseline (%d): %s", len(ps.OnlyInBaseline), summarizeList(ps.OnlyInBaseline, 5))
+			}
+			if len(ps.OnlyInInstrumented) > 0 {
+				fmt.Fprintf(&sb, "\n    only in instrumented baseline (%d): %s", len(ps.OnlyInInstrumented), summarizeList(ps.OnlyInInstrumented, 5))
+			}
+			if o.lineTruncated {
+				sb.WriteString("\n    note: test output contained line(s) > 64 KiB that were truncated; this may have dropped test events")
+			}
+			for _, line := range ps.PanicLines {
+				sb.WriteString("\n    ")
+				sb.WriteString(line)
+			}
+			if (ps.Status == "build-error" || ps.Status == "build-timeout" || ps.Status == "error") && ps.Detail != "" && !s.cfg.Verbose {
+				for _, line := range strings.Split(ps.Detail, "\n") {
+					sb.WriteString("\n    ")
+					sb.WriteString(line)
+				}
+			}
+			if o.err != nil && o.detail != "" {
+				hasRawDetail = true
+			}
+		}
+	}
+	if hasRawDetail {
+		if s.cfg.Verbose {
+			for _, o := range sorted {
+				if o.err != nil && o.detail != "" {
+					fmt.Fprintf(&sb, "\n--- %s ---\n%s", o.pkg, o.detail)
+				}
+			}
+		} else {
+			sb.WriteString("\n(re-run with --verbose for up to last 64 KiB of raw test output)")
+		}
+	}
+	return bf, sb.String()
 }
 
 func (s *session) build(ctx context.Context, overlay string, bin *consumer, jobs int) error {
@@ -1841,6 +2222,17 @@ func (s *session) buildTest(ctx context.Context, overlay string, bin *consumer, 
 	return nil
 }
 
+type testBuildError struct {
+	kind    string
+	pkg     string
+	elapsed time.Duration
+	detail  string
+}
+
+func (e *testBuildError) Error() string {
+	return fmt.Sprintf("test build %s for %s:\n%s", e.kind, e.pkg, e.detail)
+}
+
 func (s *session) buildTestOptional(ctx context.Context, overlay string, bin *consumer, jobs int, skipVet bool) (bool, error) {
 	args := []string{"test", "-c", "-o", bin.binary, "-overlay=" + overlay, "-p=" + strconv.Itoa(jobs)}
 	if skipVet {
@@ -1850,7 +2242,7 @@ func (s *session) buildTestOptional(ctx context.Context, overlay string, bin *co
 	args = append(args, bin.pkg)
 	build := runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, s.workerEnv(), "go", args...)
 	if build.kind != "passed" {
-		return false, fmt.Errorf("test build %s for %s:\n%s", build.kind, bin.pkg, build.detail)
+		return false, &testBuildError{kind: build.kind, pkg: bin.pkg, elapsed: build.elapsed, detail: build.detail}
 	}
 	if _, err := os.Stat(bin.binary); err != nil {
 		if os.IsNotExist(err) {
@@ -1874,14 +2266,18 @@ func (s *session) runBinaryPattern(ctx context.Context, bin *consumer, trace, mu
 }
 
 func (s *session) runBinaryOptions(ctx context.Context, bin *consumer, trace, mutation, pattern string, failfast bool) commandResult {
-	args := []string{"-test.v=test2json", "-test.timeout=" + s.cfg.Timeout.String()}
+	return s.runBinaryOptionsWithTimeout(ctx, bin, trace, mutation, pattern, failfast, s.cfg.Timeout)
+}
+
+func (s *session) runBinaryOptionsWithTimeout(ctx context.Context, bin *consumer, trace, mutation, pattern string, failfast bool, timeout time.Duration) commandResult {
+	args := []string{"-test.v=test2json", "-test.timeout=" + timeout.String()}
 	if failfast {
 		args = append(args, "-test.failfast")
 	}
 	if pattern != "" {
 		args = append(args, "-test.run="+pattern)
 	}
-	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...))
+	return s.recordTestResult(runCommandIsolated(ctx, timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...))
 }
 
 func (s *session) killGrace() time.Duration {
