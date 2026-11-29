@@ -385,6 +385,10 @@ Full methodology, peer versions, and raw timing distributions on macOS arm64 (Go
 This project is the Go sibling of:
 - **Rust (`cargo tmt`):** [github.com/t-k/targeted-mutation](https://github.com/t-k/targeted-mutation)
 - **JavaScript / TypeScript (`targeted-mutation`):** [github.com/t-k/targeted-mutation-ts](https://github.com/t-k/targeted-mutation-ts)
+- **Kotlin:** [github.com/t-k/targeted-mutation-kotlin](https://github.com/t-k/targeted-mutation-kotlin)
+- **F\* and Pulse:** [github.com/t-k/targeted-mutation-fstar](https://github.com/t-k/targeted-mutation-fstar)
+- **Python:** [github.com/t-k/targeted-mutation-python](https://github.com/t-k/targeted-mutation-python)
+- **Swift:** [github.com/t-k/targeted-mutation-swift](https://github.com/t-k/targeted-mutation-swift)
 
 Generating mutants from runtime test observations is known in the literature as *test-aware mutant generation*, alongside related lines of work such as SEMu (symbolic execution for surviving mutants), DSpot (assertion amplification), the W-method (distinguishing sequences for finite state machines), and Meta's ACH. `targeted-mutation-go` occupies the **SMT-solver-free, AI-free** corner of that design space: record compact runtime extrema and compute open boundary intervals directly.
 
