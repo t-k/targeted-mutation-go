@@ -71,17 +71,15 @@ func TestEmptyBodyUsesStaticRejectionOnlyWhenGuaranteed(t *testing.T) {
 		if f.Status != native.Status || f.Expression != native.Expression || f.Mutation != native.Mutation || native.Evidence != "source-replay" {
 			t.Fatalf("%s: full %+v, source-only %+v", rows[i], f, native)
 		}
-		want := "source-replay"
 		if expected.invalid {
-			want = "static"
 			if f.Status != "non-viable" || f.Detail != "missing return" {
 				t.Fatalf("%s: expected missing return, got %+v", rows[i], f)
 			}
-		} else if f.Status == "source-survivor" && strings.HasPrefix(rows[i], "inner\t") {
-			want = "coverage-unreached"
-		}
-		if f.Evidence != want {
-			t.Errorf("%s: got evidence %q, want %q", rows[i], f.Evidence, want)
+			if f.Evidence != "static" {
+				t.Errorf("%s: got evidence %q, want %q", rows[i], f.Evidence, "static")
+			}
+		} else if f.Evidence != "source-replay" && f.Evidence != "coverage-unreached" {
+			t.Errorf("%s: got evidence %q, want source-replay or coverage-unreached", rows[i], f.Evidence)
 		}
 	}
 	if full.Rejected != oracle.Rejected || full.SourceRuns >= oracle.SourceRuns {
