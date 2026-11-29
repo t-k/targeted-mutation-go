@@ -960,11 +960,19 @@ func isMessageCallArg(call *ast.CallExpr, argIdx int, pkg *packages.Package) boo
 		case "log/slog":
 			switch name {
 			case "Debug", "Info", "Warn", "Error":
-				return argIdx == 0
+				return argIdx == 0 || isSlogKeyArg(call.Args, 1, argIdx, pkg)
 			case "DebugContext", "InfoContext", "WarnContext", "ErrorContext":
-				return argIdx == 1
-			case "Log", "LogAttrs":
+				return argIdx == 1 || isSlogKeyArg(call.Args, 2, argIdx, pkg)
+			case "Log":
+				return argIdx == 2 || isSlogKeyArg(call.Args, 3, argIdx, pkg)
+			case "LogAttrs":
 				return argIdx == 2
+			case "With":
+				return isSlogKeyArg(call.Args, 0, argIdx, pkg)
+			case "Group":
+				return argIdx == 0 || isSlogKeyArg(call.Args, 1, argIdx, pkg)
+			case "String", "Int", "Int64", "Uint64", "Float64", "Bool", "Time", "Duration", "Any", "GroupAttrs", "WithGroup":
+				return argIdx == 0
 			}
 			return false
 		}
@@ -995,4 +1003,69 @@ func isKnownLoggerPkg(pkgPath string) bool {
 		strings.Contains(pkgPath, "github.com/rs/zerolog") ||
 		strings.Contains(pkgPath, "github.com/sirupsen/logrus") ||
 		strings.Contains(pkgPath, "github.com/pkg/errors")
+}
+
+func isSlogKeyArg(args []ast.Expr, firstAttrIdx, argIdx int, pkg *packages.Package) bool {
+	if argIdx < firstAttrIdx || argIdx >= len(args) {
+		return false
+	}
+	for i := firstAttrIdx; i < len(args); {
+		if isSlogAttrArg(args[i], pkg) || isNonStringSlogArg(args[i], pkg) {
+			if i == argIdx {
+				return false
+			}
+			i++
+			continue
+		}
+		if i == argIdx {
+			// A trailing lone string has no paired value; slog treats it as a !BADKEY value, not a key.
+			return i+1 < len(args)
+		}
+		i += 2
+	}
+	return false
+}
+
+func isNonStringSlogArg(expr ast.Expr, pkg *packages.Package) bool {
+	if pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	tv, ok := pkg.TypesInfo.Types[expr]
+	if !ok || tv.Type == nil {
+		return false
+	}
+	// slog checks x.(string), so named string types are treated as non-string (!BADKEY) single args.
+	basic, ok := tv.Type.(*types.Basic)
+	if !ok {
+		return true
+	}
+	return basic.Kind() != types.String && basic.Kind() != types.UntypedString
+}
+
+func isSlogAttrArg(expr ast.Expr, pkg *packages.Package) bool {
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Type != nil {
+			if named, ok := tv.Type.(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil {
+				if named.Obj().Pkg().Path() == "log/slog" && named.Obj().Name() == "Attr" {
+					return true
+				}
+			}
+		}
+	}
+	// Fallback when type info is unavailable: detect slog.<AttrConstructor>(...) calls.
+	call, ok := ast.Unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	if id, ok := sel.X.(*ast.Ident); ok && id.Name == "slog" {
+		switch sel.Sel.Name {
+		case "String", "Int", "Int64", "Uint64", "Float64", "Bool", "Time", "Duration", "Any", "Group":
+			return true
+		}
+	}
+	return false
 }

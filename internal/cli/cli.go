@@ -74,6 +74,8 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	options.DurationVar(&cfg.BuildTimeout, "build-timeout", 5*time.Minute, "timeout per Go build or Go test command")
 	options.DurationVar(&cfg.BaselineTimeout, "baseline-timeout", 2*time.Minute, "per-package test timeout for the ordinary Go test baseline (default: min(--build-timeout, 2m) when --timeout is unset)")
 	options.DurationVar(&cfg.KillGrace, "kill-grace", 5*time.Second, "grace period after SIGTERM before SIGKILL on Unix (0s for immediate SIGKILL)")
+	options.StringVar(&cfg.AfterAbnormalExit, "after-abnormal-exit", "", "shell command to run after a test process exits abnormally (timeout, panic/exit 2, signal)")
+	options.BoolVar(&cfg.Verbose, "verbose", false, "include up to last 64 KiB of raw go test output in baseline failure messages")
 	options.IntVar(&cfg.InfraRetries, "infra-retries", 0, "retry baseline or mutant runs up to N times when failing before any test starts")
 	options.StringVar(&cfg.Network, "network", "inherit", "network access for test processes (inherit or none for loopback-only isolation on Linux/macOS)")
 	options.BoolVar(&cfg.Full, "full", false, "also run the source mutation catalogue")
@@ -134,6 +136,7 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 		return 1
 	}
 	var loadedConfig fileConfig
+	autoLoadedConfig := false
 	if *configPath != "" {
 		var cfgErr error
 		loadedConfig, cfgErr = loadConfigFile(*configPath)
@@ -151,6 +154,7 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 				fmt.Fprintln(safeErr, cfgErr)
 				return 1
 			}
+			autoLoadedConfig = true
 			loadedConfig.apply(&cfg, format, baselinePath, showNonViable, setFlags)
 		}
 	}
@@ -195,6 +199,10 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	}
 	if cfg.Network != "" && cfg.Network != "inherit" && cfg.Network != "none" {
 		fmt.Fprintf(safeErr, "invalid --network %q: expected inherit or none\n", cfg.Network)
+		return 1
+	}
+	if cfg.Network == "none" && autoLoadedConfig && loadedConfig.AfterAbnormalExit != nil && !setFlags["after-abnormal-exit"] && strings.TrimSpace(cfg.AfterAbnormalExit) != "" {
+		fmt.Fprintln(safeErr, "after_abnormal_exit from auto-loaded .tmt.toml is disallowed with --network none; pass --after-abnormal-exit explicitly on the command line to allow host-side cleanup")
 		return 1
 	}
 	if cfg.TimeoutRecheck != "serial" && cfg.TimeoutRecheck != "none" {
@@ -261,6 +269,11 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	report, err := campaign.Run(ctx, cfg)
 	if err != nil {
 		fmt.Fprintln(safeErr, err)
+		if report.Evaluation == "baseline-failed" && (*format == "json" || *format == "jsonl") {
+			if writeErr := writeStructuredReport(out, *format, report); writeErr != nil {
+				fmt.Fprintln(safeErr, writeErr)
+			}
+		}
 		return 1
 	}
 	if report.Interrupted {
@@ -311,16 +324,8 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 		report.Reconcile()
 	}
 	switch *format {
-	case "json":
-		var buf bytes.Buffer
-		encoder := json.NewEncoder(&buf)
-		encoder.SetEscapeHTML(false)
-		encoder.SetIndent("", "  ")
-		if err = encoder.Encode(report); err == nil {
-			_, err = out.Write(buf.Bytes())
-		}
-	case "jsonl":
-		err = reporting.WriteJSONL(out, report, findingID)
+	case "json", "jsonl":
+		err = writeStructuredReport(out, *format, report)
 	case "sarif":
 		projectDir := cfg.Dir
 		if absDir, absErr := filepath.Abs(projectDir); absErr == nil {
@@ -365,6 +370,25 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 }
 
 func findingID(f campaign.Finding) string { return f.ID }
+
+func writeStructuredReport(out io.Writer, format string, report campaign.Report) error {
+	switch format {
+	case "json":
+		var buf bytes.Buffer
+		encoder := json.NewEncoder(&buf)
+		encoder.SetEscapeHTML(false)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(report); err != nil {
+			return err
+		}
+		_, err := out.Write(buf.Bytes())
+		return err
+	case "jsonl":
+		return reporting.WriteJSONL(out, report, findingID)
+	default:
+		return fmt.Errorf("unsupported structured format %q", format)
+	}
+}
 
 func usage(out io.Writer) {
 	fmt.Fprintln(out, "Usage: targeted-mutation-go analyze [flags] [packages...]")

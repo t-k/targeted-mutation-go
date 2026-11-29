@@ -26,6 +26,8 @@ type fileConfig struct {
 	BuildTimeout      *time.Duration
 	BaselineTimeout   *time.Duration
 	KillGrace         *time.Duration
+	AfterAbnormalExit *string
+	Verbose           *bool
 	InfraRetries      *int
 	Network           *string
 	ReportOnly        *bool
@@ -256,6 +258,18 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: invalid duration %q: %w", key, s, err)
 		}
 		cfg.KillGrace = &d
+	case "after_abnormal_exit":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.AfterAbnormalExit = &s
+	case "verbose":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.Verbose = &b
 	case "infra_retries":
 		n, err := parseTOMLInt(val)
 		if err != nil {
@@ -424,6 +438,12 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	if fc.KillGrace != nil && !setFlags["kill-grace"] {
 		cfg.KillGrace = *fc.KillGrace
 		cfg.KillGraceExplicit = true
+	}
+	if fc.AfterAbnormalExit != nil && !setFlags["after-abnormal-exit"] {
+		cfg.AfterAbnormalExit = *fc.AfterAbnormalExit
+	}
+	if fc.Verbose != nil && !setFlags["verbose"] {
+		cfg.Verbose = *fc.Verbose
 	}
 	if fc.InfraRetries != nil && !setFlags["infra-retries"] {
 		cfg.InfraRetries = *fc.InfraRetries

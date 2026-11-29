@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
@@ -129,8 +130,9 @@ func (c coverageIndex) isUncovered(pkgPath, filePath string, startLine, startCol
 }
 
 // resolveTestPackageDeps maps each target package path to the set of test packages
-// whose transitive test dependencies include that target package, plus the union of all tested deps.
-func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, map[string][]string) {
+// whose transitive test dependencies include that target package, plus the union of all tested deps
+// and the active (build-tag-matched) test files per test package.
+func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, map[string][]string, map[string][]string) {
 	args := append([]string{"list", "-deps", "-test", "-json"}, s.buildFlags()...)
 	args = append(args, s.testPatterns()...)
 	cmd := exec.CommandContext(ctx, "go", args...)
@@ -139,10 +141,11 @@ func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, 
 	out, err := cmd.Output()
 	cleanupProcessGrace(cmd, 0)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	deps := make(map[string]bool)
 	testDeps := make(map[string]map[string]bool) // targetPkg -> set of testPkgs
+	activeTestFiles := make(map[string][]string) // testPkg -> build-matched *_test.go files
 	addDep := func(targetPkg, testPkg string) {
 		if targetPkg == "" || testPkg == "" {
 			return
@@ -155,15 +158,32 @@ func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, 
 	decoder := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var pkg struct {
-			ImportPath string
-			ForTest    string
-			Deps       []string
+			ImportPath   string
+			Dir          string
+			ForTest      string
+			Deps         []string
+			TestGoFiles  []string
+			XTestGoFiles []string
 		}
 		if err := decoder.Decode(&pkg); err != nil {
 			break
 		}
 		if pkg.ImportPath != "" {
 			deps[pkg.ImportPath] = true
+		}
+		if pkg.Dir != "" && (len(pkg.TestGoFiles) > 0 || len(pkg.XTestGoFiles) > 0) {
+			key := pkg.ForTest
+			if key == "" {
+				key = pkg.ImportPath
+			}
+			if key != "" {
+				for _, name := range append(append([]string(nil), pkg.TestGoFiles...), pkg.XTestGoFiles...) {
+					full := filepath.Join(pkg.Dir, name)
+					if !slices.Contains(activeTestFiles[key], full) {
+						activeTestFiles[key] = append(activeTestFiles[key], full)
+					}
+				}
+			}
 		}
 		if pkg.ForTest != "" {
 			addDep(pkg.ForTest, pkg.ForTest)
@@ -190,7 +210,7 @@ func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, 
 		}
 		result[targetPkg] = list
 	}
-	return deps, result
+	return deps, result, activeTestFiles
 }
 
 // detectSubprocessTestedPackages identifies target packages whose tests spawn
@@ -199,60 +219,116 @@ func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, 
 // os/exec). Go's -coverprofile on the parent test binary does not capture
 // coverage from child processes, so coverage-only source pruning must be
 // disabled for these packages.
-func (s *session) detectSubprocessTestedPackages() map[string]bool {
+//
+// Only mutation target packages (s.packages) are marked affected; standard
+// library packages and external/non-target dependencies are excluded.
+func (s *session) detectSubprocessTestedPackages() (map[string]bool, []string) {
+	targetPkgs := make(map[string]bool, len(s.packages))
 	mainTargetPkgs := make(map[string]bool)
 	for _, pkg := range s.packages {
-		if pkg.Name == "main" && pkg.Path != "" {
+		if pkg.Path == "" {
+			continue
+		}
+		targetPkgs[pkg.Path] = true
+		if pkg.Name == "main" {
 			mainTargetPkgs[pkg.Path] = true
 		}
 	}
-	subprocessTestPkgs := make(map[string]bool)
+	if len(targetPkgs) == 0 {
+		return nil, nil
+	}
+	subprocessFilesByPkg := make(map[string][]string)
 	for _, tp := range s.testPackages {
 		if tp.Dir == "" || tp.Path == "" {
 			continue
 		}
 		isMainPkg := tp.Name == "main" || mainTargetPkgs[tp.Path]
-		if dirHasSubprocessTests(tp.Dir, isMainPkg) {
-			subprocessTestPkgs[tp.Path] = true
+		var files []string
+		if s.activeTestFiles != nil {
+			files = filterSubprocessTestFiles(s.activeTestFiles[tp.Path], isMainPkg)
+		} else {
+			files = dirSubprocessTestFiles(tp.Dir, isMainPkg, s.cfg.Tags)
+		}
+		if len(files) > 0 {
+			subprocessFilesByPkg[tp.Path] = files
 		}
 	}
-	if len(subprocessTestPkgs) == 0 {
-		return nil
+	if len(subprocessFilesByPkg) == 0 {
+		return nil, nil
 	}
 	affected := make(map[string]bool)
-	for tp := range subprocessTestPkgs {
-		affected[tp] = true
+	triggerSet := make(map[string]bool)
+	recordTriggers := func(testPkg string) {
+		for _, f := range subprocessFilesByPkg[testPkg] {
+			triggerSet[s.rel(f)] = true
+		}
+	}
+	for tp := range subprocessFilesByPkg {
+		if targetPkgs[tp] {
+			affected[tp] = true
+			recordTriggers(tp)
+		}
 	}
 	for targetPkg, tps := range s.testPkgsForTarget {
+		if !targetPkgs[targetPkg] {
+			continue
+		}
 		for _, tp := range tps {
-			if subprocessTestPkgs[tp] {
+			if len(subprocessFilesByPkg[tp]) > 0 {
 				affected[targetPkg] = true
-				break
+				recordTriggers(tp)
 			}
 		}
 	}
-	return affected
+	if len(affected) == 0 {
+		return nil, nil
+	}
+	triggers := make([]string, 0, len(triggerSet))
+	for f := range triggerSet {
+		triggers = append(triggers, f)
+	}
+	slices.Sort(triggers)
+	return affected, triggers
 }
 
-func dirHasSubprocessTests(dir string, isMainPkg bool) bool {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
+func filterSubprocessTestFiles(paths []string, isMainPkg bool) []string {
+	if len(paths) == 0 {
+		return nil
 	}
 	fset := token.NewFileSet()
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
-			continue
-		}
-		file, err := parser.ParseFile(fset, filepath.Join(dir, entry.Name()), nil, parser.SkipObjectResolution)
+	var matches []string
+	for _, fullPath := range paths {
+		file, err := parser.ParseFile(fset, fullPath, nil, parser.SkipObjectResolution)
 		if err != nil {
 			continue
 		}
 		if fileHasSubprocessTest(file, isMainPkg) {
-			return true
+			matches = append(matches, fullPath)
 		}
 	}
-	return false
+	return matches
+}
+
+func dirSubprocessTestFiles(dir string, isMainPkg bool, tags string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	bctx := build.Default
+	if strings.TrimSpace(tags) != "" {
+		bctx.BuildTags = strings.FieldsFunc(tags, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
+	}
+	var paths []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		if matched, matchErr := bctx.MatchFile(dir, entry.Name()); matchErr != nil || !matched {
+			continue
+		}
+		paths = append(paths, filepath.Join(dir, entry.Name()))
+	}
+	return filterSubprocessTestFiles(paths, isMainPkg)
 }
 
 func fileHasSubprocessTest(file *ast.File, isMainPkg bool) bool {

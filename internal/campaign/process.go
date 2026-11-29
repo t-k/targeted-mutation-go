@@ -37,7 +37,14 @@ type commandResult struct {
 	events           []string
 	inventory        map[string][]string
 	packages         map[string]string
-	pkgElapsed       map[string]time.Duration
+	startedPkgs        map[string]bool
+	timedOutPkgs       map[string]bool
+	pkgElapsed         map[string]time.Duration
+	pkgObservedElapsed map[string]time.Duration
+	pkgFailedTests     map[string][]string
+	pkgFailureLines    map[string][]string
+	pkgPanicLines      map[string][]string
+	inflightByPkg    map[string][]string
 	diagnostics      []compilerDiagnostic
 	moreDiagnostics  bool
 	failedBuilds     map[string]bool
@@ -51,6 +58,9 @@ type commandResult struct {
 	preTestFailed    bool
 	graceExited      bool
 	forcedKill       bool
+	exitCode         int
+	abnormalExit     bool
+	abnormalReason   string
 }
 
 func environment(ctx context.Context, dir string) (goEnvironment, error) {
@@ -170,7 +180,8 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	configureProcessGraceWithOutcome(cmd, grace, &outcome)
 	start := time.Now()
 	err := cmd.Run()
-	elapsed := time.Since(start)
+	endTime := time.Now()
+	elapsed := endTime.Sub(start)
 	runCtxErr := ctx.Err()
 	if outcome.cancelRan {
 		// cmd.Cancel already sent SIGTERM and waited up to grace; reap any stragglers.
@@ -184,9 +195,22 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	output.finish()
 	deadlineExceeded := runCtxErr == context.DeadlineExceeded
 	testTimedOut := output.timedOut && !output.buildFailed
+	exitCode := 0
+	if cmd.ProcessState != nil {
+		exitCode = cmd.ProcessState.ExitCode()
+	}
+	observedEnd := endTime
+	if deadlineExceeded && limit > 0 {
+		if deadline := start.Add(limit); observedEnd.After(deadline) {
+			observedEnd = deadline
+		}
+	}
+	inflightByPkg := output.allInflightByPkg()
+	pkgObservedElapsed := output.observedElapsed(observedEnd)
 	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
-		pkgElapsed: output.pkgElapsed, diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
-		graceExited: outcome.graceExited, forcedKill: outcome.forcedKill}
+		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflightByPkg: inflightByPkg,
+		diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
+		graceExited: outcome.graceExited, forcedKill: outcome.forcedKill, exitCode: exitCode}
 	switch {
 	case deadlineExceeded:
 		result.kind = "timeout"
@@ -213,6 +237,26 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 		}
 		if err != nil && result.detail == "" {
 			result.detail = err.Error()
+		}
+	}
+	testStarted := direct || len(output.startedPkgs) > 0 || len(output.startedTests) > 0
+	if testStarted && result.kind != "passed" && result.kind != "build-error" {
+		switch {
+		case deadlineExceeded || testTimedOut:
+			result.abnormalExit = true
+			result.abnormalReason = "timeout"
+		case runCtxErr != nil:
+			result.abnormalExit = true
+			result.abnormalReason = "cancelled"
+		case result.crashed || output.hasFailedPackageCrash():
+			result.abnormalExit = true
+			result.abnormalReason = "crash"
+		case exitCode < 0:
+			result.abnormalExit = true
+			result.abnormalReason = "signal"
+		case exitCode == 2:
+			result.abnormalExit = true
+			result.abnormalReason = "exit-2"
 		}
 	}
 	return result
@@ -258,7 +302,7 @@ func isCrashLine(line string) (string, bool) {
 	if trimmed == "" || strings.HasPrefix(trimmed, "panic: test timed out after ") {
 		return "", false
 	}
-	for _, prefix := range []string{"panic: ", "fatal error: ", "SIGSEGV:", "SIGABRT:", "SIGBUS:", "SIGFPE:"} {
+	for _, prefix := range []string{"panic: ", "fatal error: ", "signal: ", "SIGSEGV:", "SIGABRT:", "SIGBUS:", "SIGFPE:"} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return trimmed, true
 		}
@@ -276,12 +320,19 @@ type commandOutput struct {
 	direct           bool
 	inventory        map[string][]string
 	packages         map[string]string
+	startedPkgs      map[string]bool
+	pkgStartTime     map[string]time.Time
+	timedOutPkgs     map[string]bool
 	buildFailed      bool
 	timedOut         bool
 	crashed          bool
 	crashReason      string
 	crashedByPkg     map[string]bool
 	crashReasonByPkg map[string]string
+	pkgPanicLines    map[string][]string
+	pkgFailedTests   map[string][]string
+	pkgFailureLines  map[string][]string
+	testOutputLines  map[string][]string
 	startedTests     []string
 	startedByPkg     map[string][]string
 	finishedTests    map[string]bool
@@ -292,6 +343,52 @@ type commandOutput struct {
 	pkgElapsed       map[string]time.Duration
 	maxTestElapsed   time.Duration
 	hasTestElapsed   bool
+}
+
+func (o *commandOutput) allInflightByPkg() map[string][]string {
+	if len(o.startedByPkg) == 0 {
+		return nil
+	}
+	out := make(map[string][]string)
+	for pkg := range o.startedByPkg {
+		if inflight := o.inflightForPkg(pkg); len(inflight) > 0 {
+			out[pkg] = inflight
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (o *commandOutput) observedElapsed(endTime time.Time) map[string]time.Duration {
+	if len(o.pkgStartTime) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Duration, len(o.pkgStartTime))
+	for pkg, start := range o.pkgStartTime {
+		d := endTime.Sub(start)
+		if d < 0 {
+			d = 0
+		}
+		out[pkg] = d
+	}
+	return out
+}
+
+func (o *commandOutput) notePanicLine(pkg, line string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return
+	}
+	if o.pkgPanicLines == nil {
+		o.pkgPanicLines = make(map[string][]string)
+	}
+	lines := o.pkgPanicLines[pkg]
+	if len(lines) >= 5 || slices.Contains(lines, trimmed) {
+		return
+	}
+	o.pkgPanicLines[pkg] = append(lines, trimmed)
 }
 
 func (o *commandOutput) inflightForPkg(pkg string) []string {
@@ -353,6 +450,7 @@ func (o *commandOutput) noteCrash(pkg, text string) {
 			o.crashed = true
 			o.crashReason = reason
 		}
+		o.notePanicLine(pkg, reason)
 		if pkg != "" {
 			if o.crashedByPkg == nil {
 				o.crashedByPkg = make(map[string]bool)
@@ -366,6 +464,25 @@ func (o *commandOutput) noteCrash(pkg, text string) {
 			}
 		}
 	}
+}
+
+func (o *commandOutput) hasFailedPackageCrash() bool {
+	if o.direct {
+		return o.crashed
+	}
+	if o.crashedByPkg[""] {
+		return true
+	}
+	for pkg, crashed := range o.crashedByPkg {
+		if !crashed || pkg == "" {
+			continue
+		}
+		state := o.packages[pkg]
+		if state == "fail" || state == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *commandOutput) failedCrashReason() string {
@@ -430,6 +547,7 @@ func (o *commandOutput) finish() {
 		return
 	}
 	var event struct {
+		Time                                                   string
 		Action, Test, Package, ImportPath, FailedBuild, Output string
 		Elapsed                                                *float64
 	}
@@ -459,13 +577,28 @@ func (o *commandOutput) finish() {
 		}
 		o.failedBuilds[key] = true
 	}
+	if event.Package != "" {
+		if o.startedPkgs == nil {
+			o.startedPkgs = make(map[string]bool)
+		}
+		o.startedPkgs[event.Package] = true
+		if o.pkgStartTime == nil {
+			o.pkgStartTime = make(map[string]time.Time)
+		}
+		if _, exists := o.pkgStartTime[event.Package]; !exists {
+			if ts, err := time.Parse(time.RFC3339Nano, event.Time); err == nil {
+				o.pkgStartTime[event.Package] = ts
+			} else {
+				o.pkgStartTime[event.Package] = time.Now()
+			}
+		}
+	}
 	if event.Test == "" && (event.Action == "pass" || event.Action == "skip" || event.Action == "fail") {
 		if o.packages == nil {
 			o.packages = make(map[string]string)
 		}
 		o.packages[event.Package] = event.Action
-		if event.Action == "pass" && event.Elapsed != nil && *event.Elapsed >= 0 {
-			o.hasTestElapsed = true
+		if event.Elapsed != nil && *event.Elapsed >= 0 {
 			d := time.Duration(*event.Elapsed * float64(time.Second))
 			if o.pkgElapsed == nil {
 				o.pkgElapsed = make(map[string]time.Duration)
@@ -473,13 +606,31 @@ func (o *commandOutput) finish() {
 			if event.Package != "" {
 				o.pkgElapsed[event.Package] = d
 			}
-			if d > o.maxTestElapsed {
-				o.maxTestElapsed = d
+			if event.Action == "pass" {
+				o.hasTestElapsed = true
+				if d > o.maxTestElapsed {
+					o.maxTestElapsed = d
+				}
 			}
 		}
 	}
 	if event.Test != "" {
 		switch event.Action {
+		case "output":
+			trimmed := strings.TrimSpace(event.Output)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "=== ") && !strings.HasPrefix(trimmed, "--- ") && !strings.HasPrefix(trimmed, "PASS") && !strings.HasPrefix(trimmed, "FAIL") {
+				key := event.Package + "\x00" + event.Test
+				if o.testOutputLines == nil {
+					o.testOutputLines = make(map[string][]string)
+				}
+				lines := o.testOutputLines[key]
+				if len(lines) >= 3 {
+					lines = append(lines[1:], trimmed)
+				} else {
+					lines = append(lines, trimmed)
+				}
+				o.testOutputLines[key] = lines
+			}
 		case "run", "pass", "skip", "fail":
 			if o.inventory == nil {
 				o.inventory = make(map[string][]string)
@@ -498,11 +649,38 @@ func (o *commandOutput) finish() {
 			}
 			if event.Action == "fail" {
 				o.failed = append(o.failed, event.Test)
+				if event.Package != "" {
+					if o.pkgFailedTests == nil {
+						o.pkgFailedTests = make(map[string][]string)
+					}
+					if !slices.Contains(o.pkgFailedTests[event.Package], event.Test) {
+						o.pkgFailedTests[event.Package] = append(o.pkgFailedTests[event.Package], event.Test)
+					}
+					key := event.Package + "\x00" + event.Test
+					for _, msg := range o.testOutputLines[key] {
+						if o.pkgFailureLines == nil {
+							o.pkgFailureLines = make(map[string][]string)
+						}
+						if len(o.pkgFailureLines[event.Package]) < 5 && !slices.Contains(o.pkgFailureLines[event.Package], msg) {
+							o.pkgFailureLines[event.Package] = append(o.pkgFailureLines[event.Package], msg)
+						}
+					}
+				}
+			}
+			if event.Action == "pass" || event.Action == "skip" || event.Action == "fail" {
+				delete(o.testOutputLines, event.Package+"\x00"+event.Test)
 			}
 		}
 	}
 	if strings.HasPrefix(event.Output, "panic: test timed out after ") {
 		o.timedOut = true
+		if event.Package != "" {
+			if o.timedOutPkgs == nil {
+				o.timedOutPkgs = make(map[string]bool)
+			}
+			o.timedOutPkgs[event.Package] = true
+		}
+		o.notePanicLine(event.Package, event.Output)
 	} else if event.Output != "" {
 		o.noteCrash(event.Package, event.Output)
 	}

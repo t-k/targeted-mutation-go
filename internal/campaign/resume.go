@@ -69,6 +69,8 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	cfg.BaselineTimeoutExplicit = false
 	cfg.KillGrace = 0
 	cfg.KillGraceExplicit = false
+	cfg.AfterAbnormalExit = ""
+	cfg.Verbose = false
 	cfg.InfraRetries = 0
 	cfg.Jobs = 0
 	cfg.KilledFindings = false

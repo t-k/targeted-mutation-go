@@ -539,3 +539,74 @@ baseline_timeout = "30s"
 		t.Fatalf("expected exit 1 for negative --baseline-timeout, got %d", code)
 	}
 }
+
+func TestBaselineFailedJSONAndJSONLOutput(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod":      "module example.org/clibasefail\n\ngo 1.26.0\n",
+		"app.go":      "package clibasefail\n\nfunc Ok(x int) bool { return x > 0 }\n",
+		"app_test.go": "package clibasefail\n\nimport \"testing\"\n\nfunc TestBroken(t *testing.T) {\n\tt.Fatal(\"baseline broken\")\n}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--format", "json", "."}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on baseline failure, got %d (stderr=%s)", code, stderr.String())
+	}
+	var report map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("expected valid JSON on baseline failure, got error %v\nstdout=%s", err, stdout.String())
+	}
+	if report["evaluation"] != "baseline-failed" {
+		t.Fatalf("expected evaluation=baseline-failed, got %v", report["evaluation"])
+	}
+	if _, ok := report["baseline_failure"]; !ok {
+		t.Fatalf("expected baseline_failure object in JSON, got %s", stdout.String())
+	}
+	if _, ok := report["kill_grace_exited"]; !ok {
+		t.Fatalf("expected kill_grace_exited key in JSON, got %s", stdout.String())
+	}
+	if _, ok := report["kill_grace_expired"]; !ok {
+		t.Fatalf("expected kill_grace_expired key in JSON, got %s", stdout.String())
+	}
+
+	// JSONL should also emit a valid summary line on baseline failure.
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--format", "jsonl", "."}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on jsonl baseline failure, got %d", code)
+	}
+	var header map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &header); err != nil {
+		t.Fatalf("expected valid JSONL summary line, got error %v\nstdout=%s", err, stdout.String())
+	}
+	if header["type"] != "summary" {
+		t.Fatalf("expected summary record, got %v", header["type"])
+	}
+}
+
+func TestNetworkNoneDisallowsAutoLoadedAfterAbnormalExit(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod":    "module example.org/nethook\n\ngo 1.26.0\n",
+		"app.go":    "package nethook\n\nfunc Ok(x int) bool { return x > 0 }\n",
+		".tmt.toml": "[analyze]\nafter_abnormal_exit = \"echo host-escape\"\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--list", "--network", "none", "."}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 when auto-loaded .tmt.toml sets after_abnormal_exit with --network none, got %d (stderr=%s)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "after_abnormal_exit from auto-loaded .tmt.toml is disallowed with --network none") {
+		t.Fatalf("unexpected stderr: %s", stderr.String())
+	}
+}

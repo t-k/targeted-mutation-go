@@ -51,7 +51,9 @@ type Config struct {
 	BaselineTimeoutExplicit bool
 	KillGrace               time.Duration
 	KillGraceExplicit       bool
-	InfraRetries           int
+	AfterAbnormalExit       string
+	Verbose                 bool
+	InfraRetries            int
 	Network                string
 	Full                   bool
 	SourceOnly             bool
@@ -130,13 +132,31 @@ type session struct {
 	virtualDirs          map[string]string
 	testedDeps           map[string]bool
 	testPkgsForTarget    map[string][]string
+	activeTestFiles      map[string][]string
 	subprocessTestedPkgs map[string]bool
 	coverage             coverageIndex
 	workerProcs          int
 	killGraceStats       *killGraceCounter
+	abnormalHookMu       *sync.Mutex
+}
+
+type lockedWriter struct {
+	mu  sync.Mutex
+	dst io.Writer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.dst.Write(p)
 }
 
 func Run(ctx context.Context, cfg Config) (Report, error) {
+	if cfg.Warn != nil {
+		if _, alreadyLocked := cfg.Warn.(*lockedWriter); !alreadyLocked {
+			cfg.Warn = &lockedWriter{dst: cfg.Warn}
+		}
+	}
 	report := Report{Schema: 1, Findings: make([]Finding, 0)}
 	if cfg.ReportOnly {
 		if cfg.Checkpoint == "" {
@@ -311,7 +331,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Jobs > 1 {
 		workerProcs = max(1, runtime.GOMAXPROCS(0)/cfg.Jobs)
 	}
-	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}}
+	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, abnormalHookMu: &sync.Mutex{}}
 	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
 	if testPackages != nil {
 		s.testPackages = testPackages
@@ -375,16 +395,24 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if len(s.sources) > 0 || cfg.Full || cfg.SourceOnly || cfg.Audit > 0 {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
-		s.testedDeps, s.testPkgsForTarget = s.resolveTestPackageDeps(setup)
+		s.testedDeps, s.testPkgsForTarget, s.activeTestFiles = s.resolveTestPackageDeps(setup)
 		cancel()
-		s.subprocessTestedPkgs = s.detectSubprocessTestedPackages()
+		var triggerFiles []string
+		s.subprocessTestedPkgs, triggerFiles = s.detectSubprocessTestedPackages()
 		if len(s.subprocessTestedPkgs) > 0 && cfg.Warn != nil {
 			pkgs := make([]string, 0, len(s.subprocessTestedPkgs))
 			for p := range s.subprocessTestedPkgs {
 				pkgs = append(pkgs, p)
 			}
 			slices.Sort(pkgs)
-			fmt.Fprintf(cfg.Warn, "note: subprocess-executing tests detected for %s; disabling coverage-only source pruning for those package(s)\n", strings.Join(pkgs, ", "))
+			pkgSummary := summarizeList(pkgs, 5)
+			if len(triggerFiles) > 0 {
+				fmt.Fprintf(cfg.Warn, "note: subprocess-executing tests detected for %d target package(s) (%s; triggered by %s); disabling coverage-only source pruning for those package(s)\n",
+					len(pkgs), pkgSummary, summarizeList(triggerFiles, 3))
+			} else {
+				fmt.Fprintf(cfg.Warn, "note: subprocess-executing tests detected for %d target package(s) (%s); disabling coverage-only source pruning for those package(s)\n",
+					len(pkgs), pkgSummary)
+			}
 		}
 	}
 	baselineConfig := s
@@ -417,13 +445,12 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		return baselineConfig.goTest(ctx, "", s.testPatterns()...)
 	})
 	if base.kind != "passed" {
-		if base.kind == "timeout" {
-			if base.deadlineExceeded && !base.testTimedOut {
-				return report, fmt.Errorf("ordinary Go test baseline timeout (exceeded --build-timeout %s; raise --build-timeout or --baseline-timeout):\n%s", baselineConfig.cfg.BuildTimeout, base.detail)
-			}
-			return report, fmt.Errorf("ordinary Go test baseline timeout (per-package limit %s; raise with --baseline-timeout):\n%s", baselineConfig.cfg.Timeout, base.detail)
-		}
-		return report, fmt.Errorf("ordinary Go test baseline %s:\n%s", base.kind, base.detail)
+		bf, msg := s.buildBaselineFailure(base, baselineConfig.cfg.Timeout, baselineConfig.cfg.BuildTimeout)
+		report.Evaluation = "baseline-failed"
+		report.BaselineFailure = bf
+		s.applyKillGraceStats(&report)
+		report.Reconcile()
+		return report, fmt.Errorf("%s", msg)
 	}
 	if slices.Contains(cfg.TestPatterns, "importers") && cfg.Warn != nil && len(base.pkgElapsed) > 0 {
 		s.warnImportersCost(base.pkgElapsed)
@@ -896,6 +923,250 @@ func (s *session) recordKillGrace(res commandResult) commandResult {
 		}
 	}
 	return res
+}
+
+func (s *session) recordTestResult(res commandResult) commandResult {
+	res = s.recordKillGrace(res)
+	if res.abnormalExit && strings.TrimSpace(s.cfg.AfterAbnormalExit) != "" {
+		s.runAfterAbnormalExitHook(res.abnormalReason)
+	}
+	return res
+}
+
+func (s *session) runAfterAbnormalExitHook(reason string) {
+	if s.abnormalHookMu != nil {
+		s.abnormalHookMu.Lock()
+		defer s.abnormalHookMu.Unlock()
+	}
+	hookTimeout := 30 * time.Second
+	if s.cfg.BuildTimeout > 0 && s.cfg.BuildTimeout < hookTimeout {
+		hookTimeout = s.cfg.BuildTimeout
+	}
+	hookCtx, cancel := context.WithTimeout(context.Background(), hookTimeout)
+	defer cancel()
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(hookCtx, "cmd", "/C", s.cfg.AfterAbnormalExit)
+	} else {
+		cmd = exec.CommandContext(hookCtx, "sh", "-c", s.cfg.AfterAbnormalExit)
+	}
+	cmd.Dir = s.cfg.Dir
+	cmd.Env = cleanEnv("TMT_ABNORMAL_EXIT_REASON=" + reason)
+	configureProcessGrace(cmd, 2*time.Second)
+	out, err := cmd.CombinedOutput()
+	cleanupProcess(cmd)
+	if err != nil && s.cfg.Warn != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 240 {
+			msg = msg[len(msg)-240:]
+		}
+		if msg != "" {
+			fmt.Fprintf(s.cfg.Warn, "warning: after_abnormal_exit hook failed (%s): %v: %s\n", reason, err, msg)
+		} else {
+			fmt.Fprintf(s.cfg.Warn, "warning: after_abnormal_exit hook failed (%s): %v\n", reason, err)
+		}
+	}
+}
+
+func summarizeList(items []string, limit int) string {
+	if len(items) <= limit {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%s, +%d more", strings.Join(items[:limit], ", "), len(items)-limit)
+}
+
+func (s *session) buildBaselineFailure(base commandResult, pkgLimit, buildLimit time.Duration) (*BaselineFailure, string) {
+	var header string
+	if base.kind == "timeout" {
+		if base.deadlineExceeded && !base.testTimedOut {
+			header = fmt.Sprintf("ordinary Go test baseline timeout (exceeded --build-timeout %s; raise --build-timeout or --baseline-timeout)", buildLimit)
+		} else {
+			header = fmt.Sprintf("ordinary Go test baseline timeout (per-package limit %s; raise with --baseline-timeout)", pkgLimit)
+		}
+	} else {
+		header = fmt.Sprintf("ordinary Go test baseline %s", base.kind)
+	}
+
+	pkgSet := make(map[string]bool)
+	for pkg := range base.startedPkgs {
+		if pkg != "" {
+			pkgSet[pkg] = true
+		}
+	}
+	for pkg := range base.packages {
+		if pkg != "" {
+			pkgSet[pkg] = true
+		}
+	}
+	for pkg := range base.pkgElapsed {
+		if pkg != "" {
+			pkgSet[pkg] = true
+		}
+	}
+	for pkg := range base.timedOutPkgs {
+		if pkg != "" {
+			pkgSet[pkg] = true
+		}
+	}
+	for pkg := range base.failedBuilds {
+		if pkg != "" {
+			pkgSet[pkg] = true
+		}
+	}
+
+	pkgStatuses := make([]BaselinePackageStatus, 0, len(pkgSet))
+	overallTimeout := base.kind == "timeout" && base.deadlineExceeded
+	for pkg := range pkgSet {
+		status := "incomplete"
+		switch {
+		case base.timedOutPkgs[pkg]:
+			status = "timed-out"
+		case base.failedBuilds[pkg]:
+			status = "build-error"
+		case base.packages[pkg] == "pass":
+			status = "passed"
+		case base.packages[pkg] == "skip":
+			status = "skipped"
+		case base.packages[pkg] == "fail":
+			status = "failed"
+		case overallTimeout:
+			status = "interrupted"
+		case base.kind == "timeout":
+			status = "timed-out"
+		}
+		var elapsedSec float64
+		if d, ok := base.pkgElapsed[pkg]; ok && d >= 0 {
+			elapsedSec = float64(d.Round(10*time.Millisecond)) / float64(time.Second)
+		} else if d, ok := base.pkgObservedElapsed[pkg]; ok && d > 0 {
+			elapsedSec = float64(d.Round(10*time.Millisecond)) / float64(time.Second)
+		}
+		ps := BaselinePackageStatus{
+			Package:     pkg,
+			Status:      status,
+			ElapsedSec:  elapsedSec,
+			FailedTests: slices.Clone(base.pkgFailedTests[pkg]),
+			PanicLines:  slices.Clone(base.pkgPanicLines[pkg]),
+		}
+		if status == "timed-out" || status == "interrupted" {
+			ps.TimedOutTests = slices.Clone(base.inflightByPkg[pkg])
+		}
+		pkgStatuses = append(pkgStatuses, ps)
+	}
+	statusRank := func(st string) int {
+		switch st {
+		case "timed-out":
+			return 0
+		case "interrupted":
+			return 1
+		case "failed":
+			return 2
+		case "build-error":
+			return 3
+		case "incomplete":
+			return 4
+		case "passed":
+			return 5
+		default:
+			return 6
+		}
+	}
+	slices.SortFunc(pkgStatuses, func(a, b BaselinePackageStatus) int {
+		if ra, rb := statusRank(a.Status), statusRank(b.Status); ra != rb {
+			return ra - rb
+		}
+		if a.ElapsedSec != b.ElapsedSec {
+			if a.ElapsedSec > b.ElapsedSec {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Package, b.Package)
+	})
+
+	bf := &BaselineFailure{
+		Kind:     base.kind,
+		Message:  header,
+		Packages: pkgStatuses,
+	}
+
+	var sb strings.Builder
+	sb.WriteString(header)
+	if len(pkgStatuses) > 0 {
+		sb.WriteString("\nbaseline packages:")
+		for _, ps := range pkgStatuses {
+			sb.WriteString("\n  ")
+			sb.WriteString(ps.Package)
+			sb.WriteString(": ")
+			switch {
+			case ps.Status == "timed-out" && ps.ElapsedSec == 0:
+				fmt.Fprintf(&sb, ">%s (timed out", pkgLimit)
+			case ps.Status == "interrupted" && ps.ElapsedSec > 0:
+				fmt.Fprintf(&sb, "~%.2fs (interrupted by --build-timeout", ps.ElapsedSec)
+			case ps.Status == "interrupted":
+				sb.WriteString("(interrupted by --build-timeout")
+			case ps.ElapsedSec > 0:
+				fmt.Fprintf(&sb, "%.2fs (%s", ps.ElapsedSec, ps.Status)
+			default:
+				fmt.Fprintf(&sb, "(%s", ps.Status)
+			}
+			if len(ps.TimedOutTests) > 0 {
+				fmt.Fprintf(&sb, "; running: %s", summarizeList(ps.TimedOutTests, 5))
+			}
+			if len(ps.FailedTests) > 0 {
+				fmt.Fprintf(&sb, "; failed: %s", summarizeList(ps.FailedTests, 5))
+			}
+			sb.WriteString(")")
+			for _, line := range ps.PanicLines {
+				sb.WriteString("\n    ")
+				sb.WriteString(line)
+			}
+			for _, line := range base.pkgFailureLines[ps.Package] {
+				if slices.Contains(ps.PanicLines, line) {
+					continue
+				}
+				sb.WriteString("\n    ")
+				sb.WriteString(line)
+			}
+		}
+	}
+	if len(base.diagnostics) > 0 {
+		sb.WriteString("\nbuild errors:")
+		limit := min(len(base.diagnostics), 10)
+		for i := 0; i < limit; i++ {
+			d := base.diagnostics[i]
+			fmt.Fprintf(&sb, "\n  %s:%d: %s", d.path, d.line, d.message)
+		}
+		if len(base.diagnostics) > limit {
+			fmt.Fprintf(&sb, "\n  +%d more diagnostic(s)", len(base.diagnostics)-limit)
+		}
+	}
+	if len(pkgStatuses) == 0 && len(base.diagnostics) == 0 && base.detail != "" && !s.cfg.Verbose {
+		// Fall back to concise non-JSON lines (or first few lines) when no structured events exist.
+		var excerpt []string
+		for _, line := range strings.Split(base.detail, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "{") {
+				continue
+			}
+			excerpt = append(excerpt, trimmed)
+			if len(excerpt) >= 10 {
+				break
+			}
+		}
+		if len(excerpt) > 0 {
+			sb.WriteString("\n")
+			sb.WriteString(strings.Join(excerpt, "\n"))
+		}
+	}
+	if base.detail != "" {
+		if s.cfg.Verbose {
+			sb.WriteString("\n")
+			sb.WriteString(base.detail)
+		} else {
+			sb.WriteString("\n(re-run with --verbose for up to last 64 KiB of raw go test output)")
+		}
+	}
+	return bf, sb.String()
 }
 
 func (s *session) warnImportersCost(pkgElapsed map[string]time.Duration) {
@@ -1615,7 +1886,7 @@ func (s *session) runBinaryOptions(ctx context.Context, bin *consumer, trace, mu
 	if pattern != "" {
 		args = append(args, "-test.run="+pattern)
 	}
-	return s.recordKillGrace(runCommandIsolated(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...))
+	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...))
 }
 
 func (s *session) killGrace() time.Duration {
@@ -1833,7 +2104,7 @@ func (s *session) goTestBaselineWithCover(ctx context.Context, coverProfile stri
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return s.recordKillGrace(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...))
+	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...))
 }
 
 func (s *session) buildFlags() []string {
@@ -1874,7 +2145,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return s.recordKillGrace(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...))
+	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...))
 }
 
 func (s *session) reachedConsumers() [][]*consumer {

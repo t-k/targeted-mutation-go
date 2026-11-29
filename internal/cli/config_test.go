@@ -149,4 +149,20 @@ exclude_rules = ["negation"]
 	if code != 1 || !strings.Contains(errOut.String(), "unknown config key") || !strings.Contains(errOut.String(), "targeted-mutation-go") {
 		t.Fatalf("expected unknown config key error with version, got code=%d stderr=%q", code, errOut.String())
 	}
+
+	// 7. v0.8.0 keys: after_abnormal_exit and verbose parse and apply cleanly.
+	v08CfgPath := filepath.Join(dir, "v08.toml")
+	if err := os.WriteFile(v08CfgPath, []byte("[analyze]\nafter_abnormal_exit = \"echo cleaned\"\nverbose = true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fc, err := loadConfigFile(v08CfgPath)
+	if err != nil {
+		t.Fatalf("loadConfigFile failed: %v", err)
+	}
+	if fc.AfterAbnormalExit == nil || *fc.AfterAbnormalExit != "echo cleaned" {
+		t.Fatalf("unexpected after_abnormal_exit: %v", fc.AfterAbnormalExit)
+	}
+	if fc.Verbose == nil || !*fc.Verbose {
+		t.Fatalf("unexpected verbose: %v", fc.Verbose)
+	}
 }

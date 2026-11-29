@@ -21,9 +21,25 @@ type WitnessFile struct {
 	Code string `json:"code"`
 }
 
+type BaselinePackageStatus struct {
+	Package       string   `json:"package"`
+	Status        string   `json:"status"`
+	ElapsedSec    float64  `json:"elapsed_seconds,omitempty"`
+	FailedTests   []string `json:"failed_tests,omitempty"`
+	TimedOutTests []string `json:"timed_out_tests,omitempty"`
+	PanicLines    []string `json:"panic_lines,omitempty"`
+}
+
+type BaselineFailure struct {
+	Kind     string                  `json:"kind"`
+	Message  string                  `json:"message"`
+	Packages []BaselinePackageStatus `json:"packages,omitempty"`
+}
+
 type Report struct {
 	Schema            int                   `json:"schema"`
 	Evaluation        string                `json:"evaluation,omitempty"`
+	BaselineFailure   *BaselineFailure      `json:"baseline_failure,omitempty"`
 	Shard             *ShardInfo            `json:"shard,omitempty"`
 	MutantsRun        int                   `json:"mutants_run"`
 	Survived          int                   `json:"survived"`
@@ -44,8 +60,8 @@ type Report struct {
 	Incomplete        int                   `json:"incomplete"`
 	Interrupted       bool                  `json:"interrupted,omitempty"`
 	Unevaluated       int                   `json:"unevaluated,omitempty"`
-	KillGraceExited   int                   `json:"kill_grace_exited,omitempty"`
-	KillGraceExpired  int                   `json:"kill_grace_expired,omitempty"`
+	KillGraceExited   int                   `json:"kill_grace_exited"`
+	KillGraceExpired  int                   `json:"kill_grace_expired"`
 	WeakenedCheck     *WeakenedCheckPreview `json:"weakened_check,omitempty"`
 	WitnessFiles      []WitnessFile         `json:"witness_files,omitempty"`
 	Findings          []Finding             `json:"findings"`

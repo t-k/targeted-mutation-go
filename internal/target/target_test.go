@@ -828,14 +828,14 @@ func Run(name string) error {
 			}
 		}
 	}
-	for _, msg := range []string{`"starting run"`, `"bad name: %s"`, `"empty name"`} {
+	for _, msg := range []string{`"starting run"`, `"name"`, `"bad name: %s"`, `"empty name"`} {
 		if got[msg] != "messages" {
 			t.Errorf("expected %s to have Category=messages, got %q", msg, got[msg])
 		}
 	}
-	for _, domain := range []string{`"urn:problem:invalid"`, `"admin"`, `"name"`} {
+	for _, domain := range []string{`"urn:problem:invalid"`, `"admin"`} {
 		if got[domain] != "" {
-			t.Errorf("expected domain/attribute literal %s to have empty Category, got %q", domain, got[domain])
+			t.Errorf("expected domain literal %s to have empty Category, got %q", domain, got[domain])
 		}
 	}
 }
@@ -1007,5 +1007,89 @@ func TestWindowsProbeRuntimeCrossCompiles(t *testing.T) {
 	buildCmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("windows probe runtime cross-compile failed: %v\n%s", err, out)
+	}
+}
+
+func TestSlogAttrKeyMessageClassification(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "go.mod", "module example.org/slogkeys\n\ngo 1.26.0\n")
+	write(t, dir, "slogkeys.go", `package slogkeys
+
+import (
+	"context"
+	"log/slog"
+)
+
+type Label string
+
+func LogExamples(ctx context.Context, logger *slog.Logger, err error) {
+	slog.Error("coordinator exited", "error", err, "component", "worker")
+	slog.InfoContext(ctx, "started", slog.Int("port", 8080), "mode", "prod")
+	slog.Log(ctx, slog.LevelWarn, "retrying", "attempt", 1, slog.String("host", "db.local"), "reason", "timeout")
+	logger.Warn("logger warn", "detail", "keep-value")
+	_ = logger.With("service", "api").WithGroup("http")
+	slog.Info("grouped", slog.Group("grp", "gkey", "gval"), slog.GroupAttrs("gattrs", slog.String("innerk", "innerv")))
+	slog.Info("nonstring", 123, "after-int-key", "after-int-val")
+	slog.Info("named", Label("lbl"), "after-named-key", "after-named-val")
+	slog.Info("trailing", "lone-trailing")
+}
+`)
+	pkgs, err := Discover(context.Background(), dir, []string{"."}, "", nil, Discovery{Full: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCategory := map[string]string{
+		`"coordinator exited"`: "messages",
+		`"error"`:              "messages",
+		`"component"`:          "messages",
+		`"worker"`:             "",
+		`"started"`:            "messages",
+		`"port"`:               "messages",
+		`"mode"`:               "messages",
+		`"prod"`:               "",
+		`"retrying"`:           "messages",
+		`"attempt"`:            "messages",
+		`"host"`:               "messages",
+		`"db.local"`:           "",
+		`"reason"`:             "messages",
+		`"timeout"`:            "",
+		`"logger warn"`:        "messages",
+		`"detail"`:             "messages",
+		`"keep-value"`:         "",
+		`"service"`:            "messages",
+		`"api"`:                "",
+		`"http"`:               "messages",
+		`"grouped"`:            "messages",
+		`"grp"`:                "messages",
+		`"gkey"`:               "messages",
+		`"gval"`:               "",
+		`"gattrs"`:             "messages",
+		`"innerk"`:             "messages",
+		`"innerv"`:             "",
+		`"nonstring"`:          "messages",
+		`"after-int-key"`:      "messages",
+		`"after-int-val"`:      "",
+		`"named"`:              "messages",
+		`"lbl"`:                "",
+		`"after-named-key"`:    "messages",
+		`"after-named-val"`:    "",
+		`"trailing"`:           "messages",
+		`"lone-trailing"`:      "",
+	}
+	seen := make(map[string]string)
+	for _, e := range pkgs[0].Files[0].Edits {
+		if e.Kind == "string-literal" {
+			seen[e.Before] = e.Category
+		}
+	}
+	for lit, want := range wantCategory {
+		got, ok := seen[lit]
+		if !ok {
+			t.Errorf("missing string-literal edit for %s", lit)
+			continue
+		}
+		if got != want {
+			t.Errorf("string-literal %s: got category %q, want %q", lit, got, want)
+		}
 	}
 }
