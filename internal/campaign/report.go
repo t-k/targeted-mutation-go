@@ -26,6 +26,7 @@ type BaselinePackageStatus struct {
 	Status             string   `json:"status"`
 	ElapsedSec         float64  `json:"elapsed_seconds,omitempty"`
 	Detail             string   `json:"detail,omitempty"`
+	Hint               string   `json:"hint,omitempty"`
 	FailedTests        []string `json:"failed_tests,omitempty"`
 	TimedOutTests      []string `json:"timed_out_tests,omitempty"`
 	PanicLines         []string `json:"panic_lines,omitempty"`

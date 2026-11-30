@@ -34,7 +34,7 @@ Conventional Go mutation tools (`gremlins`, `gomutants`, `go-mutants`, `gomu`) a
 ### Requirements & install
 
 - **Go 1.26 or newer** to build `targeted-mutation-go` on **Linux or macOS** (`GOOS`/`GOARCH` must execute natively on the host; target modules declaring `go 1.18` or newer are supported by probes).
-- Run `targeted-mutation-go` only on code you trust: like `go test`, it compiles and executes target packages and tests with your user permissions. `targeted-mutation-go` never modifies target files in your checkout—edits and synthetic files live in temporary `go -overlay` directories. However, tests still execute in their package working directory, so files written by your tests (such as `pgregory.net/rapid` failure files or golden-file updates) remain in the checkout; pass test-level guards like `RAPID_NOFAILFILE=true` and avoid golden `-update` flags. In Git repositories, `targeted-mutation-go` warns on `stderr` if tests create or modify working-tree files during a campaign. Also note that mutations can delete or invert endpoint overrides, URL guards, or dry-run checks (for example, turning a local fake endpoint back into a real cloud endpoint); run with dummy credentials and pass `--network none` on Linux/macOS to restrict test processes to loopback (`127.0.0.1`/`::1`) only.
+- Run `targeted-mutation-go` only on code you trust: like `go test`, it compiles and executes target packages and tests with your user permissions. `targeted-mutation-go` never modifies target files in your checkout—edits and synthetic files live in temporary `go -overlay` directories. However, tests still execute in their package working directory, so files written by your tests (such as `pgregory.net/rapid` failure files or golden-file updates) remain in the checkout; pass test-level guards like `RAPID_NOFAILFILE=true` and avoid golden `-update` flags. In Git repositories, `targeted-mutation-go` warns on `stderr` if tests (or another process) create or modify working-tree files during a campaign. Also note that mutations can delete or invert endpoint overrides, URL guards, or dry-run checks (for example, turning a local fake endpoint back into a real cloud endpoint); run with dummy credentials and pass `--network none` on Linux/macOS to restrict test processes to loopback (`127.0.0.1`/`::1`) only.
 
 ```sh
 # From a local checkout:
@@ -365,6 +365,14 @@ go func() {
 ```
 
 - **Partial reports on interrupt:** Sending `SIGINT` or `SIGTERM` (for example via `timeout 50m`) during mutation evaluation writes a valid partial report (`"interrupted": true`, `"unevaluated": N`, `"evaluation": "incomplete"`) in the requested `--format` and exits with code `3` instead of truncating output to 0 bytes. Combined with `--checkpoint <FILE>`, you can either resume by re-running the same command or reconstruct a report without running tests via `--checkpoint <FILE> --report-only`.
+
+#### Troubleshooting instrumented baseline failures
+
+Before running mutations, `targeted-mutation-go` verifies that the instrumented test binary executes the same set of test and subtest events as the ordinary `go test` baseline:
+
+- **`inventory-mismatch` — Run-specific subtest names (`t.Run`):** Embedding generated UUIDs, timestamps, random hex IDs, ephemeral ports, or long random numbers in `t.Run` names (for example `t.Run("DELETE/passkeys/"+uuid, ...)`) causes the ordinary and instrumented baselines to report different subtest names. Replace dynamic segments with stable placeholders (such as `DELETE/passkeys/{id}`). When `targeted-mutation-go` detects matching name templates differing only in such values, it emits a `hint` in both `stderr` and JSON (`baseline_failure.packages[].hint`).
+- **`inventory-mismatch` — Environment- or timing-dependent test selection:** Conditional `t.Run` / `t.Skip` branches driven by wall-clock time, non-deterministic map iteration, or environment variables such as `TMT_GO_TRACE` can alter the test inventory between runs.
+- **`timeout` — Per-package timeout exceeded:** If the instrumented baseline exceeds the per-package timeout before completing, `targeted-mutation-go` reports `kind: "timeout"` (`status: "timed-out"`); raise `--baseline-timeout` (the instrumented baseline uses `max(--timeout, --baseline-timeout)` when `--baseline-timeout` is set).
 
 ---
 

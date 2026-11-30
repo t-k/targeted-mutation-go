@@ -28,15 +28,15 @@ import (
 )
 
 type Config struct {
-	Dir                    string
-	Patterns               []string
-	TestPatterns           []string
-	Lines                  []string
-	TestRun                string
-	ExcludeRules           []string
-	ExcludeFiles           []string
-	List                   bool
-	Shard                  string
+	Dir                     string
+	Patterns                []string
+	TestPatterns            []string
+	Lines                   []string
+	TestRun                 string
+	ExcludeRules            []string
+	ExcludeFiles            []string
+	List                    bool
+	Shard                   string
 	Checkpoint              string
 	CheckpointReset         bool
 	ReportOnly              bool
@@ -55,22 +55,22 @@ type Config struct {
 	AfterAbnormalExit       string
 	Verbose                 bool
 	InfraRetries            int
-	Network                string
-	Full                   bool
-	SourceOnly             bool
-	IncludeGenerated       bool
-	Conventional           bool
-	VerifySurvivors        bool
-	VerifyWitnesses        bool
-	SuggestAssertions      bool
-	ShowUnreached          bool
-	UndoChanges            bool
-	KilledFindings         bool
-	RequireTests           bool
-	RequireReached         bool
-	WitnessPackage         string
-	ExcludeCheckpointPaths []string  `json:"-"`
-	Warn                   io.Writer `json:"-"`
+	Network                 string
+	Full                    bool
+	SourceOnly              bool
+	IncludeGenerated        bool
+	Conventional            bool
+	VerifySurvivors         bool
+	VerifyWitnesses         bool
+	SuggestAssertions       bool
+	ShowUnreached           bool
+	UndoChanges             bool
+	KilledFindings          bool
+	RequireTests            bool
+	RequireReached          bool
+	WitnessPackage          string
+	ExcludeCheckpointPaths  []string  `json:"-"`
+	Warn                    io.Writer `json:"-"`
 }
 
 type consumer struct {
@@ -646,6 +646,12 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				item.timedOutKilled = true
 			}
 			probeRecheckProgress.record(item.finding.Status)
+			if s.journal != nil && checkpointVerdict(item.finding.Status) && !item.timedOutKilled && item.finding.Detail != "killed by timeout" {
+				if err := s.storeCachedFinding(probeJobs[i].finding, probeJobs[i].site, probeJobs[i].consumers, item.finding); err != nil {
+					probeRecheckProgress.stop()
+					return report, err
+				}
+			}
 		}
 		report.Replays += item.replays
 		if item.resumed {
@@ -765,7 +771,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					site = job.edit.Site
 					siteReached = reached[site.ID]
 				}
-				_ = s.storeCachedFinding(job.finding, site, siteReached, item.finding)
+				if err := s.storeCachedFinding(job.finding, site, siteReached, item.finding); err != nil {
+					sourceRecheckProgress.stop()
+					return report, err
+				}
 			}
 		}
 		report.SourceRuns += item.runs
@@ -2004,6 +2013,248 @@ func diffInventory(baseline, instrumented []string) (onlyInBaseline, onlyInInstr
 	return onlyInBaseline, onlyInInstrumented
 }
 
+type runSpecificTokenPart struct {
+	text        string
+	kind        string
+	placeholder string
+}
+
+var (
+	reRunSpecificUUID      = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+	reRunSpecificTimestamp = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T_ ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
+	reRunSpecificHex       = regexp.MustCompile(`(?i)[0-9a-f]{8,}`)
+	reRunSpecificPort      = regexp.MustCompile(`:(\d{4,5})`)
+	reRunSpecificLongNum   = regexp.MustCompile(`\d{6,}`)
+)
+
+func isHexASCII(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isDigitASCII(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isRunSpecificHexCandidate(s string) bool {
+	hasLetter := false
+	hasDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+		} else if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			hasLetter = true
+		}
+	}
+	// Purely decimal strings are handled as numbers; require at least one hex letter
+	// and either a digit mix or >=16 hex chars to avoid matching English words.
+	return hasLetter && (hasDigit || len(s) >= 16)
+}
+
+func tokenizeRunSpecificTestName(name string) ([]runSpecificTokenPart, string) {
+	type span struct {
+		start       int
+		end         int
+		kind        string
+		placeholder string
+	}
+	var spans []span
+	used := make([]bool, len(name))
+	mark := func(start, end int, kind, placeholder string) {
+		for i := start; i < end; i++ {
+			if used[i] {
+				return
+			}
+		}
+		for i := start; i < end; i++ {
+			used[i] = true
+		}
+		spans = append(spans, span{start: start, end: end, kind: kind, placeholder: placeholder})
+	}
+
+	// 1. UUID (avoid matching inside a longer hex sequence).
+	for _, m := range reRunSpecificUUID.FindAllStringIndex(name, -1) {
+		if (m[0] > 0 && isHexASCII(name[m[0]-1])) || (m[1] < len(name) && isHexASCII(name[m[1]])) {
+			continue
+		}
+		mark(m[0], m[1], "UUID", "<UUID>")
+	}
+	// 2. ISO-8601 / RFC3339-like timestamps.
+	for _, m := range reRunSpecificTimestamp.FindAllStringIndex(name, -1) {
+		if (m[0] > 0 && isDigitASCII(name[m[0]-1])) || (m[1] < len(name) && isDigitASCII(name[m[1]])) {
+			continue
+		}
+		mark(m[0], m[1], "timestamp", "<TIMESTAMP>")
+	}
+	// 3. Hex IDs / hashes.
+	for _, m := range reRunSpecificHex.FindAllStringIndex(name, -1) {
+		if (m[0] > 0 && isHexASCII(name[m[0]-1])) || (m[1] < len(name) && isHexASCII(name[m[1]])) {
+			continue
+		}
+		if !isRunSpecificHexCandidate(name[m[0]:m[1]]) {
+			continue
+		}
+		mark(m[0], m[1], "hex ID", "<HEX>")
+	}
+	// 4. Ephemeral ports (e.g. :54321) and 6+ digit numbers (Unix timestamps, random numeric suffixes).
+	for _, m := range reRunSpecificPort.FindAllStringSubmatchIndex(name, -1) {
+		numStart, numEnd := m[2], m[3]
+		if numEnd < len(name) && isDigitASCII(name[numEnd]) {
+			continue
+		}
+		mark(numStart, numEnd, "number", "<NUM>")
+	}
+	for _, m := range reRunSpecificLongNum.FindAllStringIndex(name, -1) {
+		if (m[0] > 0 && isDigitASCII(name[m[0]-1])) || (m[1] < len(name) && isDigitASCII(name[m[1]])) {
+			continue
+		}
+		mark(m[0], m[1], "number", "<NUM>")
+	}
+
+	if len(spans) == 0 {
+		return []runSpecificTokenPart{{text: name}}, ""
+	}
+	slices.SortFunc(spans, func(a, b span) int {
+		return a.start - b.start
+	})
+	var parts []runSpecificTokenPart
+	var key strings.Builder
+	pos := 0
+	for _, sp := range spans {
+		if sp.start > pos {
+			lit := name[pos:sp.start]
+			parts = append(parts, runSpecificTokenPart{text: lit})
+			key.WriteByte('L')
+			key.WriteString(strconv.Itoa(len(lit)))
+			key.WriteByte(':')
+			key.WriteString(lit)
+			key.WriteByte(0)
+		}
+		parts = append(parts, runSpecificTokenPart{
+			text:        name[sp.start:sp.end],
+			kind:        sp.kind,
+			placeholder: sp.placeholder,
+		})
+		key.WriteByte('T')
+		key.WriteString(sp.kind)
+		key.WriteByte(0)
+		pos = sp.end
+	}
+	if pos < len(name) {
+		lit := name[pos:]
+		parts = append(parts, runSpecificTokenPart{text: lit})
+		key.WriteByte('L')
+		key.WriteString(strconv.Itoa(len(lit)))
+		key.WriteByte(':')
+		key.WriteString(lit)
+		key.WriteByte(0)
+	}
+	return parts, key.String()
+}
+
+func parseInventoryDiffEntry(entry string) (action, name string, ok bool) {
+	if strings.Contains(entry, " (baseline ") || strings.Contains(entry, " (instrumented ") {
+		return "", "", false
+	}
+	action, name, found := strings.Cut(entry, ":")
+	if !found || action == "" || name == "" {
+		return "", "", false
+	}
+	return action, name, true
+}
+
+func detectRunSpecificTestNameMismatch(onlyInBaseline, onlyInInstrumented []string) string {
+	if len(onlyInBaseline) == 0 || len(onlyInInstrumented) == 0 {
+		return ""
+	}
+	baseFirstByKey := make(map[string][]runSpecificTokenPart)
+	for _, entry := range onlyInBaseline {
+		action, name, ok := parseInventoryDiffEntry(entry)
+		if !ok {
+			continue
+		}
+		parts, structKey := tokenizeRunSpecificTestName(name)
+		if structKey == "" {
+			continue
+		}
+		key := action + "\x00" + structKey
+		if _, exists := baseFirstByKey[key]; !exists {
+			baseFirstByKey[key] = parts
+		}
+	}
+	if len(baseFirstByKey) == 0 {
+		return ""
+	}
+
+	kindSet := make(map[string]bool)
+	exampleTemplate := ""
+	seenKeys := make(map[string]bool)
+	for _, entry := range onlyInInstrumented {
+		action, name, ok := parseInventoryDiffEntry(entry)
+		if !ok {
+			continue
+		}
+		instParts, structKey := tokenizeRunSpecificTestName(name)
+		if structKey == "" {
+			continue
+		}
+		key := action + "\x00" + structKey
+		if seenKeys[key] {
+			continue
+		}
+		baseParts, exists := baseFirstByKey[key]
+		if !exists || len(baseParts) != len(instParts) {
+			continue
+		}
+		var tmpl strings.Builder
+		matchedDiff := false
+		for i := range instParts {
+			bp, ip := baseParts[i], instParts[i]
+			if bp.kind != ip.kind {
+				matchedDiff = false
+				break
+			}
+			if bp.kind == "" {
+				if bp.text != ip.text {
+					matchedDiff = false
+					break
+				}
+				tmpl.WriteString(bp.text)
+				continue
+			}
+			if bp.text != ip.text {
+				kindSet[bp.kind] = true
+				tmpl.WriteString(bp.placeholder)
+				matchedDiff = true
+			} else {
+				tmpl.WriteString(bp.text)
+			}
+		}
+		if matchedDiff {
+			seenKeys[key] = true
+			if exampleTemplate == "" {
+				exampleTemplate = tmpl.String()
+			}
+		}
+	}
+	if len(kindSet) == 0 {
+		return ""
+	}
+	kindOrder := []string{"UUID", "timestamp", "hex ID", "number"}
+	var kinds []string
+	for _, k := range kindOrder {
+		if kindSet[k] {
+			kinds = append(kinds, k)
+		}
+	}
+	runes := []rune(exampleTemplate)
+	if len(runes) > 160 {
+		exampleTemplate = "..." + string(runes[len(runes)-157:])
+	}
+	return fmt.Sprintf("subtest names appear to contain run-specific values (%s); use stable names for t.Run (e.g. %s)",
+		strings.Join(kinds, ", "), exampleTemplate)
+}
+
 func conciseDetailLines(detail string, maxLines int) []string {
 	if detail == "" || maxLines <= 0 {
 		return nil
@@ -2122,11 +2373,16 @@ func (s *session) buildInstrumentedBaselineFailure(outcomes []prepareOutcome, li
 				detailSummary = strings.Join(lines, "\n")
 			}
 		}
+		var hint string
+		if o.status == "inventory-mismatch" {
+			hint = detectRunSpecificTestNameMismatch(o.onlyInBaseline, o.onlyInInstrumented)
+		}
 		pkgStatuses = append(pkgStatuses, BaselinePackageStatus{
 			Package:            o.pkg,
 			Status:             o.status,
 			ElapsedSec:         elapsedSec,
 			Detail:             detailSummary,
+			Hint:               hint,
 			FailedTests:        slices.Clone(o.failedTests),
 			TimedOutTests:      slices.Clone(o.timedOutTests),
 			PanicLines:         slices.Clone(o.panicLines),
@@ -2174,6 +2430,9 @@ func (s *session) buildInstrumentedBaselineFailure(outcomes []prepareOutcome, li
 			}
 			if len(ps.OnlyInInstrumented) > 0 {
 				fmt.Fprintf(&sb, "\n    only in instrumented baseline (%d): %s", len(ps.OnlyInInstrumented), summarizeList(ps.OnlyInInstrumented, 5))
+			}
+			if ps.Hint != "" {
+				fmt.Fprintf(&sb, "\n    hint: %s", ps.Hint)
 			}
 			if o.lineTruncated {
 				sb.WriteString("\n    note: test output contained line(s) > 64 KiB that were truncated; this may have dropped test events")
@@ -2479,10 +2738,10 @@ func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string][32
 		display = display[:5]
 	}
 	if extra > 0 {
-		fmt.Fprintf(warn, "warning: tests created or modified %d working-tree file(s) during campaign: %s (+%d more)\n",
+		fmt.Fprintf(warn, "warning: tests (or another process) created or modified %d working-tree file(s) during campaign: %s (+%d more)\n",
 			len(changed), strings.Join(display, ", "), extra)
 	} else {
-		fmt.Fprintf(warn, "warning: tests created or modified %d working-tree file(s) during campaign: %s\n",
+		fmt.Fprintf(warn, "warning: tests (or another process) created or modified %d working-tree file(s) during campaign: %s\n",
 			len(changed), strings.Join(display, ", "))
 	}
 }
