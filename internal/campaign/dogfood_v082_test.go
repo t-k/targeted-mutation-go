@@ -275,6 +275,37 @@ func TestDogfoodV082InventoryMismatchEdgeCases(t *testing.T) {
 	if !strings.Contains(hintUTF8, "<UUID>") || !strings.Contains(hintUTF8, "...") {
 		t.Fatalf("expected truncated UTF-8 hint with <UUID>, got %q", hintUTF8)
 	}
+
+	// 4. Multiple entries sharing one template where different tokens vary across entries must aggregate all kinds.
+	hintMulti := detectRunSpecificTestNameMismatch(
+		[]string{
+			"run:TestMulti/2026-11-30T09:01:02Z/6059dae8-1234-4abc-8def-0123456789ab",
+		},
+		[]string{
+			"run:TestMulti/2026-11-30T09:01:02Z/99887766-5544-4321-abcd-fedcba987654",
+			"run:TestMulti/2026-11-30T09:09:09Z/11223344-5566-4777-8888-99990000aaaa",
+		},
+	)
+	if !strings.Contains(hintMulti, "UUID") || !strings.Contains(hintMulti, "timestamp") {
+		t.Fatalf("expected both UUID and timestamp in multi-entry hint, got %q", hintMulti)
+	}
+
+	// 5. Boundary at 160 vs 161 runes: 160 runes is not truncated, 161 runes is truncated.
+	// Template will be "TestB/" (6) + prefix + "/<UUID>" (7) => prefix len 147 => total 160 runes.
+	hint160 := detectRunSpecificTestNameMismatch(
+		[]string{"run:TestB/" + strings.Repeat("x", 147) + "/6059dae8-1234-4abc-8def-0123456789ab"},
+		[]string{"run:TestB/" + strings.Repeat("x", 147) + "/99887766-5544-4321-abcd-fedcba987654"},
+	)
+	if strings.Contains(hint160, "...") {
+		t.Fatalf("expected 160-rune template not to be truncated, got %q", hint160)
+	}
+	hint161 := detectRunSpecificTestNameMismatch(
+		[]string{"run:TestB/" + strings.Repeat("x", 148) + "/6059dae8-1234-4abc-8def-0123456789ab"},
+		[]string{"run:TestB/" + strings.Repeat("x", 148) + "/99887766-5544-4321-abcd-fedcba987654"},
+	)
+	if !strings.Contains(hint161, "...") {
+		t.Fatalf("expected 161-rune template to be truncated, got %q", hint161)
+	}
 }
 
 func TestDogfoodV082ProbeSerialTimeoutRecheckStoredInCheckpoint(t *testing.T) {
@@ -301,6 +332,8 @@ func TestPositive(t *testing.T) {
 		if err == nil {
 			_ = f.Close()
 			time.Sleep(5 * time.Second)
+		} else if !os.IsExist(err) {
+			t.Fatalf("unexpected marker error: %v", err)
 		}
 	}
 	if !Positive(1) || Positive(0) {
@@ -327,6 +360,9 @@ func TestPositive(t *testing.T) {
 	}
 	if report1.Killed == 0 {
 		t.Fatalf("expected killed mutations in first run, got %+v", report1)
+	}
+	if report1.Replays <= report1.Killed {
+		t.Fatalf("expected serial timeout rechecks in first run (Replays > Killed), got Replays=%d Killed=%d", report1.Replays, report1.Killed)
 	}
 
 	// Second run with same checkpoint: every serial-rechecked probe verdict must be resumed (0 replays).

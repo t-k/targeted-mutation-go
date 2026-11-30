@@ -2188,7 +2188,6 @@ func detectRunSpecificTestNameMismatch(onlyInBaseline, onlyInInstrumented []stri
 
 	kindSet := make(map[string]bool)
 	exampleTemplate := ""
-	seenKeys := make(map[string]bool)
 	for _, entry := range onlyInInstrumented {
 		action, name, ok := parseInventoryDiffEntry(entry)
 		if !ok {
@@ -2199,9 +2198,6 @@ func detectRunSpecificTestNameMismatch(onlyInBaseline, onlyInInstrumented []stri
 			continue
 		}
 		key := action + "\x00" + structKey
-		if seenKeys[key] {
-			continue
-		}
 		baseParts, exists := baseFirstByKey[key]
 		if !exists || len(baseParts) != len(instParts) {
 			continue
@@ -2230,11 +2226,8 @@ func detectRunSpecificTestNameMismatch(onlyInBaseline, onlyInInstrumented []stri
 				tmpl.WriteString(bp.text)
 			}
 		}
-		if matchedDiff {
-			seenKeys[key] = true
-			if exampleTemplate == "" {
-				exampleTemplate = tmpl.String()
-			}
+		if matchedDiff && exampleTemplate == "" {
+			exampleTemplate = tmpl.String()
 		}
 	}
 	if len(kindSet) == 0 {

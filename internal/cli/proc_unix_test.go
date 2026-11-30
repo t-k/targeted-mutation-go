@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -62,13 +64,14 @@ func Score(a, b, c int) int {
 
 import (
 	"os"
+	"strconv"
 	"testing"
 	"time"
 )
 
 func TestScore(t *testing.T) {
 	if os.Getenv("TMT_GO_MUTATION") != "" {
-		_ = os.WriteFile(`+"`"+marker+"`"+`, []byte("started"), 0600)
+		_ = os.WriteFile(`+"`"+marker+"`"+`, []byte(strconv.Itoa(os.Getpid())), 0600)
 		time.Sleep(15 * time.Second)
 	}
 	if Score(2, 3, 4) != 7 || Score(1, 2, 3) != 0 {
@@ -80,36 +83,46 @@ func TestScore(t *testing.T) {
 	cmd := exec.Command(binPath, "analyze", "--jobs", "1", "--timeout", "30s", "--kill-grace", "100ms", "--format", "json", ".")
 	cmd.Dir = projectDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 2 * time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
+	killAll := func() {
+		if data, err := os.ReadFile(marker); err == nil {
+			if childPID, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && childPID > 1 {
+				_ = syscall.Kill(-childPID, syscall.SIGKILL)
+				_ = syscall.Kill(childPID, syscall.SIGKILL)
+			}
+		}
+		if cmd.Process != nil && cmd.Process.Pid > 1 {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+		}
+	}
+
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start binary: %v", err)
 	}
-	t.Cleanup(func() {
-		if cmd.Process != nil && cmd.Process.Pid > 1 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-	})
+	t.Cleanup(killAll)
 
 	deadline := time.Now().Add(30 * time.Second)
 	started := false
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(marker); err == nil {
+		if data, err := os.ReadFile(marker); err == nil && strings.TrimSpace(string(data)) != "" {
 			started = true
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	if !started {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		killAll()
 		_ = cmd.Wait()
 		t.Fatalf("timed out waiting for mutation replay marker; stderr:\n%s", stderr.String())
 	}
 
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		killAll()
 		_ = cmd.Wait()
 		t.Fatalf("send SIGTERM: %v", err)
 	}
@@ -122,8 +135,11 @@ func TestScore(t *testing.T) {
 	select {
 	case waitErr = <-waitCh:
 	case <-time.After(15 * time.Second):
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-waitCh
+		killAll()
+		select {
+		case <-waitCh:
+		case <-time.After(3 * time.Second):
+		}
 		t.Fatalf("timed out waiting for process to exit after SIGTERM; stderr:\n%s", stderr.String())
 	}
 	var exitErr *exec.ExitError
