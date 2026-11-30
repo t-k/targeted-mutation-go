@@ -2747,7 +2747,7 @@ func (s *session) goTestBaselineWithCover(ctx context.Context, coverProfile stri
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...))
+	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, testEnv(), "go", args...))
 }
 
 func (s *session) buildFlags() []string {
@@ -2788,7 +2788,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, cleanEnv(), "go", args...))
+	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, testEnv(), "go", args...))
 }
 
 func (s *session) reachedConsumers() [][]*consumer {

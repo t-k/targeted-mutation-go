@@ -18,9 +18,9 @@ import (
 )
 
 type goEnvironment struct {
-	GOROOT, GOOS, GOARCH, GOFLAGS    string
-	GOVERSION, GOWORK, GOMOD         string
-	GOCACHE, GOTMPDIR, GOMODCACHE    string
+	GOROOT, GOOS, GOARCH, GOFLAGS string
+	GOVERSION, GOWORK, GOMOD      string
+	GOCACHE, GOTMPDIR, GOMODCACHE string
 }
 
 type killGraceOutcome struct {
@@ -30,13 +30,13 @@ type killGraceOutcome struct {
 }
 
 type commandResult struct {
-	kind             string
-	detail           string
-	failed           []string
-	tests            []string
-	events           []string
-	inventory        map[string][]string
-	packages         map[string]string
+	kind               string
+	detail             string
+	failed             []string
+	tests              []string
+	events             []string
+	inventory          map[string][]string
+	packages           map[string]string
 	startedPkgs        map[string]bool
 	timedOutPkgs       map[string]bool
 	pkgElapsed         map[string]time.Duration
@@ -46,22 +46,22 @@ type commandResult struct {
 	pkgPanicLines      map[string][]string
 	inflight           []string
 	inflightByPkg      map[string][]string
-	diagnostics      []compilerDiagnostic
-	moreDiagnostics  bool
-	failedBuilds     map[string]bool
-	elapsed          time.Duration
-	maxTestElapsed   time.Duration
-	hasTestElapsed   bool
-	deadlineExceeded bool
-	testTimedOut     bool
-	crashed          bool
-	crashReason      string
-	preTestFailed    bool
-	graceExited      bool
-	forcedKill       bool
-	exitCode         int
-	abnormalExit     bool
-	abnormalReason   string
+	diagnostics        []compilerDiagnostic
+	moreDiagnostics    bool
+	failedBuilds       map[string]bool
+	elapsed            time.Duration
+	maxTestElapsed     time.Duration
+	hasTestElapsed     bool
+	deadlineExceeded   bool
+	testTimedOut       bool
+	crashed            bool
+	crashReason        string
+	preTestFailed      bool
+	graceExited        bool
+	forcedKill         bool
+	exitCode           int
+	abnormalExit       bool
+	abnormalReason     string
 }
 
 func environment(ctx context.Context, dir string) (goEnvironment, error) {
@@ -127,21 +127,57 @@ func checkGoFlags(raw string) error {
 	return nil
 }
 
-func cleanEnv(overrides ...string) []string {
-	env := os.Environ()
-	remove := map[string]bool{"TMT_GO_TRACE": true, "TMT_GO_MUTATION": true, sourceWitnessEnvironment: true}
+const rapidNoFailFileEnv = "RAPID_NOFAILFILE"
+
+func envKeyLookup(key string, caseInsensitive bool) string {
+	if caseInsensitive {
+		return strings.ToUpper(key)
+	}
+	return key
+}
+
+func cleanEnvFrom(base []string, caseInsensitive bool, overrides ...string) []string {
+	remove := map[string]bool{
+		envKeyLookup("TMT_GO_TRACE", caseInsensitive):           true,
+		envKeyLookup("TMT_GO_MUTATION", caseInsensitive):        true,
+		envKeyLookup(sourceWitnessEnvironment, caseInsensitive): true,
+	}
 	for _, value := range overrides {
 		key, _, _ := strings.Cut(value, "=")
-		remove[key] = true
+		remove[envKeyLookup(key, caseInsensitive)] = true
 	}
-	values := make([]string, 0, len(env)+len(overrides))
-	for _, entry := range env {
+	values := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
 		key, _, _ := strings.Cut(entry, "=")
-		if !remove[key] {
+		if !remove[envKeyLookup(key, caseInsensitive)] {
 			values = append(values, entry)
 		}
 	}
 	return append(values, overrides...)
+}
+
+func cleanEnv(overrides ...string) []string {
+	return cleanEnvFrom(os.Environ(), runtime.GOOS == "windows", overrides...)
+}
+
+// testEnvFrom returns a cleaned environment for executing Go tests.
+// Unless the caller already set RAPID_NOFAILFILE, it defaults to
+// RAPID_NOFAILFILE=true so pgregory.net/rapid does not leave .fail files
+// under testdata/rapid/ when mutants intentionally cause property tests to fail.
+func testEnvFrom(base []string, caseInsensitive bool, overrides ...string) []string {
+	values := cleanEnvFrom(base, caseInsensitive, overrides...)
+	target := envKeyLookup(rapidNoFailFileEnv, caseInsensitive)
+	for _, entry := range values {
+		key, _, _ := strings.Cut(entry, "=")
+		if envKeyLookup(key, caseInsensitive) == target {
+			return values
+		}
+	}
+	return append(values, rapidNoFailFileEnv+"=true")
+}
+
+func testEnv(overrides ...string) []string {
+	return testEnvFrom(os.Environ(), runtime.GOOS == "windows", overrides...)
 }
 
 func (s *session) workerEnv(overrides ...string) []string {
@@ -152,7 +188,7 @@ func (s *session) workerEnv(overrides ...string) []string {
 }
 
 func binaryEnv(env goEnvironment, trace, mutation string) []string {
-	return cleanEnv("PATH="+filepath.Join(env.GOROOT, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
+	return testEnv("PATH="+filepath.Join(env.GOROOT, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"TMT_GO_TRACE="+trace, "TMT_GO_MUTATION="+mutation)
 }
 
