@@ -307,7 +307,8 @@ type Site struct {
 	Reversed, String        bool
 	Float, Margin           bool
 	Duration                bool
-	HTTPStatusCode          bool
+	DurationDefaultFallback bool
+	HTTPClientStatusCode    bool
 	Arith                   bool
 	Bool                    bool
 	Logic                   bool
@@ -688,7 +689,7 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 					Op: op, Left: text(expr.X), Right: text(expr.Y), Expression: text(expr),
 				}
 				site.String = stringsOK && stringOperands(expr, pkg.TypesInfo)
-				if site.String || makeIntegerSite(site, expr, fn, pkg) || makeFloatSite(site, expr, pkg.TypesInfo) {
+				if site.String || makeIntegerSite(site, expr, fn, stack, pkg) || makeFloatSite(site, expr, pkg.TypesInfo) {
 					if site.Reversed {
 						site.LeftStart, site.RightStart = site.RightStart, site.LeftStart
 						site.LeftEnd, site.RightEnd = site.RightEnd, site.LeftEnd
@@ -1342,7 +1343,7 @@ func validOperand(expr ast.Expr, info *types.Info) bool {
 	return false
 }
 
-func makeIntegerSite(site *Site, expr *ast.BinaryExpr, fn *ast.FuncDecl, pkg *packages.Package) bool {
+func makeIntegerSite(site *Site, expr *ast.BinaryExpr, fn *ast.FuncDecl, stack []ast.Node, pkg *packages.Package) bool {
 	left, right := pkg.TypesInfo.Types[expr.X], pkg.TypesInfo.Types[expr.Y]
 	if left.Type == nil || right.Type == nil || left.Value != nil && right.Value != nil {
 		return false
@@ -1405,7 +1406,10 @@ func makeIntegerSite(site *Site, expr *ast.BinaryExpr, fn *ast.FuncDecl, pkg *pa
 		site.Reversed = true
 	}
 	site.Duration = isTimeDuration(left.Type)
-	site.HTTPStatusCode = isHTTPResponseStatusCode(variable, pkg.TypesInfo)
+	if site.Duration {
+		site.DurationDefaultFallback = isDurationDefaultFallback(expr, variable, reversed, right.Value, stack, pkg.TypesInfo)
+	}
+	site.HTTPClientStatusCode = isHTTPClientStatusCode(variable, fn, pkg.TypesInfo)
 	site.Domain = &domain
 	constrainOperand(site.Domain, variable, pkg.TypesInfo, bits)
 	if id := directWitnessIdent(variable, pkg.TypesInfo); id != nil && directReturn(fn, expr) {
@@ -1415,11 +1419,81 @@ func makeIntegerSite(site *Site, expr *ast.BinaryExpr, fn *ast.FuncDecl, pkg *pa
 }
 
 func isTimeDuration(typ types.Type) bool {
-	named, ok := typ.(*types.Named)
+	if typ == nil {
+		return false
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
 	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
 		return false
 	}
 	return named.Obj().Pkg().Path() == "time" && named.Obj().Name() == "Duration"
+}
+
+func isDurationDefaultFallback(expr *ast.BinaryExpr, variable ast.Expr, reversed bool, rightVal constant.Value, stack []ast.Node, info *types.Info) bool {
+	if info == nil || rightVal == nil || constant.Sign(rightVal) != 0 {
+		return false
+	}
+	if !reversed {
+		if expr.Op != token.LEQ && expr.Op != token.LSS {
+			return false
+		}
+	} else {
+		if expr.Op != token.GEQ && expr.Op != token.GTR {
+			return false
+		}
+	}
+	var ifStmt *ast.IfStmt
+	for i := len(stack) - 1; i >= 0; i-- {
+		if _, isParen := stack[i].(*ast.ParenExpr); isParen {
+			continue
+		}
+		ifStmt, _ = stack[i].(*ast.IfStmt)
+		break
+	}
+	if ifStmt == nil || ifStmt.Else != nil || ifStmt.Init != nil || ast.Unparen(ifStmt.Cond) != expr {
+		return false
+	}
+	if ifStmt.Body == nil || len(ifStmt.Body.List) != 1 {
+		return false
+	}
+	assign, ok := ifStmt.Body.List[0].(*ast.AssignStmt)
+	if !ok || assign.Tok != token.ASSIGN || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+		return false
+	}
+	if !sameSimpleExpr(assign.Lhs[0], variable) {
+		return false
+	}
+	tv, ok := info.Types[assign.Rhs[0]]
+	return ok && tv.Value != nil && constant.Sign(tv.Value) > 0
+}
+
+func sameSimpleExpr(a, b ast.Expr) bool {
+	a = ast.Unparen(a)
+	b = ast.Unparen(b)
+	switch ea := a.(type) {
+	case *ast.Ident:
+		eb, ok := b.(*ast.Ident)
+		return ok && ea.Name == eb.Name
+	case *ast.SelectorExpr:
+		eb, ok := b.(*ast.SelectorExpr)
+		return ok && ea.Sel.Name == eb.Sel.Name && sameSimpleExpr(ea.X, eb.X)
+	}
+	return false
+}
+
+func isHTTPResponseNamedType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	t := types.Unalias(typ)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	named, ok := t.(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	return named.Obj().Pkg().Path() == "net/http" && named.Obj().Name() == "Response"
 }
 
 func isHTTPResponseStatusCode(expr ast.Expr, info *types.Info) bool {
@@ -1431,15 +1505,156 @@ func isHTTPResponseStatusCode(expr ast.Expr, info *types.Info) bool {
 	if !ok || selection == nil || selection.Kind() != types.FieldVal {
 		return false
 	}
-	recv := selection.Recv()
+	owner := selection.Recv()
+	idx := selection.Index()
+	for i := 0; i < len(idx)-1; i++ {
+		t := types.Unalias(owner)
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = types.Unalias(ptr.Elem())
+		}
+		st, ok := t.Underlying().(*types.Struct)
+		if !ok || idx[i] < 0 || idx[i] >= st.NumFields() {
+			return false
+		}
+		owner = st.Field(idx[i]).Type()
+	}
+	return isHTTPResponseNamedType(owner)
+}
+
+func isHTTPClientStatusCode(variable ast.Expr, fn *ast.FuncDecl, info *types.Info) bool {
+	if fn == nil || fn.Body == nil || !isHTTPResponseStatusCode(variable, info) {
+		return false
+	}
+	sel, ok := ast.Unparen(variable).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	id, ok := ast.Unparen(sel.X).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	v, ok := info.Uses[id].(*types.Var)
+	if !ok || v == nil {
+		return false
+	}
+	// Reject function parameters, receivers, and named results: callers may pass arbitrary *http.Response values.
+	if isFuncParamOrResult(v, fn, info) {
+		return false
+	}
+	foundClientAssign := false
+	nonClientAssign := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if nonClientAssign || n == nil {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range s.Lhs {
+				lhsID, ok := ast.Unparen(lhs).(*ast.Ident)
+				if !ok {
+					continue
+				}
+				if info.Defs[lhsID] != v && info.Uses[lhsID] != v {
+					continue
+				}
+				var rhs ast.Expr
+				if len(s.Rhs) == 1 {
+					if i != 0 {
+						nonClientAssign = true
+						return false
+					}
+					rhs = s.Rhs[0]
+				} else if i < len(s.Rhs) {
+					rhs = s.Rhs[i]
+				}
+				if isStandardHTTPClientCall(rhs, info) {
+					foundClientAssign = true
+				} else {
+					nonClientAssign = true
+					return false
+				}
+			}
+		case *ast.ValueSpec:
+			for i, name := range s.Names {
+				if info.Defs[name] != v {
+					continue
+				}
+				if i < len(s.Values) && isStandardHTTPClientCall(s.Values[i], info) {
+					foundClientAssign = true
+				} else {
+					nonClientAssign = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return foundClientAssign && !nonClientAssign
+}
+
+func isFuncParamOrResult(v *types.Var, fn *ast.FuncDecl, info *types.Info) bool {
+	checkList := func(fl *ast.FieldList) bool {
+		if fl == nil {
+			return false
+		}
+		for _, field := range fl.List {
+			for _, name := range field.Names {
+				if info.Defs[name] == v {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if checkList(fn.Recv) {
+		return true
+	}
+	if fn.Type != nil && (checkList(fn.Type.Params) || checkList(fn.Type.Results)) {
+		return true
+	}
+	return false
+}
+
+func isStandardHTTPClientCall(expr ast.Expr, info *types.Info) bool {
+	call, ok := ast.Unparen(expr).(*ast.CallExpr)
+	if !ok || info == nil {
+		return false
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return false
+	}
+	fnObj, ok := info.Uses[sel.Sel].(*types.Func)
+	if !ok || fnObj == nil || fnObj.Pkg() == nil || fnObj.Pkg().Path() != "net/http" {
+		return false
+	}
+	sig, ok := fnObj.Type().(*types.Signature)
+	if !ok {
+		return false
+	}
+	if sig.Recv() == nil {
+		switch fnObj.Name() {
+		case "Get", "Head", "Post", "PostForm":
+			return true
+		}
+		return false
+	}
+	recv := types.Unalias(sig.Recv().Type())
 	if ptr, ok := recv.(*types.Pointer); ok {
-		recv = ptr.Elem()
+		recv = types.Unalias(ptr.Elem())
 	}
 	named, ok := recv.(*types.Named)
 	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
 		return false
 	}
-	return named.Obj().Pkg().Path() == "net/http" && named.Obj().Name() == "Response"
+	if named.Obj().Pkg().Path() != "net/http" || named.Obj().Name() != "Client" {
+		return false
+	}
+	switch fnObj.Name() {
+	case "Do", "Get", "Head", "Post", "PostForm":
+		return true
+	}
+	return false
 }
 
 func directWitnessIdent(expr ast.Expr, info *types.Info) *ast.Ident {

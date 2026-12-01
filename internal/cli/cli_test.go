@@ -1229,37 +1229,56 @@ func TestClampZero(t *testing.T) {
 }
 
 func TestCLIAbsolutePathPatternHint(t *testing.T) {
-	dir := t.TempDir()
+	// 1. Valid absolute package pattern inside the active module still succeeds (regression check).
+	repoDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(repoDir); err == nil {
+		repoDir = resolved
+	}
+	pkgDir := filepath.Join(repoDir, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.org/absok\n\ngo 1.26.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "p.go"), []byte("package pkg\nfunc Positive(n int) bool { return n > 0 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	var out, errOut bytes.Buffer
-
-	// 1. Existing directory passed as positional pattern without --dir suggests --dir <path>.
-	code := Execute(context.Background(), []string{"analyze", dir}, &out, &errOut)
-	if code != 1 {
-		t.Fatalf("expected exit 1 for absolute dir pattern, got %d", code)
-	}
-	if !strings.Contains(errOut.String(), "did you mean --dir "+dir+"?") {
-		t.Fatalf("expected --dir hint, got stderr=%q", errOut.String())
+	code := Execute(context.Background(), []string{"analyze", "--list", "--dir", repoDir, pkgDir}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("expected valid in-module absolute pattern to succeed, got code=%d stderr=%q stdout=%q", code, errOut.String(), out.String())
 	}
 
-	// 2. Absolute path passed when --dir is already set gives generic --dir guidance.
+	// 2. Out-of-module absolute directory passed without --dir fails with a quoted --dir hint preserving scope.
+	spaceParent := filepath.Join(t.TempDir(), "my project")
+	if err := os.MkdirAll(spaceParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spaceParent, "go.mod"), []byte("module example.org/outside\n\ngo 1.26.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spaceParent, "a.go"), []byte("package outside\nfunc Positive(n int) bool { return n > 0 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
 	errOut.Reset()
-	code = Execute(context.Background(), []string{"analyze", "--dir", dir, dir}, &out, &errOut)
+	code = Execute(context.Background(), []string{"analyze", "--list", "--dir", repoDir, spaceParent}, &out, &errOut)
 	if code != 1 {
-		t.Fatalf("expected exit 1 for absolute pattern with --dir, got %d", code)
+		t.Fatalf("expected exit 1 for out-of-module absolute dir pattern, got %d", code)
 	}
-	if !strings.Contains(errOut.String(), "use --dir to select the project root") {
-		t.Fatalf("expected generic --dir hint, got stderr=%q", errOut.String())
+	if !strings.Contains(errOut.String(), `did you mean --dir "`+spaceParent+`" .?`) {
+		t.Fatalf("expected quoted --dir hint with '.' scope, got stderr=%q", errOut.String())
 	}
 
-	// 3. Absolute path passed to --test-package is also rejected cleanly.
+	// 3. Recursive /... suffix preserves ./... scope in the hint.
 	out.Reset()
 	errOut.Reset()
-	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--test-package", dir, "."}, &out, &errOut)
+	code = Execute(context.Background(), []string{"analyze", "--list", "--dir", repoDir, filepath.Join(spaceParent, "...")}, &out, &errOut)
 	if code != 1 {
-		t.Fatalf("expected exit 1 for absolute --test-package, got %d", code)
+		t.Fatalf("expected exit 1 for out-of-module recursive absolute pattern, got %d", code)
 	}
-	if !strings.Contains(errOut.String(), "got absolute path") {
-		t.Fatalf("expected absolute path error for --test-package, got stderr=%q", errOut.String())
+	if !strings.Contains(errOut.String(), `did you mean --dir "`+spaceParent+`" ./...`) {
+		t.Fatalf("expected quoted --dir hint with './...' scope, got stderr=%q", errOut.String())
 	}
 }

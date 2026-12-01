@@ -2,7 +2,6 @@ package campaign
 
 import (
 	"context"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,22 +18,67 @@ func TestDogfoodV092DurationFormattingAndVerifyWitness(t *testing.T) {
 
 import "time"
 
+type Delay = time.Duration
+type CustomDur time.Duration
+
+const (
+	zeroTimeout    time.Duration = 0
+	defaultTimeout               = 30 * time.Second
+)
+
 func IsDefaultTimeout(d time.Duration) bool {
 	return d <= 0
 }
 
 func NormalizeTimeout(d time.Duration) time.Duration {
+	if d <= zeroTimeout {
+		d = defaultTimeout
+	}
+	return d
+}
+
+func NormalizeAlias(d Delay) Delay {
 	if d <= 0 {
 		d = 30 * time.Second
 	}
 	return d
 }
 
-func NormalizeInt64(n int64) int64 {
-	if n <= 0 {
-		n = 30
+func NormalizeCustom(d CustomDur) CustomDur {
+	if d <= 0 {
+		d = 30
 	}
-	return n
+	return d
+}
+
+func AbsDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		d = -d
+	}
+	return d
+}
+
+func OffsetDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		d = d + time.Second
+	}
+	return d
+}
+
+func ComputeDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		d = helperDur(d)
+	}
+	return d
+}
+
+func helperDur(d time.Duration) time.Duration { return d + time.Second }
+
+func ZeroExprDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		d = 0 * time.Second
+	}
+	return d
 }
 
 func GuardStrictNegative(d time.Duration) time.Duration {
@@ -58,8 +102,23 @@ func TestDur(t *testing.T) {
 	if NormalizeTimeout(0) != 30*time.Second || NormalizeTimeout(5*time.Second) != 5*time.Second {
 		t.Fatal("NormalizeTimeout")
 	}
-	if NormalizeInt64(0) != 30 || NormalizeInt64(5) != 5 {
-		t.Fatal("NormalizeInt64")
+	if NormalizeAlias(0) != 30*time.Second || NormalizeAlias(5*time.Second) != 5*time.Second {
+		t.Fatal("NormalizeAlias")
+	}
+	if NormalizeCustom(0) != 30 || NormalizeCustom(5) != 5 {
+		t.Fatal("NormalizeCustom")
+	}
+	if AbsDuration(-5*time.Second) != 5*time.Second || AbsDuration(5*time.Second) != 5*time.Second || AbsDuration(0) != 0 {
+		t.Fatal("AbsDuration")
+	}
+	if OffsetDuration(0) != time.Second || OffsetDuration(5*time.Second) != 5*time.Second {
+		t.Fatal("OffsetDuration")
+	}
+	if ComputeDuration(0) != time.Second || ComputeDuration(5*time.Second) != 5*time.Second {
+		t.Fatal("ComputeDuration")
+	}
+	if ZeroExprDuration(0) != 0 || ZeroExprDuration(5*time.Second) != 5*time.Second {
+		t.Fatal("ZeroExprDuration")
 	}
 	if GuardStrictNegative(-5*time.Second) != 10*time.Second || GuardStrictNegative(0) != 0 {
 		t.Fatal("GuardStrictNegative")
@@ -78,69 +137,57 @@ func TestDur(t *testing.T) {
 		t.Fatalf("expected complete campaign, got incomplete=%d findings=%+v", report.Incomplete, report.Findings)
 	}
 
-	var foundDirect, foundFallback, foundInt64, foundStrictNeg bool
+	seen := make(map[int]bool)
 	for _, f := range report.Findings {
+		if f.Rule != "threshold" || f.Status != "input-gap" {
+			continue
+		}
+		seen[f.Line] = true
 		switch f.Line {
-		case 6: // IsDefaultTimeout: d <= 0 -> d <= 1
-			if f.Rule == "threshold" && f.Status == "input-gap" {
-				foundDirect = true
-				if f.Witness == nil {
-					t.Fatalf("expected witness on line 6, got %+v", f)
-				}
-				if f.Witness.Input != "1ns" {
-					t.Errorf("expected duration Witness.Input=1ns, got %q", f.Witness.Input)
-				}
-				if f.Witness.Call != "IsDefaultTimeout(1)" {
-					t.Errorf("expected compilable Witness.Call=IsDefaultTimeout(1), got %q", f.Witness.Call)
-				}
-				if !f.Witness.Verified {
-					t.Errorf("expected duration Witness.Verified=true, got false (detail=%q)", f.Detail)
-				}
-				if len(f.Interval) != 2 || f.Interval[0] != "0s" || f.Interval[1] != "4.999999999s" {
-					t.Errorf("expected duration Interval=[0s 4.999999999s], got %v", f.Interval)
-				}
-				if f.LikelyEquivalent != nil {
-					t.Errorf("direct boolean return must NOT be LikelyEquivalent, got %+v", f.LikelyEquivalent)
-				}
+		case 14: // IsDefaultTimeout: d <= 0 -> d <= 1
+			if f.Witness == nil || f.Witness.Input != "1ns" || f.Witness.Call != "IsDefaultTimeout(1)" || !f.Witness.Verified {
+				t.Errorf("line 14 unexpected witness: %+v (detail=%q)", f.Witness, f.Detail)
 			}
-		case 10: // NormalizeTimeout: if d <= 0 { d = 30 * time.Second }
-			if f.Rule == "threshold" && f.Status == "input-gap" {
-				foundFallback = true
-				if f.Witness == nil || f.Witness.Input != "1ns" {
-					t.Errorf("expected 1ns witness on line 10, got %+v", f.Witness)
-				}
-				if f.LikelyEquivalent == nil {
-					t.Fatalf("expected LikelyEquivalent on duration default fallback, got nil: %+v", f)
-				}
-				if !strings.Contains(f.LikelyEquivalent.Reason, "1ns") || !strings.Contains(f.LikelyEquivalent.IgnoreHint, "@") {
-					t.Errorf("unexpected LikelyEquivalent on line 10: %+v", f.LikelyEquivalent)
-				}
+			if len(f.Interval) != 2 || f.Interval[0] != "0s" || f.Interval[1] != "4.999999999s" {
+				t.Errorf("line 14 unexpected interval: %v", f.Interval)
 			}
-		case 17: // NormalizeInt64: if n <= 0 { n = 30 }
-			if f.Rule == "threshold" && f.Status == "input-gap" {
-				foundInt64 = true
-				if f.Witness == nil || f.Witness.Input != "1" {
-					t.Errorf("expected plain integer witness=1 on line 17, got %+v", f.Witness)
-				}
-				if f.LikelyEquivalent != nil {
-					t.Errorf("plain int64 fallback must NOT be LikelyEquivalent, got %+v", f.LikelyEquivalent)
-				}
+			if f.LikelyEquivalent != nil {
+				t.Errorf("line 14 direct boolean return must NOT be LikelyEquivalent: %+v", f.LikelyEquivalent)
 			}
-		case 24: // GuardStrictNegative: if d < 0 { d = 10 * time.Second }
-			if f.Rule == "threshold" && f.Status == "input-gap" {
-				foundStrictNeg = true
-				if f.Witness == nil || f.Witness.Input != "-1ns" {
-					t.Errorf("expected -1ns witness on line 24, got %+v", f.Witness)
-				}
-				if f.LikelyEquivalent == nil {
-					t.Fatalf("expected LikelyEquivalent on strict-negative duration fallback, got nil: %+v", f)
-				}
+		case 18, 25: // NormalizeTimeout (named zero & positive const) & NormalizeAlias (type alias)
+			if f.Witness == nil || f.Witness.Input != "1ns" {
+				t.Errorf("line %d expected 1ns witness, got %+v", f.Line, f.Witness)
+			}
+			if f.LikelyEquivalent == nil || !strings.Contains(f.LikelyEquivalent.IgnoreHint, "@") {
+				t.Errorf("line %d expected LikelyEquivalent, got %+v", f.Line, f.LikelyEquivalent)
+			}
+		case 32: // NormalizeCustom (defined type CustomDur, NOT time.Duration)
+			if f.Witness == nil || f.Witness.Input != "1" {
+				t.Errorf("line 32 expected plain integer witness=1, got %+v", f.Witness)
+			}
+			if f.LikelyEquivalent != nil {
+				t.Errorf("line 32 defined CustomDur must NOT be LikelyEquivalent: %+v", f.LikelyEquivalent)
+			}
+		case 39, 46, 53, 62: // AbsDuration (-d), OffsetDuration (d+1s), ComputeDuration (call), ZeroExprDuration (0*s)
+			if f.Witness == nil || f.Witness.Input != "1ns" {
+				t.Errorf("line %d expected 1ns witness, got %+v", f.Line, f.Witness)
+			}
+			if f.LikelyEquivalent != nil {
+				t.Errorf("line %d non-constant or zero RHS must NOT be LikelyEquivalent: %+v", f.Line, f.LikelyEquivalent)
+			}
+		case 69: // GuardStrictNegative: if d < 0 { d = 10 * time.Second }
+			if f.Witness == nil || f.Witness.Input != "-1ns" {
+				t.Errorf("line 69 expected -1ns witness, got %+v", f.Witness)
+			}
+			if f.LikelyEquivalent == nil {
+				t.Errorf("line 69 expected LikelyEquivalent, got nil")
 			}
 		}
 	}
-	if !foundDirect || !foundFallback || !foundInt64 || !foundStrictNeg {
-		t.Fatalf("missing expected findings: direct=%t fallback=%t int64=%t strictNeg=%t findings=%+v",
-			foundDirect, foundFallback, foundInt64, foundStrictNeg, report.Findings)
+	for _, wantLine := range []int{14, 18, 25, 32, 39, 46, 53, 62, 69} {
+		if !seen[wantLine] {
+			t.Fatalf("missing threshold input-gap on line %d; findings=%+v", wantLine, report.Findings)
+		}
 	}
 }
 
@@ -155,8 +202,24 @@ type FakeResponse struct {
 	StatusCode int
 }
 
-func CheckHTTP(resp *http.Response) bool {
+func Fetch(client *http.Client, url string) bool {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false
+	}
+	return true
+}
+
+func CheckParam(resp *http.Response) bool {
+	if resp.StatusCode <= 103 {
 		return false
 	}
 	return true
@@ -173,57 +236,86 @@ func CheckFake(resp *FakeResponse) bool {
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
 func TestCheck(t *testing.T) {
-	if !CheckHTTP(&http.Response{StatusCode: http.StatusOK}) {
-		t.Fatal("200")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/err" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	if !Fetch(srv.Client(), srv.URL+"/ok") {
+		t.Fatal("ok")
 	}
-	if CheckHTTP(&http.Response{StatusCode: http.StatusInternalServerError}) {
-		t.Fatal("500")
+	if Fetch(srv.Client(), srv.URL+"/err") {
+		t.Fatal("err")
 	}
+	if !CheckParam(&http.Response{StatusCode: http.StatusOK}) {
+		t.Fatal("param 200")
+	}
+	// Trigger an observed 103 via ResponseRecorder without asserting its return value (assertion-gap).
+	rec := httptest.NewRecorder()
+	rec.WriteHeader(http.StatusEarlyHints)
+	_ = CheckParam(rec.Result())
+
 	if !CheckFake(&FakeResponse{StatusCode: 200}) {
 		t.Fatal("fake 200")
 	}
 }
 `)
 	report, err := Run(context.Background(), Config{
-		Dir:      dir,
-		Patterns: []string{"."},
+		Dir:               dir,
+		Patterns:          []string{"."},
+		SuggestAssertions: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var foundHTTP199, foundHTTP300, foundFake199 bool
+	var foundClient199, foundClient300, foundParamAssertionGap, foundFake199 bool
 	for _, f := range report.Findings {
-		if f.Line == 10 && f.Witness != nil && f.Witness.Input == "199" {
-			foundHTTP199 = true
-			if f.LikelyEquivalent == nil {
-				t.Fatalf("expected LikelyEquivalent on http.Response.StatusCode=199, got nil: %+v", f)
+		switch f.Line {
+		case 19: // Fetch: client.Do(req) response
+			if f.Witness != nil && f.Witness.Input == "199" && f.Status == "input-gap" {
+				foundClient199 = true
+				if f.LikelyEquivalent == nil {
+					t.Fatalf("expected LikelyEquivalent on http.Client.Do StatusCode=199, got nil: %+v", f)
+				}
+				if !strings.Contains(f.LikelyEquivalent.Reason, "http.Transport") ||
+					!strings.Contains(f.LikelyEquivalent.Counterexample, "RoundTripper") ||
+					!strings.Contains(f.LikelyEquivalent.IgnoreHint, "@") {
+					t.Errorf("unexpected LikelyEquivalent on http 199: %+v", f.LikelyEquivalent)
+				}
+			} else if f.Witness != nil && f.Witness.Input != "199" {
+				foundClient300 = true
+				if f.LikelyEquivalent != nil {
+					t.Errorf("non-1xx StatusCode=%s must NOT be LikelyEquivalent, got %+v", f.Witness.Input, f.LikelyEquivalent)
+				}
 			}
-			if !strings.Contains(f.LikelyEquivalent.Reason, "1xx") ||
-				!strings.Contains(f.LikelyEquivalent.Counterexample, "RoundTripper") ||
-				!strings.Contains(f.LikelyEquivalent.IgnoreHint, "@") {
-				t.Errorf("unexpected LikelyEquivalent on http 199: %+v", f.LikelyEquivalent)
+		case 26: // CheckParam: parameter *http.Response + observed 103 assertion-gap
+			if f.Status == "assertion-gap" {
+				foundParamAssertionGap = true
 			}
-		}
-		if f.Line == 10 && f.Witness != nil && f.Witness.Input != "199" {
-			foundHTTP300 = true
 			if f.LikelyEquivalent != nil {
-				t.Errorf("non-1xx StatusCode=%s must NOT be LikelyEquivalent, got %+v", f.Witness.Input, f.LikelyEquivalent)
+				t.Errorf("parameter *http.Response / assertion-gap must NOT be LikelyEquivalent, got %+v", f)
 			}
-		}
-		if f.Line == 17 && f.Witness != nil && f.Witness.Input == "199" {
-			foundFake199 = true
-			if f.LikelyEquivalent != nil {
-				t.Errorf("custom struct StatusCode=199 must NOT be LikelyEquivalent, got %+v", f.LikelyEquivalent)
+		case 33: // CheckFake: custom struct
+			if f.Witness != nil && f.Witness.Input == "199" {
+				foundFake199 = true
+				if f.LikelyEquivalent != nil {
+					t.Errorf("custom struct StatusCode=199 must NOT be LikelyEquivalent, got %+v", f.LikelyEquivalent)
+				}
 			}
 		}
 	}
-	if !foundHTTP199 || !foundHTTP300 || !foundFake199 {
-		t.Fatalf("missing expected findings: http199=%t http300=%t fake199=%t findings=%+v",
-			foundHTTP199, foundHTTP300, foundFake199, report.Findings)
+	if !foundClient199 || !foundClient300 || !foundParamAssertionGap || !foundFake199 {
+		t.Fatalf("missing expected findings: client199=%t client300=%t paramAssert=%t fake199=%t findings=%+v",
+			foundClient199, foundClient300, foundParamAssertionGap, foundFake199, report.Findings)
 	}
 }
 
@@ -266,17 +358,17 @@ func TestDogfoodV092LikelyEquivalentPICT(t *testing.T) {
 				bodyStmt = "return 1"
 			}
 			src := "package p\nfunc f(x int) int {\n\tif " + condExpr + " {\n\t\t" + bodyStmt + "\n\t}\n\treturn x\n}\n"
-			// Column of operator in "\tif <condExpr> {"
 			opCol := strings.Index("\tif "+condExpr+" {", "<") + 1
 			if opCol == 0 {
 				opCol = strings.Index("\tif "+condExpr+" {", ">") + 1
 			}
 			site := &target.Site{
-				File:           "/tmp/p.go",
-				Line:           3,
-				Column:         opCol,
-				Duration:       opType == "time-duration",
-				HTTPStatusCode: opType == "http-response-status",
+				File:                    "/tmp/p.go",
+				Line:                    3,
+				Column:                  opCol,
+				Duration:                opType == "time-duration",
+				DurationDefaultFallback: opType == "time-duration" && bodyKind == "default-fallback",
+				HTTPClientStatusCode:    opType == "http-response-status",
 			}
 			var rule, mut, witnessInput string
 			switch mutKind {
@@ -346,15 +438,17 @@ func TestDogfoodV092LikelyEquivalentPICT(t *testing.T) {
 }
 
 func TestDogfoodV092TimeoutRecheckNoneNoSourceFallback(t *testing.T) {
-	dir := t.TempDir()
-	fixture(t, dir, "go.mod", "module example.org/norecheck\n\ngo 1.26.0\n")
-	fixture(t, dir, "work.go", `package norecheck
+	for _, jobs := range []int{1, 2} {
+		t.Run("jobs="+string(rune('0'+jobs)), func(t *testing.T) {
+			dir := t.TempDir()
+			fixture(t, dir, "go.mod", "module example.org/norecheck\n\ngo 1.26.0\n")
+			fixture(t, dir, "work.go", `package norecheck
 
 func Loop(x int) int {
 	return x + 1
 }
 `)
-	fixture(t, dir, "work_test.go", `package norecheck
+			fixture(t, dir, "work_test.go", `package norecheck
 
 import (
 	"os"
@@ -371,34 +465,39 @@ func TestLoop(t *testing.T) {
 	}
 }
 `)
-	// Full mode uses schemata probe for `x + 1`; with TimeoutRecheck="none",
-	// a probe timeout must return timeout directly without falling back to runSource.
-	report, err := Run(context.Background(), Config{
-		Dir:                     dir,
-		Patterns:                []string{"."},
-		Full:                    true,
-		ExcludeRules:            []string{"return-zero", "integer-step", "empty-block"},
-		Jobs:                    1,
-		Timeout:                 600 * time.Millisecond,
-		TimeoutExplicit:         true,
-		TimeoutRecheck:          "none",
-		BaselineTimeout:         10 * time.Second,
-		BaselineTimeoutExplicit: true,
-	})
-	if err != nil {
-		t.Fatal(err)
+			report, err := Run(context.Background(), Config{
+				Dir:                     dir,
+				Patterns:                []string{"."},
+				Full:                    true,
+				ExcludeRules:            []string{"return-zero", "integer-step", "empty-block"},
+				Jobs:                    jobs,
+				Timeout:                 600 * time.Millisecond,
+				TimeoutExplicit:         true,
+				TimeoutRecheck:          "none",
+				BaselineTimeout:         10 * time.Second,
+				BaselineTimeoutExplicit: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.SourceRuns != 0 {
+				t.Fatalf("expected SourceRuns=0 with TimeoutRecheck=none (no source fallback), got %d (report=%+v)", report.SourceRuns, report)
+			}
+			if report.Replays == 0 || report.Incomplete == 0 {
+				t.Fatalf("expected probe replays to remain timeout/incomplete with TimeoutRecheck=none, got %+v", report)
+			}
+			foundSourceOp := false
+			for _, f := range report.Findings {
+				if f.Rule == "source-operator" {
+					foundSourceOp = true
+					if f.Status != "timeout" || f.Evidence != "replayed" {
+						t.Fatalf("expected replayed timeout without source fallback, got %+v", f)
+					}
+				}
+			}
+			if !foundSourceOp {
+				t.Fatalf("expected source-operator findings, got %+v", report.Findings)
+			}
+		})
 	}
-	if report.SourceRuns != 0 {
-		t.Fatalf("expected SourceRuns=0 with TimeoutRecheck=none (no source fallback), got %d (report=%+v)", report.SourceRuns, report)
-	}
-	if report.Replays == 0 || report.Incomplete == 0 {
-		t.Fatalf("expected probe replays to remain timeout/incomplete with TimeoutRecheck=none, got %+v", report)
-	}
-	for _, f := range report.Findings {
-		if f.Rule == "source-operator" && (f.Status != "timeout" || f.Evidence != "replayed") {
-			t.Fatalf("expected replayed timeout without source fallback, got %+v", f)
-		}
-	}
-	// Ensure net/http import stays referenced in test helpers if needed.
-	_ = http.StatusOK
 }

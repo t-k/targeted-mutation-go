@@ -326,7 +326,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		target.Discovery{Full: cfg.Full, SourceOnly: cfg.SourceOnly, IncludeGenerated: cfg.IncludeGenerated})
 	cancel()
 	if err != nil {
-		return report, annotateWorkspaceDiscoverError(ctx, cfg.Dir, env, err)
+		return report, annotateDiscoverError(ctx, cfg.Dir, cfg.Patterns, env, err)
 	}
 	rawScratch, err := os.MkdirTemp("", "targeted-mutation-go-")
 	if err != nil {
@@ -1561,6 +1561,41 @@ func workspaceModulePatterns(ctx context.Context, dir string) []string {
 	}
 	slices.Sort(patterns)
 	return slices.Compact(patterns)
+}
+
+func annotateDiscoverError(ctx context.Context, dir string, patterns []string, env goEnvironment, err error) error {
+	if err == nil {
+		return nil
+	}
+	if hint := absolutePatternDirHint(patterns); hint != "" {
+		return fmt.Errorf("%w\n%s", err, hint)
+	}
+	return annotateWorkspaceDiscoverError(ctx, dir, env, err)
+}
+
+func absolutePatternDirHint(patterns []string) string {
+	for _, pattern := range patterns {
+		if !filepath.IsAbs(pattern) {
+			continue
+		}
+		recursive := false
+		candidate := pattern
+		if trimmed, ok := strings.CutSuffix(pattern, string(filepath.Separator)+"..."); ok {
+			candidate = trimmed
+			recursive = true
+		} else if trimmed, ok := strings.CutSuffix(pattern, "/..."); ok {
+			candidate = trimmed
+			recursive = true
+		}
+		if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {
+			pkgPattern := "."
+			if recursive {
+				pkgPattern = "./..."
+			}
+			return fmt.Sprintf("hint: package patterns are resolved relative to --dir; did you mean --dir %q %s?", candidate, pkgPattern)
+		}
+	}
+	return ""
 }
 
 func annotateWorkspaceDiscoverError(ctx context.Context, dir string, env goEnvironment, err error) error {
