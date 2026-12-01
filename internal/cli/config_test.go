@@ -165,4 +165,57 @@ exclude_rules = ["negation"]
 	if fc.Verbose == nil || !*fc.Verbose {
 		t.Fatalf("unexpected verbose: %v", fc.Verbose)
 	}
+
+	// 8. v0.9.1 keys: markdown_summary and ignore_likely_equivalent parse and apply cleanly.
+	v091CfgPath := filepath.Join(dir, "v091.toml")
+	if err := os.WriteFile(v091CfgPath, []byte("[analyze]\nformat = \"markdown\"\nmarkdown_summary = true\nignore_likely_equivalent = true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fc91, err := loadConfigFile(v091CfgPath)
+	if err != nil {
+		t.Fatalf("loadConfigFile v091 failed: %v", err)
+	}
+	if fc91.MarkdownSummary == nil || !*fc91.MarkdownSummary {
+		t.Fatalf("unexpected markdown_summary: %v", fc91.MarkdownSummary)
+	}
+	if fc91.IgnoreLikelyEquivalent == nil || !*fc91.IgnoreLikelyEquivalent {
+		t.Fatalf("unexpected ignore_likely_equivalent: %v", fc91.IgnoreLikelyEquivalent)
+	}
+	// Explicit CLI =false overrides .tmt.toml =true.
+	var cfg campaign.Config
+	fmtVal := "text"
+	blVal := ""
+	showNV := false
+	mdSum := false
+	ignoreLE := false
+	fc91.apply(&cfg, &fmtVal, &blVal, &showNV, &mdSum, &ignoreLE, map[string]bool{
+		"markdown-summary":         true,
+		"ignore-likely-equivalent": true,
+	})
+	if fmtVal != "markdown" || mdSum || ignoreLE {
+		t.Fatalf("expected CLI =false to override .tmt.toml =true, got fmt=%q mdSum=%t ignoreLE=%t", fmtVal, mdSum, ignoreLE)
+	}
+
+	// End-to-end CLI =false override of auto-loaded .tmt.toml markdown_summary and ignore_likely_equivalent.
+	e2eDir := t.TempDir()
+	writeE2E := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(e2eDir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeE2E("go.mod", "module example.org/cfge2e\n\ngo 1.26.0\n")
+	writeE2E("clamp.go", "package cfge2e\nfunc Clamp(x int) int {\n\tif x <= 0 {\n\t\treturn 0\n\t}\n\treturn x\n}\n")
+	writeE2E("clamp_test.go", "package cfge2e\nimport \"testing\"\nfunc TestClamp(t *testing.T) { if Clamp(-1) != 0 || Clamp(2) != 2 { t.Fatal() } }\n")
+	writeE2E(".tmt.toml", "[analyze]\npatterns = [\".\"]\ncomparison = \"boundary\"\nformat = \"markdown\"\nmarkdown_summary = true\nignore_likely_equivalent = true\n")
+
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", e2eDir, "--markdown-summary=false", "--ignore-likely-equivalent=false"}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("expected CLI --ignore-likely-equivalent=false to restore exit 2, got %d (stderr=%s)", code, errOut.String())
+	}
+	if strings.Contains(out.String(), "<details>") || !strings.Contains(out.String(), "## Findings") {
+		t.Fatalf("expected CLI --markdown-summary=false to disable <details>, got:\n%s", out.String())
+	}
 }

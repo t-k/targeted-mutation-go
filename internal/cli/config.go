@@ -12,44 +12,46 @@ import (
 )
 
 type fileConfig struct {
-	Patterns          []string
-	TestPatterns      []string
-	Lines             []string
-	ExcludeRules      []string
-	ExcludeFiles      []string
-	TestRun           *string
-	Comparison        *string
-	Tags              *string
-	Jobs              *int
-	Timeout           *time.Duration
-	TimeoutRecheck    *string
-	BuildTimeout      *time.Duration
-	BaselineTimeout   *time.Duration
-	KillGrace         *time.Duration
-	AfterAbnormalExit *string
-	Verbose           *bool
-	InfraRetries      *int
-	Network           *string
-	ReportOnly        *bool
-	Full              *bool
-	SourceOnly        *bool
-	IncludeGenerated  *bool
-	Conventional      *bool
-	VerifySurvivors   *bool
-	VerifyWitnesses   *bool
-	SuggestAssertions *bool
-	ShowUnreached     *bool
-	UndoChanges       *bool
-	KilledFindings    *bool
-	ShowNonViable     *bool
-	RequireTests      *bool
-	RequireReached    *bool
-	Audit             *int
-	Format            *string
-	Baseline          *string
-	Checkpoint        *string
-	CheckpointReset   *bool
-	WitnessPackage    *string
+	Patterns               []string
+	TestPatterns           []string
+	Lines                  []string
+	ExcludeRules           []string
+	ExcludeFiles           []string
+	TestRun                *string
+	Comparison             *string
+	Tags                   *string
+	Jobs                   *int
+	Timeout                *time.Duration
+	TimeoutRecheck         *string
+	BuildTimeout           *time.Duration
+	BaselineTimeout        *time.Duration
+	KillGrace              *time.Duration
+	AfterAbnormalExit      *string
+	Verbose                *bool
+	InfraRetries           *int
+	Network                *string
+	ReportOnly             *bool
+	Full                   *bool
+	SourceOnly             *bool
+	IncludeGenerated       *bool
+	Conventional           *bool
+	VerifySurvivors        *bool
+	VerifyWitnesses        *bool
+	SuggestAssertions      *bool
+	ShowUnreached          *bool
+	UndoChanges            *bool
+	KilledFindings         *bool
+	ShowNonViable          *bool
+	RequireTests           *bool
+	RequireReached         *bool
+	Audit                  *int
+	Format                 *string
+	MarkdownSummary        *bool
+	IgnoreLikelyEquivalent *bool
+	Baseline               *string
+	Checkpoint             *string
+	CheckpointReset        *bool
+	WitnessPackage         *string
 
 	hasPatterns     bool
 	hasTestPatterns bool
@@ -200,6 +202,18 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		cfg.Format = &s
+	case "markdown_summary":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.MarkdownSummary = &b
+	case "ignore_likely_equivalent":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.IgnoreLikelyEquivalent = &b
 	case "baseline":
 		s, err := parseTOMLString(val)
 		if err != nil {
@@ -390,7 +404,7 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 	return nil
 }
 
-func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, showNonViable *bool, setFlags map[string]bool) {
+func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, showNonViable, markdownSummary, ignoreLikelyEquiv *bool, setFlags map[string]bool) {
 	resolvePath := func(p string) string {
 		if p == "" || filepath.IsAbs(p) || fc.dir == "" {
 			return p
@@ -501,6 +515,12 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	}
 	if fc.Format != nil && !setFlags["format"] {
 		*format = *fc.Format
+	}
+	if fc.MarkdownSummary != nil && !setFlags["markdown-summary"] {
+		*markdownSummary = *fc.MarkdownSummary
+	}
+	if fc.IgnoreLikelyEquivalent != nil && !setFlags["ignore-likely-equivalent"] {
+		*ignoreLikelyEquiv = *fc.IgnoreLikelyEquivalent
 	}
 	if fc.Baseline != nil && !setFlags["baseline"] {
 		*baselinePath = resolvePath(*fc.Baseline)

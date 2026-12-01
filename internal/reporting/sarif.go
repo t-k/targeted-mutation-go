@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -174,6 +175,12 @@ func artifactURIWithBases(file string, paths SARIFPaths, effectiveBase string, w
 	if file == "" {
 		return ""
 	}
+	if (runtime.GOOS != "windows" || paths.ProjectDir == "") && isWindowsNonLocalPath(file) {
+		return ""
+	}
+	if runtime.GOOS == "windows" && isWindowsRootRelativePath(file) {
+		return ""
+	}
 	relative := file
 	if paths.ProjectDir != "" {
 		source := resolveSource(paths.ProjectDir, file)
@@ -198,6 +205,29 @@ func artifactURIWithBases(file string, paths SARIFPaths, effectiveBase string, w
 	}
 	uri := url.URL{Path: filepath.ToSlash(filepath.Clean(relative))}
 	return uri.String()
+}
+
+func isWindowsRootRelativePath(p string) bool {
+	return (strings.HasPrefix(p, `\`) && !strings.HasPrefix(p, `\\`)) ||
+		(strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//"))
+}
+
+func isWindowsNonLocalPath(p string) bool {
+	if strings.HasPrefix(p, `\`) {
+		return true
+	}
+	if len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' {
+		if len(p) == 2 || p[2] == '\\' || p[2] == '/' {
+			return true
+		}
+	}
+	if strings.ContainsRune(p, '\\') {
+		slashed := strings.ReplaceAll(p, `\`, "/")
+		if !filepath.IsLocal(slashed) {
+			return true
+		}
+	}
+	return false
 }
 
 func (paths SARIFPaths) resolveBases() (string, []string) {

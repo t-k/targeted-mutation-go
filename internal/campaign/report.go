@@ -48,6 +48,7 @@ type Report struct {
 	Shard             *ShardInfo            `json:"shard,omitempty"`
 	MutantsRun        int                   `json:"mutants_run"`
 	Survived          int                   `json:"survived"`
+	LikelyEquivalent  int                   `json:"likely_equivalent,omitempty"`
 	TimedOut          int                   `json:"timed_out,omitempty"`
 	SurvivorBreakdown *SurvivorBreakdown    `json:"survivor_breakdown,omitempty"`
 	Suppressed        int                   `json:"suppressed,omitempty"`
@@ -77,11 +78,16 @@ type Report struct {
 
 func (r *Report) Reconcile() {
 	reported := 0
+	likelyEquiv := 0
 	for _, f := range r.Findings {
 		if isGapStatus(f.Status) {
 			reported++
+			if f.LikelyEquivalent != nil {
+				likelyEquiv++
+			}
 		}
 	}
+	r.LikelyEquivalent = likelyEquiv
 	r.Survived = reported + r.Suppressed
 	r.MutantsRun = r.Killed + r.Survived
 	r.SurvivorBreakdown = &SurvivorBreakdown{

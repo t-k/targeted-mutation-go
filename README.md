@@ -195,8 +195,8 @@ Every evaluated JSON report satisfies three accounting identities (with `timed_o
 Format guarantees:
 - **Terminal safety:** `text` output and `stderr` strip 7-bit/8-bit ANSI escape sequences (CSI/OSC/DCS/SOS/PM/APC), C0/DEL/C1 control characters, Unicode BiDi directional overrides, and inline line breaks from untrusted project strings, while JSON, JSONL, and SARIF remain lossless.
 - **JSON (`--format json`) & JSONL (`--format jsonl`):** Top-level `"schema": 1`. Threshold intervals and witness inputs are base-10 strings to preserve full 64-bit integer precision.
-- **Markdown (`--format markdown`):** Renders a summary, per-file gap table, and per-finding details (including `listed`, `incomplete`, `interrupted`, and `baseline-failed` states) with counts matching text output.
-- **Inspecting a single finding (`explain`):** Run `targeted-mutation-go explain <id|file:line:col> [--from report.json]` (or pipe `--format json` / `--format jsonl` output to `stdin`) to inspect a single finding's expression, mutation, witnesses, tests, near-equivalent rationale, and a copy-pasteable `// tmt:ignore[...]` directive.
+- **Markdown (`--format markdown`):** Renders a summary, per-file gap table, and per-finding details (including `listed`, `incomplete`, `interrupted`, and `baseline-failed` states) with counts matching text output. Combine with `--markdown-summary` to collapse per-gap details inside a `<details>` block for compact PR comments.
+- **Inspecting a single finding (`explain`):** Run `targeted-mutation-go explain <id|file:line[:col]> [--from report.json]` (or pipe `--format json` / `--format jsonl` output to `stdin`) to inspect a single finding's expression, mutation, witnesses, tests, near-equivalent rationale, and a copy-pasteable `// tmt:ignore[...]` directive. Individually rendered findings in text output (excluding collapsed `UNREACHED FILE` summaries) and the Markdown `Findings` detail section print each finding's stable `id` for direct copy-paste.
 - **SARIF 2.1.0 (`--format sarif`):** Emits `%SRCROOT%`-relative URIs (including sibling `go.work` workspace modules), UTF-16 `startColumn` offsets, rule descriptors, `invocations[].executionSuccessful`, and `partialFingerprints["targetedMutationId/v1"]`.
 - **Move-resilient finding IDs:** Hashes `(file, rule, expression, mutation, enclosingFuncAndTrimmedLineAnchor, occurrenceInFile, relativeColumn)` so moving a function within its file or inserting lines above it preserves `--baseline` IDs and `--shard` assignments.
 
@@ -333,6 +333,8 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--format <FMT>` | `text` | Output format: `text`, `json`, `jsonl`, `sarif`, or `markdown` |
+| `--markdown-summary` | `false` | With `--format markdown`, collapse per-gap details inside a `<details>` block for compact PR summaries (`.tmt.toml`: `markdown_summary`) |
+| `--ignore-likely-equivalent` | `false` | Do not fail exit code (`2`) on surviving gaps annotated as `likely-equivalent` without a verified witness; findings, summaries, `--write-baseline`, verified-witness gaps, and `weakened-test` failures are unchanged; incompatible with `--report-only` (`.tmt.toml`: `ignore_likely_equivalent`) |
 | `--emit-todos <FILE>` | — | Write a Go test skeleton with `t.Skip("TODO: ...")` stubs for unsuppressed gaps (refuses to overwrite existing files or symlinks; skips creating a file when there are 0 gaps) |
 | `--show-unreached` | `false` | Include comparison sites not executed by any selected test binary |
 | `--show-killed` | `false` | Include `killed` mutations in the findings list |

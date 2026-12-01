@@ -114,6 +114,8 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		return nil
 	})
 	format := options.String("format", "text", "report format (text, json, jsonl, sarif, or markdown)")
+	markdownSummary := options.Bool("markdown-summary", false, "with --format markdown, collapse per-gap details inside a <details> block")
+	ignoreLikelyEquiv := options.Bool("ignore-likely-equivalent", false, "do not fail exit code on likely-equivalent gaps (weakened-test still fails)")
 	baselinePath := options.String("baseline", "", "suppress known findings from this baseline file")
 	writeBaselinePath := options.String("write-baseline", "", "save findings from a complete campaign as a baseline")
 	emitTodosPath := options.String("emit-todos", "", "write a Go test skeleton with TODO stubs for unsuppressed gaps (refuses to overwrite)")
@@ -155,7 +157,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			fmt.Fprintln(safeErr, cfgErr)
 			return 1
 		}
-		loadedConfig.apply(&cfg, format, baselinePath, showNonViable, setFlags)
+		loadedConfig.apply(&cfg, format, baselinePath, showNonViable, markdownSummary, ignoreLikelyEquiv, setFlags)
 	} else if !*noConfig {
 		defaultCfgPath := filepath.Join(cfg.Dir, ".tmt.toml")
 		if _, statErr := os.Stat(defaultCfgPath); statErr == nil {
@@ -166,7 +168,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 				return 1
 			}
 			autoLoadedConfig = true
-			loadedConfig.apply(&cfg, format, baselinePath, showNonViable, setFlags)
+			loadedConfig.apply(&cfg, format, baselinePath, showNonViable, markdownSummary, ignoreLikelyEquiv, setFlags)
 		}
 	}
 	if setFlags["timeout"] {
@@ -180,6 +182,10 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	}
 	if *format != "text" && *format != "json" && *format != "jsonl" && *format != "sarif" && *format != "markdown" {
 		fmt.Fprintf(safeErr, "invalid report format %q\n", *format)
+		return 1
+	}
+	if *markdownSummary && *format != "markdown" {
+		fmt.Fprintln(safeErr, "--markdown-summary requires --format markdown")
 		return 1
 	}
 	if cfg.Jobs < 1 || (cfg.TimeoutExplicit && cfg.Timeout <= 0) || cfg.BuildTimeout <= 0 || (cfg.BaselineTimeoutExplicit && cfg.BaselineTimeout <= 0) {
@@ -201,6 +207,10 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		}
 		if *writeBaselinePath != "" || isBaselineCmd {
 			fmt.Fprintln(safeErr, "--report-only cannot be used with --write-baseline or the baseline command")
+			return 1
+		}
+		if *ignoreLikelyEquiv {
+			fmt.Fprintln(safeErr, "--report-only is incompatible with --ignore-likely-equivalent")
 			return 1
 		}
 	}
@@ -360,7 +370,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	case "json", "jsonl":
 		err = writeStructuredReport(out, *format, report)
 	case "markdown":
-		err = reporting.WriteMarkdown(out, report)
+		err = reporting.WriteMarkdownWithOptions(out, report, reporting.MarkdownOptions{Summary: *markdownSummary})
 	case "sarif":
 		projectDir := cfg.Dir
 		if absDir, absErr := filepath.Abs(projectDir); absErr == nil {
@@ -390,6 +400,10 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		fmt.Fprintln(safeErr, err)
 		return 1
 	}
+	return exitCodeForReport(report, isBaselineCmd, *ignoreLikelyEquiv)
+}
+
+func exitCodeForReport(report campaign.Report, isBaselineCmd, ignoreLikelyEquiv bool) int {
 	if report.Incomplete != 0 {
 		return 3
 	}
@@ -398,10 +412,26 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	}
 	for _, finding := range report.Findings {
 		if reporting.IsGap(finding.Status) {
+			if ignoreLikelyEquiv && isLikelyEquivalentGateExempt(finding) {
+				continue
+			}
 			return 2
 		}
 	}
 	return 0
+}
+
+func isLikelyEquivalentGateExempt(f campaign.Finding) bool {
+	if f.LikelyEquivalent == nil || f.Status == "weakened-test" {
+		return false
+	}
+	if f.Witness != nil && f.Witness.Verified {
+		return false
+	}
+	if f.SourceWitness != nil && f.SourceWitness.Verified {
+		return false
+	}
+	return true
 }
 
 func findingID(f campaign.Finding) string { return f.ID }
@@ -428,7 +458,7 @@ func writeStructuredReport(out io.Writer, format string, report campaign.Report)
 func usage(out io.Writer) {
 	fmt.Fprintln(out, "Usage: targeted-mutation-go analyze [flags] [packages...]")
 	fmt.Fprintln(out, "       targeted-mutation-go baseline --out <FILE> [flags] [packages...]")
-	fmt.Fprintln(out, "       targeted-mutation-go explain <id|file:line:col> [--from FILE]")
+	fmt.Fprintln(out, "       targeted-mutation-go explain <id|file:line[:col]> [--from FILE]")
 	fmt.Fprintln(out, "       targeted-mutation-go version")
 	fmt.Fprintln(out, "Package patterns default to ./...; pass analyze --help for all options.")
 }
@@ -519,6 +549,9 @@ func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix st
 			fmt.Fprintf(text, "  counterexample: %s\n", SanitizeInline(le.Counterexample))
 		}
 		fmt.Fprintf(text, "  suppress: %s\n", SanitizeInline(le.IgnoreHint))
+	}
+	if finding.ID != "" {
+		fmt.Fprintf(text, "  id: %s\n", SanitizeInline(finding.ID))
 	}
 }
 
@@ -723,8 +756,18 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 	if report.TimedOut > 0 {
 		fmt.Fprintf(&text, " (%d timed out)", report.TimedOut)
 	}
-	fmt.Fprintf(&text, ", %d survived, %d unreached, %d non-viable, %d incomplete",
-		report.Survived, report.Unreached, report.Rejected, report.Incomplete)
+	likelyEquiv := 0
+	for _, f := range report.Findings {
+		if reporting.IsGap(f.Status) && f.LikelyEquivalent != nil {
+			likelyEquiv++
+		}
+	}
+	fmt.Fprintf(&text, ", %d survived", report.Survived)
+	if likelyEquiv > 0 {
+		fmt.Fprintf(&text, " (%d likely-equivalent)", likelyEquiv)
+	}
+	fmt.Fprintf(&text, ", %d unreached, %d non-viable, %d incomplete",
+		report.Unreached, report.Rejected, report.Incomplete)
 	if report.Suppressed > 0 {
 		fmt.Fprintf(&text, ", %d suppressed", report.Suppressed)
 	}

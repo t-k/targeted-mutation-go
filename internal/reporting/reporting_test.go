@@ -684,8 +684,8 @@ func TestWriteMarkdownStatesAndCountParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	md := buf.String()
-	if !strings.Contains(md, "**Summary:** 2 gaps (1 suppressed)") {
-		t.Fatalf("expected 2 gaps in markdown summary, got:\n%s", md)
+	if !strings.Contains(md, "**Summary:** 2 gaps (1 suppressed, 1 likely-equivalent)") {
+		t.Fatalf("expected 2 gaps with likely-equivalent tally in markdown summary, got:\n%s", md)
 	}
 	if !strings.Contains(md, "| `a.go` | 1 | 1 | 0 | 0 |") || !strings.Contains(md, "| `b.go` | 1 | 0 | 1 | 0 |") {
 		t.Fatalf("expected per-file gap table in markdown, got:\n%s", md)
@@ -782,5 +782,82 @@ func TestWriteMarkdownStatesAndCountParity(t *testing.T) {
 	}
 	if !strings.Contains(rawMD, `keep \~\~literal\~\~ text`) {
 		t.Fatalf("expected escaped tildes in markdown text, got:\n%s", rawMD)
+	}
+}
+
+func TestWriteMarkdownSummaryMode(t *testing.T) {
+	rep := campaign.Report{
+		Schema:     1,
+		Sites:      3,
+		Killed:     1,
+		Suppressed: 1,
+		Findings: []campaign.Finding{
+			{ID: "id-1", Status: "input-gap", File: "a.go", Line: 10, Column: 5, Rule: "boundary", Expression: "x >= 10", Mutation: "x >= 9"},
+			{ID: "id-2", Status: "assertion-gap", File: "b.go", Line: 20, Column: 8, Rule: "rounding-mode", Expression: "Round", Mutation: "Ceil",
+				LikelyEquivalent: &campaign.LikelyEquivalent{Reason: "half-step matches", IgnoreHint: "// tmt:ignore[rounding-mode@8:Ceil] half-step matches"}},
+		},
+	}
+	var buf bytes.Buffer
+	if err := WriteMarkdownWithOptions(&buf, rep, MarkdownOptions{Summary: true}); err != nil {
+		t.Fatal(err)
+	}
+	md := buf.String()
+	summaryIdx := strings.Index(md, "## Gaps by File")
+	detailsIdx := strings.Index(md, "<details>\n<summary>Findings (2)</summary>")
+	endIdx := strings.Index(md, "</details>")
+	if summaryIdx < 0 || detailsIdx < 0 || endIdx < 0 || !(summaryIdx < detailsIdx && detailsIdx < endIdx) {
+		t.Fatalf("expected Gaps by File before <details>Findings (2)</details>, got:\n%s", md)
+	}
+	if strings.Contains(md, "## Findings\n") {
+		t.Fatalf("expected ## Findings heading replaced by <details> in summary mode, got:\n%s", md)
+	}
+	if !strings.Contains(md, "**Summary:** 2 gaps (1 suppressed, 1 likely-equivalent)") {
+		t.Fatalf("expected likely-equivalent tally in summary mode, got:\n%s", md)
+	}
+
+	// Zero gaps in summary mode must not emit an empty <details> block.
+	buf.Reset()
+	if err := WriteMarkdownWithOptions(&buf, campaign.Report{Schema: 1, Sites: 1, Killed: 1}, MarkdownOptions{Summary: true}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "<details>") || !strings.Contains(buf.String(), "No unsuppressed test gaps found.") {
+		t.Fatalf("unexpected zero-gap summary markdown:\n%s", buf.String())
+	}
+}
+
+func TestSARIFURIRejectsWindowsNonLocalAndEncodesPercent(t *testing.T) {
+	project := t.TempDir()
+	for _, rejected := range []string{
+		`C:\repo\a.go`,
+		`C:/repo/a.go`,
+		`C:`,
+		`\\server\share\a.go`,
+		`\root\a.go`,
+		`/root/a.go`,
+		`sub\..\..\outside.go`,
+	} {
+		if got := artifactURI(rejected, SARIFPaths{}); got != "" {
+			t.Errorf("artifactURI(%q, empty) = %q, want empty (rejected)", rejected, got)
+		}
+		if got := artifactURI(rejected, SARIFPaths{ProjectDir: project, RepositoryDir: project}); got != "" {
+			t.Errorf("artifactURI(%q, project) = %q, want empty (rejected)", rejected, got)
+		}
+	}
+	inProj := filepath.Join(project, "in.go")
+	if err := os.WriteFile(inProj, []byte("package p\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := artifactURI(inProj, SARIFPaths{ProjectDir: project, RepositoryDir: project}); got != "in.go" {
+		t.Errorf("artifactURI(%q, project) = %q, want in.go", inProj, got)
+	}
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"a%20b.go", "a%2520b.go"},
+		{"src/transfer #1.go", "src/transfer%20%231.go"},
+	} {
+		if got := artifactURI(tc.in, SARIFPaths{}); got != tc.want {
+			t.Errorf("artifactURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

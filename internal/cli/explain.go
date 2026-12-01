@@ -34,7 +34,7 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 1
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(errOut, "Usage: targeted-mutation-go explain <id|file:line:col> [--from FILE]")
+		fmt.Fprintln(errOut, "Usage: targeted-mutation-go explain <id|file:line[:col]> [--from FILE]")
 		return 1
 	}
 	query := strings.TrimSpace(fs.Arg(0))
@@ -170,7 +170,18 @@ func resolveExplainQuery(findings []campaign.Finding, query string) ([]campaign.
 	if len(exactLoc) > 0 {
 		return exactLoc, nil
 	}
-	// 3. Unique ID prefix match.
+	// 3. Exact file:line match (column omitted).
+	var lineLoc []campaign.Finding
+	for _, f := range findings {
+		loc := fmt.Sprintf("%s:%d", f.File, f.Line)
+		if loc == query {
+			lineLoc = append(lineLoc, f)
+		}
+	}
+	if len(lineLoc) > 0 {
+		return lineLoc, nil
+	}
+	// 4. Unique ID prefix match.
 	var prefixMatches []campaign.Finding
 	for _, f := range findings {
 		if f.ID != "" && strings.HasPrefix(f.ID, query) {
@@ -183,7 +194,13 @@ func resolveExplainQuery(findings []campaign.Finding, query string) ([]campaign.
 	if len(prefixMatches) > 1 {
 		var sample []string
 		for i := 0; i < len(prefixMatches) && i < 5; i++ {
-			sample = append(sample, prefixMatches[i].ID)
+			f := prefixMatches[i]
+			label := f.Rule
+			if label == "" {
+				label = f.Status
+			}
+			sample = append(sample, fmt.Sprintf("%s (%s at %s:%d:%d)",
+				SanitizeInline(f.ID), SanitizeInline(label), SanitizeInline(f.File), f.Line, f.Column))
 		}
 		return nil, fmt.Errorf("ambiguous ID prefix %q matched %d findings: %s",
 			query, len(prefixMatches), strings.Join(sample, ", "))

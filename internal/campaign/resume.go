@@ -86,28 +86,29 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	slices.Sort(env)
 	writeHash(state, stableHash("tmt-go-checkpoint-v3", cfg, s.env, env))
 	metadata := map[string]string{
-		"dir":              cfg.Dir,
-		"patterns":         strings.Join(cfg.Patterns, ","),
-		"test_packages":    strings.Join(cfg.TestPatterns, ","),
-		"lines":            strings.Join(cfg.Lines, ","),
-		"test":             fmt.Sprintf("%q", cfg.TestRun),
-		"since":            fmt.Sprintf("%q", cfg.Since),
-		"comparison":       cfg.Comparison,
-		"tags":             fmt.Sprintf("%q", cfg.Tags),
-		"timeout":          cfg.Timeout.String(),
-		"timeout_recheck":  cfg.TimeoutRecheck,
-		"build_timeout":    cfg.BuildTimeout.String(),
-		"network":          cfg.Network,
-		"full":             fmt.Sprintf("%t", cfg.Full),
-		"source_only":      fmt.Sprintf("%t", cfg.SourceOnly),
-		"conventional":     fmt.Sprintf("%t", cfg.Conventional),
-		"verify_survivors": fmt.Sprintf("%t", cfg.VerifySurvivors),
-		"undo_changes":     fmt.Sprintf("%t", cfg.UndoChanges),
-		"shard":            fmt.Sprintf("%q", cfg.Shard),
-		"exclude_rules":    strings.Join(cfg.ExcludeRules, ","),
-		"exclude_files":    strings.Join(cfg.ExcludeFiles, ","),
-		"go_version":       s.env.GOVERSION,
-		"env_hash":         stableHash(env),
+		"dir":               cfg.Dir,
+		"patterns":          strings.Join(cfg.Patterns, ","),
+		"test_packages":     strings.Join(cfg.TestPatterns, ","),
+		"lines":             strings.Join(cfg.Lines, ","),
+		"test":              fmt.Sprintf("%q", cfg.TestRun),
+		"since":             fmt.Sprintf("%q", cfg.Since),
+		"comparison":        cfg.Comparison,
+		"tags":              fmt.Sprintf("%q", cfg.Tags),
+		"timeout":           cfg.Timeout.String(),
+		"timeout_recheck":   cfg.TimeoutRecheck,
+		"build_timeout":     cfg.BuildTimeout.String(),
+		"network":           cfg.Network,
+		"full":              fmt.Sprintf("%t", cfg.Full),
+		"source_only":       fmt.Sprintf("%t", cfg.SourceOnly),
+		"include_generated": fmt.Sprintf("%t", cfg.IncludeGenerated),
+		"conventional":      fmt.Sprintf("%t", cfg.Conventional),
+		"verify_survivors":  fmt.Sprintf("%t", cfg.VerifySurvivors),
+		"undo_changes":      fmt.Sprintf("%t", cfg.UndoChanges),
+		"shard":             fmt.Sprintf("%q", cfg.Shard),
+		"exclude_rules":     strings.Join(cfg.ExcludeRules, ","),
+		"exclude_files":     strings.Join(cfg.ExcludeFiles, ","),
+		"go_version":        s.env.GOVERSION,
+		"env_hash":          stableHash(env),
 	}
 	if cfg.Since != "" {
 		revision, err := git(ctx, cfg.Dir, "rev-parse", "--verify", "--end-of-options", cfg.Since+"^{commit}")
@@ -526,6 +527,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 	}
 	result := run()
 	if result.err == nil && checkpointVerdict(result.finding.Status) && !result.timedOutKilled && result.finding.Detail != "killed by timeout" {
+		s.annotateFindingLikelyEquivalent(&result.finding)
 		result.err = s.journal.Put(key, result.finding)
 	}
 	return result

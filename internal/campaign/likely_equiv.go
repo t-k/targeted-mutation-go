@@ -10,6 +10,17 @@ import (
 	"github.com/t-k/targeted-mutation-go/internal/target"
 )
 
+// annotateFindingLikelyEquivalent annotates a single finding using in-memory
+// target package snapshots (e.g. before persisting a verdict to a checkpoint journal).
+func (s *session) annotateFindingLikelyEquivalent(f *Finding) {
+	if f == nil || !isGapStatus(f.Status) || f.LikelyEquivalent != nil {
+		return
+	}
+	single := []Finding{*f}
+	annotateLikelyEquivalent(s.packages, s.rel, single)
+	f.LikelyEquivalent = single[0].LikelyEquivalent
+}
+
 // annotateLikelyEquivalent attaches a LikelyEquivalent advisory (with a copy-pasteable
 // @col-scoped tmt:ignore hint) to surviving gaps matching known near-equivalent patterns
 // without silently auto-suppressing them.

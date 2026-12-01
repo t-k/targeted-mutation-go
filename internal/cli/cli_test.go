@@ -925,3 +925,305 @@ func TestEmitTodosSafetyAndGeneration(t *testing.T) {
 		t.Fatalf("expected package lib (skipping //go:build ignore package main), got:\n%s", bcContent)
 	}
 }
+
+func TestTextOutputFindingIDAndLikelyEquivalentTally(t *testing.T) {
+	rep := campaign.Report{
+		Schema:   1,
+		Sites:    2,
+		Killed:   1,
+		Survived: 2,
+		Findings: []campaign.Finding{
+			{
+				ID:         "id-normal-001",
+				Status:     "input-gap",
+				File:       "calc.go",
+				Line:       10,
+				Column:     5,
+				Rule:       "boundary",
+				Expression: "x >= 10",
+				Mutation:   "x >= 9",
+			},
+			{
+				ID:         "id-likely-002",
+				Status:     "input-gap",
+				File:       "calc.go",
+				Line:       20,
+				Column:     8,
+				Rule:       "boundary",
+				Expression: "y <= 0",
+				Mutation:   "y < 0",
+				LikelyEquivalent: &campaign.LikelyEquivalent{
+					Reason:     "zero-clamp guard",
+					IgnoreHint: "// tmt:ignore[boundary@8:y < 0] zero-clamp guard",
+				},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	if err := writeText(&buf, rep, false); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "  id: id-normal-001\n") || !strings.Contains(out, "  id: id-likely-002\n") {
+		t.Fatalf("expected finding IDs in text output, got:\n%s", out)
+	}
+	if !strings.Contains(out, "2 survived (1 likely-equivalent)") {
+		t.Fatalf("expected likely-equivalent tally in text summary, got:\n%s", out)
+	}
+}
+
+func TestExplainFileLineAndAmbiguousContext(t *testing.T) {
+	dir := t.TempDir()
+	rep := campaign.Report{
+		Schema: 1,
+		Findings: []campaign.Finding{
+			{ID: "deadbeef1111", Status: "input-gap", File: "calc.go", Line: 12, Column: 5, Rule: "boundary", Expression: "x >= 10", Mutation: "x >= 9"},
+			{ID: "deadbeef2222", Status: "assertion-gap", File: "calc.go", Line: 12, Column: 18, Rule: "negation", Expression: "x >= 10", Mutation: "x < 10"},
+			{ID: "cafebabe3333", Status: "input-gap", File: "other.go", Line: 30, Column: 4, Rule: "rounding-mode", Expression: "Round", Mutation: "Ceil"},
+		},
+	}
+	data, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonPath := filepath.Join(dir, "report.json")
+	if err := os.WriteFile(jsonPath, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. file:line (column omitted) returns all findings on that line.
+	var out, errOut bytes.Buffer
+	code := ExecuteWithStdin(context.Background(), []string{"explain", "calc.go:12", "--from", jsonPath}, nil, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("explain file:line failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "deadbeef1111") || !strings.Contains(out.String(), "deadbeef2222") {
+		t.Fatalf("expected both findings on calc.go:12, got:\n%s", out.String())
+	}
+
+	// 2. file:line:col narrows to the exact column.
+	out.Reset()
+	errOut.Reset()
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "calc.go:12:18", "--from", jsonPath}, nil, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("explain file:line:col failed (%d): %s", code, errOut.String())
+	}
+	if strings.Contains(out.String(), "deadbeef1111") || !strings.Contains(out.String(), "deadbeef2222") {
+		t.Fatalf("expected only calc.go:12:18, got:\n%s", out.String())
+	}
+
+	// 3. Ambiguous ID prefix lists rule and location for each candidate (sanitized to single line).
+	out.Reset()
+	errOut.Reset()
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "deadbeef", "--from", jsonPath}, nil, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on ambiguous prefix, got %d", code)
+	}
+	errMsg := errOut.String()
+	if !strings.Contains(errMsg, "deadbeef1111 (boundary at calc.go:12:5)") || !strings.Contains(errMsg, "deadbeef2222 (negation at calc.go:12:18)") {
+		t.Fatalf("expected candidate rule and location in ambiguous prefix error, got: %q", errMsg)
+	}
+
+	// 4. Ambiguous prefix with embedded newlines/tabs stays on a single sanitized line.
+	dirtyRep := campaign.Report{
+		Schema: 1,
+		Findings: []campaign.Finding{
+			{ID: "ab1", Status: "input-gap", File: "a.go\nfake:1", Line: 1, Column: 1, Rule: "r\t1"},
+			{ID: "ab2", Status: "input-gap", File: "b.go", Line: 2, Column: 2, Rule: "r2"},
+		},
+	}
+	dirtyJSON, _ := json.Marshal(dirtyRep)
+	out.Reset()
+	errOut.Reset()
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "ab"}, bytes.NewReader(dirtyJSON), &out, &errOut)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on dirty ambiguous prefix, got %d", code)
+	}
+	trimmedErr := strings.TrimSuffix(errOut.String(), "\n")
+	if strings.ContainsAny(trimmedErr, "\n\r\t") {
+		t.Fatalf("expected single-line sanitized ambiguous error, got %q", errOut.String())
+	}
+}
+
+func TestExitCodeForReportIgnoreLikelyEquivalent(t *testing.T) {
+	le := &campaign.LikelyEquivalent{Reason: "zero-clamp guard", IgnoreHint: "// tmt:ignore[boundary] zero-clamp"}
+	cases := []struct {
+		name     string
+		report   campaign.Report
+		baseline bool
+		ignoreLE bool
+		wantCode int
+	}{
+		{
+			name:     "likely-equivalent fails by default",
+			report:   campaign.Report{Findings: []campaign.Finding{{Status: "input-gap", LikelyEquivalent: le}}},
+			wantCode: 2,
+		},
+		{
+			name:     "likely-equivalent passes with --ignore-likely-equivalent",
+			report:   campaign.Report{Findings: []campaign.Finding{{Status: "input-gap", LikelyEquivalent: le}}},
+			ignoreLE: true,
+			wantCode: 0,
+		},
+		{
+			name: "weakened-test never ignored even with LikelyEquivalent",
+			report: campaign.Report{Findings: []campaign.Finding{
+				{Status: "weakened-test", LikelyEquivalent: le},
+			}},
+			ignoreLE: true,
+			wantCode: 2,
+		},
+		{
+			name: "verified witness never ignored even with LikelyEquivalent",
+			report: campaign.Report{Findings: []campaign.Finding{
+				{Status: "input-gap", LikelyEquivalent: le, Witness: &campaign.Witness{Verified: true}},
+			}},
+			ignoreLE: true,
+			wantCode: 2,
+		},
+		{
+			name: "verified source witness never ignored even with LikelyEquivalent",
+			report: campaign.Report{Findings: []campaign.Finding{
+				{Status: "source-survivor", LikelyEquivalent: le, SourceWitness: &campaign.SourceWitness{Verified: true}},
+			}},
+			ignoreLE: true,
+			wantCode: 2,
+		},
+		{
+			name: "mixed normal and likely-equivalent still fails",
+			report: campaign.Report{Findings: []campaign.Finding{
+				{Status: "input-gap", LikelyEquivalent: le},
+				{Status: "assertion-gap"},
+			}},
+			ignoreLE: true,
+			wantCode: 2,
+		},
+		{
+			name:     "incomplete still exits 3",
+			report:   campaign.Report{Incomplete: 1, Findings: []campaign.Finding{{Status: "input-gap", LikelyEquivalent: le}}},
+			ignoreLE: true,
+			wantCode: 3,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := exitCodeForReport(tc.report, tc.baseline, tc.ignoreLE); got != tc.wantCode {
+				t.Fatalf("exitCodeForReport = %d, want %d", got, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestCLIIgnoreLikelyEquivalentAndMarkdownSummaryEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.org/lecli\n\ngo 1.26.0\n")
+	write("clamp.go", `package lecli
+
+func ClampZero(x int) int {
+	if x <= 0 {
+		return 0
+	}
+	return x
+}
+`)
+	write("clamp_test.go", `package lecli
+
+import "testing"
+
+func TestClampZero(t *testing.T) {
+	if ClampZero(-2) != 0 {
+		t.Fatal("neg")
+	}
+	if ClampZero(5) != 5 {
+		t.Fatal("pos")
+	}
+}
+`)
+
+	// 1. Default strict run exits 2 and prints finding ID + likely-equivalent tally.
+	var out, errOut bytes.Buffer
+	code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--comparison", "boundary", "."}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("expected strict exit 2, got %d (stderr=%s)\nstdout=%s", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(out.String(), "  id: ") || !strings.Contains(out.String(), "(1 likely-equivalent)") {
+		t.Fatalf("expected finding ID and likely-equivalent tally in text output, got:\n%s", out.String())
+	}
+
+	// 2. --ignore-likely-equivalent exits 0 while preserving findings and --write-baseline entries.
+	baselinePath := filepath.Join(dir, "baseline.json")
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--comparison", "boundary", "--ignore-likely-equivalent", "--write-baseline", baselinePath, "--format", "markdown", "--markdown-summary", "."}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("expected exit 0 with --ignore-likely-equivalent, got %d (stderr=%s)\nstdout=%s", code, errOut.String(), out.String())
+	}
+	md := out.String()
+	if !strings.Contains(md, "1 likely-equivalent") || !strings.Contains(md, "<details>\n<summary>Findings (1)</summary>") {
+		t.Fatalf("expected compact markdown summary with likely-equivalent tally, got:\n%s", md)
+	}
+	bl, err := reporting.ReadBaseline(baselinePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify the likely-equivalent finding was still written to baseline.
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--comparison", "boundary", "--format", "json", "."}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("expected json run exit 2, got %d", code)
+	}
+	var rep campaign.Report
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.LikelyEquivalent != 1 || len(rep.Findings) != 1 || !bl.Suppresses(rep.Findings[0], findingID) {
+		t.Fatalf("expected Report.LikelyEquivalent=1 and baseline to contain finding, rep=%+v", rep)
+	}
+
+	// 3. --markdown-summary with non-markdown format fails with exit 1.
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--list", "--format", "text", "--markdown-summary", "."}, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "--markdown-summary requires --format markdown") {
+		t.Fatalf("expected --markdown-summary format validation error, got code=%d stderr=%q", code, errOut.String())
+	}
+
+	// 4. --report-only preserves persisted LikelyEquivalent annotations without re-scanning disk,
+	//    and refuses --ignore-likely-equivalent because --report-only does not verify witnesses or completeness.
+	cpPath := filepath.Join(dir, "le.ckpt")
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--comparison", "boundary", "--verify-survivors", "--checkpoint", cpPath, "--ignore-likely-equivalent", "."}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("expected exit 0 with --verify-survivors --checkpoint --ignore-likely-equivalent, got %d (stderr=%s)", code, errOut.String())
+	}
+	// Refuses --report-only + --ignore-likely-equivalent.
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--checkpoint", cpPath, "--report-only", "--ignore-likely-equivalent"}, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "--report-only is incompatible with --ignore-likely-equivalent") {
+		t.Fatalf("expected --report-only + --ignore-likely-equivalent error, got code=%d stderr=%q", code, errOut.String())
+	}
+	// Even after overwriting the source file on disk, --report-only preserves the saved LikelyEquivalent annotation.
+	write("clamp.go", "package lecli\nfunc ClampZero(x int) int { return x + 99 }\n")
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--checkpoint", cpPath, "--report-only", "--format", "json"}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("expected --report-only exit 2, got %d (stderr=%s)\nstdout=%s", code, errOut.String(), out.String())
+	}
+	var roRep campaign.Report
+	if err := json.Unmarshal(out.Bytes(), &roRep); err != nil {
+		t.Fatal(err)
+	}
+	if roRep.LikelyEquivalent != 1 || len(roRep.Findings) != 1 || roRep.Findings[0].LikelyEquivalent == nil {
+		t.Fatalf("expected --report-only to preserve persisted LikelyEquivalent=1, got %+v", roRep)
+	}
+}

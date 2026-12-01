@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -262,5 +263,116 @@ func Extra(x int) int {
 	}
 	if !found {
 		t.Fatalf("expected untested-change revert finding, got %+v", report.Findings)
+	}
+}
+
+func TestCheckpointMetadataReportsIncludeGeneratedDiff(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/cpgen\n\ngo 1.26.0\n")
+	fixture(t, dir, "calc.go", `package cpgen
+
+func Positive(x int) bool { return x > 0 }
+`)
+	fixture(t, dir, "calc_test.go", `package cpgen
+
+import "testing"
+
+func TestPositive(t *testing.T) {
+	if !Positive(1) || Positive(0) {
+		t.Fatal("unexpected")
+	}
+}
+`)
+	cpPath := filepath.Join(dir, "campaign.ckpt")
+	if _, err := Run(context.Background(), Config{
+		Dir:        dir,
+		Patterns:   []string{"."},
+		Checkpoint: cpPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Run(context.Background(), Config{
+		Dir:              dir,
+		Patterns:         []string{"."},
+		Checkpoint:       cpPath,
+		IncludeGenerated: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "include_generated: false -> true") {
+		t.Fatalf("expected include_generated diff in checkpoint mismatch error, got %v", err)
+	}
+}
+
+func TestShardWithExcludeRuleBoundaryPreservesDerivedThreshold(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/shardthresh\n\ngo 1.26.0\n")
+	fixture(t, dir, "tier.go", `package shardthresh
+
+func Adult(age int) bool {
+	return age >= 18
+}
+`)
+	fixture(t, dir, "tier_test.go", `package shardthresh
+
+import "testing"
+
+func TestAdult(t *testing.T) {
+	if Adult(10) {
+		t.Fatal("child")
+	}
+	if !Adult(30) {
+		t.Fatal("adult")
+	}
+}
+`)
+	fullRep, err := Run(context.Background(), Config{
+		Dir:          dir,
+		Patterns:     []string{"."},
+		ExcludeRules: []string{"boundary", "negation"},
+	})
+	if err != nil {
+		t.Fatalf("unsharded run failed: %v", err)
+	}
+	wantIDs := make(map[string]bool)
+	for _, f := range fullRep.Findings {
+		if f.Rule == "boundary" || f.Rule == "negation" {
+			t.Fatalf("excluded rule %s leaked into unsharded run: %+v", f.Rule, f)
+		}
+		if f.Rule == "threshold" {
+			wantIDs[f.ID] = true
+		}
+	}
+	if len(wantIDs) == 0 {
+		t.Fatalf("expected unsharded run to produce threshold findings, got %+v", fullRep.Findings)
+	}
+	seenShardIDs := make(map[string]string)
+	for _, shard := range []string{"0/2", "1/2"} {
+		rep, err := Run(context.Background(), Config{
+			Dir:          dir,
+			Patterns:     []string{"."},
+			ExcludeRules: []string{"boundary", "negation"},
+			Shard:        shard,
+		})
+		if err != nil {
+			t.Fatalf("shard %s failed: %v", shard, err)
+		}
+		for _, f := range rep.Findings {
+			if f.Rule == "boundary" || f.Rule == "negation" {
+				t.Fatalf("excluded rule %s leaked into shard %s: %+v", f.Rule, shard, f)
+			}
+			if f.Rule == "threshold" {
+				if prev, dup := seenShardIDs[f.ID]; dup {
+					t.Fatalf("threshold finding %s duplicated across shards %s and %s", f.ID, prev, shard)
+				}
+				seenShardIDs[f.ID] = shard
+			}
+		}
+	}
+	if len(seenShardIDs) != len(wantIDs) {
+		t.Fatalf("sharded threshold set size %d != unsharded %d (sharded=%v want=%v)", len(seenShardIDs), len(wantIDs), seenShardIDs, wantIDs)
+	}
+	for id := range wantIDs {
+		if _, ok := seenShardIDs[id]; !ok {
+			t.Fatalf("threshold finding %s missing from all shards", id)
+		}
 	}
 }

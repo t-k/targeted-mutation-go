@@ -51,9 +51,20 @@ func SummarizeGapsByFile(findings []campaign.Finding) []FileGapSummary {
 	return out
 }
 
+// MarkdownOptions controls optional formatting in WriteMarkdownWithOptions.
+type MarkdownOptions struct {
+	// Summary collapses per-gap details inside a <details> block for compact PR comments.
+	Summary bool
+}
+
 // WriteMarkdown renders a complete GitHub-flavored Markdown report covering
 // normal, listed, incomplete, interrupted, and baseline-failed campaigns.
 func WriteMarkdown(w io.Writer, report campaign.Report) error {
+	return WriteMarkdownWithOptions(w, report, MarkdownOptions{})
+}
+
+// WriteMarkdownWithOptions renders a GitHub-flavored Markdown report with options.
+func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts MarkdownOptions) error {
 	var b strings.Builder
 	b.WriteString("# Targeted Mutation Report\n\n")
 
@@ -97,9 +108,13 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 
 	var gaps []campaign.Finding
 	var others []campaign.Finding
+	likelyEquiv := 0
 	for _, f := range report.Findings {
 		if IsGap(f.Status) {
 			gaps = append(gaps, f)
+			if f.LikelyEquivalent != nil {
+				likelyEquiv++
+			}
 		} else if f.Status != "non-viable" {
 			others = append(others, f)
 		}
@@ -112,8 +127,13 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 		fmt.Fprintf(&b, "> **Warning:** Campaign incomplete (%d incomplete).\n\n", report.Incomplete)
 	}
 
-	fmt.Fprintf(&b, "**Summary:** %d gaps (%d suppressed), %d killed, %d unreached, %d sites, %d incomplete\n\n",
-		len(gaps), report.Suppressed, report.Killed, report.Unreached, report.Sites, report.Incomplete)
+	if likelyEquiv > 0 {
+		fmt.Fprintf(&b, "**Summary:** %d gaps (%d suppressed, %d likely-equivalent), %d killed, %d unreached, %d sites, %d incomplete\n\n",
+			len(gaps), report.Suppressed, likelyEquiv, report.Killed, report.Unreached, report.Sites, report.Incomplete)
+	} else {
+		fmt.Fprintf(&b, "**Summary:** %d gaps (%d suppressed), %d killed, %d unreached, %d sites, %d incomplete\n\n",
+			len(gaps), report.Suppressed, report.Killed, report.Unreached, report.Sites, report.Incomplete)
+	}
 
 	fileSummaries := SummarizeGapsByFile(gaps)
 	if len(fileSummaries) > 0 {
@@ -130,7 +150,11 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 	if len(gaps) == 0 {
 		b.WriteString("No unsuppressed test gaps found.\n")
 	} else {
-		b.WriteString("## Findings\n\n")
+		if opts.Summary {
+			fmt.Fprintf(&b, "<details>\n<summary>Findings (%d)</summary>\n\n", len(gaps))
+		} else {
+			b.WriteString("## Findings\n\n")
+		}
 		for _, f := range gaps {
 			label := strings.ToUpper(strings.ReplaceAll(f.Status, "-", " "))
 			loc := fmt.Sprintf("%s:%d:%d", f.File, f.Line, f.Column)
@@ -184,6 +208,9 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 				fmt.Fprintf(&b, "- **ID:** %s\n", mdCode(f.ID))
 			}
 			b.WriteByte('\n')
+		}
+		if opts.Summary {
+			b.WriteString("</details>\n\n")
 		}
 	}
 
