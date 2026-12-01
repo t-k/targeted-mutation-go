@@ -471,7 +471,10 @@ func (e *sourceEdits) immutableLocalInit(target *types.Var, fn ast.Node) (ast.Ex
 		switch n := node.(type) {
 		case *ast.RangeStmt:
 			for _, lhs := range []ast.Expr{n.Key, n.Value} {
-				if id, ok := lhs.(*ast.Ident); ok && (info.Defs[id] == target || info.Uses[id] == target) {
+				if lhs == nil {
+					continue
+				}
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && (info.Defs[id] == target || info.Uses[id] == target) {
 					mutated = true
 					return false
 				}

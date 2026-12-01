@@ -765,4 +765,22 @@ func TestWriteMarkdownStatesAndCountParity(t *testing.T) {
 	if !strings.Contains(buf.String(), "## Other Findings") || !strings.Contains(buf.String(), "`dead.go:7:3`") {
 		t.Fatalf("expected unreached finding under Other Findings, got:\n%s", buf.String())
 	}
+
+	// 7. Raw string backticks in code spans and ~~strikethrough~~ in text are preserved safely.
+	buf.Reset()
+	if err := WriteMarkdown(&buf, campaign.Report{
+		Schema: 1,
+		Findings: []campaign.Finding{
+			{ID: "raw1", Status: "input-gap", File: "raw.go", Line: 3, Column: 1, Rule: "string-literal", Expression: "`raw`", Mutation: `""`, Detail: "keep ~~literal~~ text"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rawMD := buf.String()
+	if !strings.Contains(rawMD, "`` `raw` ``") {
+		t.Fatalf("expected double-backtick fence preserving raw string literal, got:\n%s", rawMD)
+	}
+	if !strings.Contains(rawMD, `keep \~\~literal\~\~ text`) {
+		t.Fatalf("expected escaped tildes in markdown text, got:\n%s", rawMD)
+	}
 }

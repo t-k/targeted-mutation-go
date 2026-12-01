@@ -466,6 +466,13 @@ func ParamValue(x float64) float64 {
 func NarrowSignedCast(u uint8) float64 {
 	return math.Floor(float64(int8(u)) / 2)
 }
+
+func ParenRangeAssign(xs []float64) float64 {
+	v := 0.0
+	for _, (v) = range xs {
+	}
+	return math.Floor(v)
+}
 `)
 	pkgs, err := Discover(context.Background(), dir, []string{"."}, "", nil, Discovery{Full: true})
 	if err != nil {
@@ -523,5 +530,9 @@ func NarrowSignedCast(u uint8) float64 {
 	// Line 49: NarrowSignedCast (int8(uint8(253)) == -3) -> Trunc MUST NOT be auto-suppressed.
 	if !hasEdit(49, "Trunc") || hasAuto(49, "Trunc") {
 		t.Fatalf("line 49 (NarrowSignedCast): expected Trunc kept")
+	}
+	// Line 56: ParenRangeAssign (for _, (v) = range xs) -> Trunc MUST NOT be auto-suppressed.
+	if !hasEdit(56, "Trunc") || hasAuto(56, "Trunc") {
+		t.Fatalf("line 56 (ParenRangeAssign): expected Trunc kept")
 	}
 }

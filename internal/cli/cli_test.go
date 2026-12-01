@@ -901,4 +901,27 @@ func TestEmitTodosSafetyAndGeneration(t *testing.T) {
 	if !strings.Contains(string(kwContent), "package tmt_todo_test") {
 		t.Fatalf("expected fallback package name tmt_todo_test, got:\n%s", kwContent)
 	}
+
+	// 7. Directory with //go:build ignore package main file resolves real buildable package name.
+	bcDir := filepath.Join(dir, "buildconstrained")
+	if err := os.MkdirAll(bcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bcDir, "a_gen.go"), []byte("//go:build ignore\n\npackage main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bcDir, "z_lib.go"), []byte("package lib\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	bcPath := filepath.Join(bcDir, "todos_test.go")
+	if n, err := emitTodosFile(bcPath, rep); err != nil || n != 1 {
+		t.Fatalf("expected valid generation skipping build-ignored file, got (%d, %v)", n, err)
+	}
+	bcContent, err := os.ReadFile(bcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(bcContent), "package lib") {
+		t.Fatalf("expected package lib (skipping //go:build ignore package main), got:\n%s", bcContent)
+	}
 }

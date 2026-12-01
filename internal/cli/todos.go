@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/build"
 	"go/format"
 	"go/parser"
 	"go/token"
@@ -89,6 +90,13 @@ func emitTodosFile(path string, report campaign.Report) (int, error) {
 }
 
 func inferTestPackageName(dir string) string {
+	// Prefer build-constraint-aware package resolution so //go:build ignore files are skipped.
+	if bpkg, err := build.Default.ImportDir(dir, 0); err == nil && bpkg.Name != "" {
+		if len(bpkg.XTestGoFiles) > 0 && len(bpkg.TestGoFiles) == 0 && len(bpkg.GoFiles) == 0 {
+			return bpkg.Name + "_test"
+		}
+		return bpkg.Name
+	}
 	entries, err := os.ReadDir(dir)
 	if err == nil {
 		fset := token.NewFileSet()

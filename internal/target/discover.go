@@ -110,19 +110,13 @@ func (d IgnoreDirective) MatchedSpecs(rule, category, mutation string, column in
 
 // MatchedSpecsWithPkg returns whether d.All matched and all specific bracket selectors that matched.
 func (d IgnoreDirective) MatchedSpecsWithPkg(rule, category, mutation, pkgQualifier string, column int) (bool, []string) {
-	if d.All {
-		return true, nil
-	}
-	if len(d.Rules) == 0 {
-		return false, nil
-	}
 	var matched []string
 	for spec := range d.Rules {
 		if MatchesIgnoreSelectorWithPkg(spec, rule, category, mutation, pkgQualifier, column) {
 			matched = append(matched, spec)
 		}
 	}
-	return false, matched
+	return d.All, matched
 }
 
 // MatchesIgnoreSelector reports whether a single selector inside tmt:ignore[...] matches a finding.

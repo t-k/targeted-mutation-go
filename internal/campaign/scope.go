@@ -132,8 +132,9 @@ func firstSnippetLine(lines [][]byte) string {
 		if s == "" || strings.HasPrefix(s, "//") {
 			continue
 		}
-		if len(s) > 80 {
-			return s[:77] + "..."
+		runes := []rune(s)
+		if len(runes) > 80 {
+			return string(runes[:77]) + "..."
 		}
 		return s
 	}

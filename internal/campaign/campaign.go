@@ -1658,17 +1658,23 @@ func (s *session) warnUnknownIgnoreRules() {
 	var keys []warnKey
 	for file, lines := range s.ignored {
 		for line, d := range lines {
-			reportLine := d.CommentLine
-			if reportLine <= 0 {
-				reportLine = line
+			entries := d.Entries
+			if len(entries) == 0 {
+				entries = []target.IgnoreEntry{{CommentLine: d.CommentLine, All: d.All, Rules: d.Rules}}
 			}
-			for spec := range d.Rules {
-				rule, _, _, ok := target.ParseIgnoreSelector(spec)
-				if !ok || (rule != "" && !slices.Contains(validRules, rule)) {
-					k := warnKey{file: file, line: reportLine, spec: spec}
-					if !seen[k] {
-						seen[k] = true
-						keys = append(keys, k)
+			for _, ent := range entries {
+				reportLine := ent.CommentLine
+				if reportLine <= 0 {
+					reportLine = line
+				}
+				for spec := range ent.Rules {
+					rule, _, _, ok := target.ParseIgnoreSelector(spec)
+					if !ok || (rule != "" && !slices.Contains(validRules, rule)) {
+						k := warnKey{file: file, line: reportLine, spec: spec}
+						if !seen[k] {
+							seen[k] = true
+							keys = append(keys, k)
+						}
 					}
 				}
 			}

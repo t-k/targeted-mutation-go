@@ -140,13 +140,13 @@ func detectZeroClampOrDiffGuard(fset *token.FileSet, file *ast.File, data []byte
 	if !isStrictLooseBoundarySwap(f) {
 		return "", ""
 	}
-	var reason string
+	var reason, counterexample string
 	ast.PreorderStack(file, nil, func(n ast.Node, stack []ast.Node) bool {
 		if reason != "" {
 			return false
 		}
 		ifStmt, ok := n.(*ast.IfStmt)
-		if !ok || ifStmt.Cond == nil || ifStmt.Else != nil {
+		if !ok || ifStmt.Cond == nil || ifStmt.Else != nil || ifStmt.Init != nil {
 			return true
 		}
 		cond, ok := ast.Unparen(ifStmt.Cond).(*ast.BinaryExpr)
@@ -187,13 +187,14 @@ func detectZeroClampOrDiffGuard(fset *token.FileSet, file *ast.File, data []byte
 			if block := enclosingBlock(stack); block != nil {
 				if returnsZeroDiffAfterIf(block, ifStmt, cond.X, cond.Y) {
 					reason = "zero-difference guard returns 0 at equality where subsequent subtraction also yields 0"
+					counterexample = "for floating-point inputs, +/-Inf - +/-Inf yields NaN rather than 0"
 					return false
 				}
 			}
 		}
 		return true
 	})
-	return reason, ""
+	return reason, counterexample
 }
 
 func isStrictLooseBoundarySwap(f Finding) bool {

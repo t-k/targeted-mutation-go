@@ -86,8 +86,8 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 			b.WriteString("| --- | --- | --- | --- |\n")
 			for _, f := range report.Findings {
 				loc := fmt.Sprintf("%s:%d:%d", f.File, f.Line, f.Column)
-				fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | `%s` |\n",
-					mdCell(loc), mdCell(f.Rule), mdCell(f.Expression), mdCell(f.Mutation))
+				fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
+					mdCellCode(loc), mdCellCode(f.Rule), mdCellCode(f.Expression), mdCellCode(f.Mutation))
 			}
 			b.WriteByte('\n')
 		}
@@ -121,8 +121,8 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 		b.WriteString("| File | Gaps | Input Gaps | Assertion Gaps | Other |\n")
 		b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
 		for _, s := range fileSummaries {
-			fmt.Fprintf(&b, "| `%s` | %d | %d | %d | %d |\n",
-				mdCell(s.File), s.Total, s.InputGaps, s.AssertionGaps, s.OtherGaps)
+			fmt.Fprintf(&b, "| %s | %d | %d | %d | %d |\n",
+				mdCellCode(s.File), s.Total, s.InputGaps, s.AssertionGaps, s.OtherGaps)
 		}
 		b.WriteByte('\n')
 	}
@@ -133,37 +133,42 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 		b.WriteString("## Findings\n\n")
 		for _, f := range gaps {
 			label := strings.ToUpper(strings.ReplaceAll(f.Status, "-", " "))
-			fmt.Fprintf(&b, "### %s `%s:%d:%d`\n\n", mdInline(label), mdInline(f.File), f.Line, f.Column)
+			loc := fmt.Sprintf("%s:%d:%d", f.File, f.Line, f.Column)
+			fmt.Fprintf(&b, "### %s %s\n\n", mdText(label), mdCode(loc))
 			if f.Rule != "" {
-				fmt.Fprintf(&b, "- **Rule:** `%s`\n", mdInline(f.Rule))
+				fmt.Fprintf(&b, "- **Rule:** %s\n", mdCode(f.Rule))
 			}
 			if f.Expression != "" {
-				fmt.Fprintf(&b, "- **Expression:** `%s`\n", mdInline(f.Expression))
+				fmt.Fprintf(&b, "- **Expression:** %s\n", mdCode(f.Expression))
 			}
 			if f.Mutation != "" {
 				if f.Evidence != "" {
-					fmt.Fprintf(&b, "- **Mutation:** `%s` (%s)\n", mdInline(f.Mutation), mdText(f.Evidence))
+					fmt.Fprintf(&b, "- **Mutation:** %s (%s)\n", mdCode(f.Mutation), mdText(f.Evidence))
 				} else {
-					fmt.Fprintf(&b, "- **Mutation:** `%s`\n", mdInline(f.Mutation))
+					fmt.Fprintf(&b, "- **Mutation:** %s\n", mdCode(f.Mutation))
 				}
 			}
 			if len(f.Interval) == 2 {
-				fmt.Fprintf(&b, "- **Observed-equivalent thresholds:** `%s..%s`\n", mdInline(f.Interval[0]), mdInline(f.Interval[1]))
+				fmt.Fprintf(&b, "- **Observed-equivalent thresholds:** %s\n", mdCode(f.Interval[0]+".."+f.Interval[1]))
 			}
 			if f.Witness != nil {
 				if f.Witness.Call != "" {
-					fmt.Fprintf(&b, "- **Witness:** `%s == %t` (mutant: `%t`)\n", mdInline(f.Witness.Call), f.Witness.Original, f.Witness.Mutant)
+					fmt.Fprintf(&b, "- **Witness:** %s (mutant: %s)\n",
+						mdCode(fmt.Sprintf("%s == %t", f.Witness.Call, f.Witness.Original)),
+						mdCode(fmt.Sprintf("%t", f.Witness.Mutant)))
 				} else if f.Witness.Operand != "" {
-					fmt.Fprintf(&b, "- **Witness:** `%s = %s` (original: `%t`, mutant: `%t`)\n",
-						mdInline(f.Witness.Operand), mdInline(f.Witness.Input), f.Witness.Original, f.Witness.Mutant)
+					fmt.Fprintf(&b, "- **Witness:** %s (original: %s, mutant: %s)\n",
+						mdCode(fmt.Sprintf("%s = %s", f.Witness.Operand, f.Witness.Input)),
+						mdCode(fmt.Sprintf("%t", f.Witness.Original)),
+						mdCode(fmt.Sprintf("%t", f.Witness.Mutant)))
 				}
 			}
 			if f.SourceWitness != nil && f.SourceWitness.Call != "" {
-				fmt.Fprintf(&b, "- **Verified witness:** `%s` (original `%s`, mutant `%s`)\n",
-					mdInline(f.SourceWitness.Call), mdInline(f.SourceWitness.Original), mdInline(f.SourceWitness.Mutated))
+				fmt.Fprintf(&b, "- **Verified witness:** %s (original %s, mutant %s)\n",
+					mdCode(f.SourceWitness.Call), mdCode(f.SourceWitness.Original), mdCode(f.SourceWitness.Mutated))
 			}
 			if len(f.Tests) > 0 {
-				fmt.Fprintf(&b, "- **Tests:** `%s`\n", mdInline(strings.Join(f.Tests, ", ")))
+				fmt.Fprintf(&b, "- **Tests:** %s\n", mdCode(strings.Join(f.Tests, ", ")))
 			}
 			if f.Detail != "" {
 				fmt.Fprintf(&b, "- **Detail:** %s\n", mdText(f.Detail))
@@ -173,10 +178,10 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 				if f.LikelyEquivalent.Counterexample != "" {
 					fmt.Fprintf(&b, "- **Counterexample:** %s\n", mdText(f.LikelyEquivalent.Counterexample))
 				}
-				fmt.Fprintf(&b, "- **Suppress:** `%s`\n", mdInline(f.LikelyEquivalent.IgnoreHint))
+				fmt.Fprintf(&b, "- **Suppress:** %s\n", mdCode(f.LikelyEquivalent.IgnoreHint))
 			}
 			if f.ID != "" {
-				fmt.Fprintf(&b, "- **ID:** `%s`\n", mdInline(f.ID))
+				fmt.Fprintf(&b, "- **ID:** %s\n", mdCode(f.ID))
 			}
 			b.WriteByte('\n')
 		}
@@ -202,32 +207,43 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 	return err
 }
 
-func mdInline(s string) string {
+func mdSingleLine(s string) string {
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "`", "'")
 	return strings.TrimSpace(s)
 }
 
-func mdCell(s string) string {
-	s = mdInline(s)
-	s = strings.ReplaceAll(s, "|", "\\|")
-	return s
-}
-
+// mdCode wraps s in a CommonMark code span using a backtick fence longer than
+// any run of backticks inside s so Go raw string literals remain intact.
 func mdCode(s string) string {
-	s = mdInline(s)
-	return "`" + s + "`"
+	s = mdSingleLine(s)
+	maxRun := 0
+	run := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	if len(s) > 0 && (s[0] == '`' || s[len(s)-1] == '`' || (s[0] == ' ' && s[len(s)-1] == ' ')) {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
 }
 
 func mdCellCode(s string) string {
-	return "`" + mdCell(s) + "`"
+	s = mdSingleLine(s)
+	s = strings.ReplaceAll(s, "|", "\\|")
+	return mdCode(s)
 }
 
 func mdText(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.TrimSpace(s)
+	s = mdSingleLine(s)
 	replacer := strings.NewReplacer(
 		"&", "&amp;",
 		"<", "&lt;",
@@ -236,6 +252,7 @@ func mdText(s string) string {
 		"`", "\\`",
 		"*", "\\*",
 		"_", "\\_",
+		"~", "\\~",
 		"[", "\\[",
 		"]", "\\]",
 		"|", "\\|",

@@ -923,6 +923,11 @@ func TestTargetBoundaryConditions(t *testing.T) {
 	if aliases.MatchesFindingWithPkg("affix-contains", "", "Contains", "bytes", 10) {
 		t.Fatal("expected affix-contains:strings.Contains NOT to match bytes.Contains")
 	}
+	both := IgnoreDirective{All: true, Rules: map[string]bool{"boundary": true}}
+	mAll, mSpecs := both.MatchedSpecsWithPkg("boundary", "", "x >= 9", "", 5)
+	if !mAll || len(mSpecs) != 1 || mSpecs[0] != "boundary" {
+		t.Fatalf("expected MatchedSpecsWithPkg to record both All and specific rule, got (%v, %v)", mAll, mSpecs)
+	}
 	if !aliases.MatchesFinding("boundary", "", "x >= 5000", 10) {
 		t.Fatal("expected boundary:x>=5000 to match x >= 5000")
 	}
