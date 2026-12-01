@@ -626,3 +626,120 @@ func decode(t *testing.T, data []byte, dst any) {
 type rejectWrites struct{ err error }
 
 func (w rejectWrites) Write([]byte) (int, error) { return 0, w.err }
+
+func TestBaselineEntryLineMetadataAndBackwardCompat(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "baseline.json")
+	f := campaign.Finding{
+		ID:         "gap-line-1",
+		Status:     "input-gap",
+		File:       "calc.go",
+		Line:       42,
+		Rule:       "boundary",
+		Expression: "x >= 10",
+		Mutation:   "x >= 9",
+	}
+	if err := WriteBaseline(path, campaign.Report{Findings: []campaign.Finding{f}}, func(f campaign.Finding) string { return f.ID }); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"line": 42`) {
+		t.Fatalf("expected line metadata in baseline JSON, got:\n%s", raw)
+	}
+	loaded, err := ReadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Moving the finding to another line must still be suppressed because ID is line-independent.
+	moved := f
+	moved.Line = 99
+	if !loaded.Suppresses(moved, func(f campaign.Finding) string { return f.ID }) {
+		t.Fatal("expected moved finding to remain suppressed by baseline")
+	}
+}
+
+func TestWriteMarkdownStatesAndCountParity(t *testing.T) {
+	// 1. Multi-file gaps with LikelyEquivalent + count parity.
+	rep := campaign.Report{
+		Schema:     1,
+		Sites:      4,
+		Killed:     5,
+		Suppressed: 1,
+		Findings: []campaign.Finding{
+			{ID: "id-1", Status: "input-gap", File: "a.go", Line: 10, Column: 5, Rule: "boundary", Expression: "x >= 10", Mutation: "x >= 9"},
+			{ID: "id-2", Status: "assertion-gap", File: "b.go", Line: 20, Column: 8, Rule: "rounding-mode", Expression: "Round", Mutation: "Ceil",
+				LikelyEquivalent: &campaign.LikelyEquivalent{
+					Reason:         "half-step matches",
+					Counterexample: "2.25 * 0.5",
+					IgnoreHint:     "// tmt:ignore[rounding-mode@8:Ceil] half-step matches",
+				}},
+			{ID: "id-3", Status: "killed", File: "b.go", Line: 30, Column: 2, Rule: "boundary"},
+		},
+	}
+	var buf bytes.Buffer
+	if err := WriteMarkdown(&buf, rep); err != nil {
+		t.Fatal(err)
+	}
+	md := buf.String()
+	if !strings.Contains(md, "**Summary:** 2 gaps (1 suppressed)") {
+		t.Fatalf("expected 2 gaps in markdown summary, got:\n%s", md)
+	}
+	if !strings.Contains(md, "| `a.go` | 1 | 1 | 0 | 0 |") || !strings.Contains(md, "| `b.go` | 1 | 0 | 1 | 0 |") {
+		t.Fatalf("expected per-file gap table in markdown, got:\n%s", md)
+	}
+	if !strings.Contains(md, "**Likely equivalent:** half-step matches") || !strings.Contains(md, "// tmt:ignore[rounding-mode@8:Ceil]") {
+		t.Fatalf("expected likely-equivalent block in markdown, got:\n%s", md)
+	}
+
+	// 2. Zero gaps.
+	buf.Reset()
+	if err := WriteMarkdown(&buf, campaign.Report{Schema: 1, Sites: 2, Killed: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "No unsuppressed test gaps found.") {
+		t.Fatalf("expected zero-gap message, got:\n%s", buf.String())
+	}
+
+	// 3. Listed preview.
+	buf.Reset()
+	if err := WriteMarkdown(&buf, campaign.Report{
+		Evaluation: "listed",
+		Sites:      1,
+		Findings:   []campaign.Finding{{File: "a.go", Line: 5, Column: 3, Rule: "boundary", Expression: "x|y", Mutation: "x"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "**Mode:** List preview") || !strings.Contains(buf.String(), `x\|y`) {
+		t.Fatalf("expected listed preview with escaped pipe, got:\n%s", buf.String())
+	}
+
+	// 4. Interrupted / Incomplete.
+	buf.Reset()
+	if err := WriteMarkdown(&buf, campaign.Report{Interrupted: true, Unevaluated: 3, Incomplete: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "Campaign interrupted (3 unevaluated, 3 incomplete)") {
+		t.Fatalf("expected interrupted warning, got:\n%s", buf.String())
+	}
+
+	// 5. Baseline failed.
+	buf.Reset()
+	if err := WriteMarkdown(&buf, campaign.Report{
+		Evaluation: "baseline-failed",
+		BaselineFailure: &campaign.BaselineFailure{
+			Kind:    "test-failed",
+			Message: "baseline failed",
+			Packages: []campaign.BaselinePackageStatus{
+				{Package: "example.org/p", Status: "failed", Detail: "TestA failed"},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "Baseline failed (`test-failed`)") || !strings.Contains(buf.String(), "`example.org/p`") {
+		t.Fatalf("expected baseline-failed markdown, got:\n%s", buf.String())
+	}
+}

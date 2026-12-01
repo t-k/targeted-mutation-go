@@ -20,6 +20,7 @@ const baselineSchema = 1
 type BaselineEntry struct {
 	ID         string `json:"id"`
 	File       string `json:"file,omitempty"`
+	Line       int    `json:"line,omitempty"`
 	Rule       string `json:"rule,omitempty"`
 	Expression string `json:"expression,omitempty"`
 	Mutation   string `json:"mutation,omitempty"`
@@ -199,6 +200,7 @@ func WriteBaselineWithOptions(path string, report campaign.Report, id func(campa
 		byID[stableID] = BaselineEntry{
 			ID:         stableID,
 			File:       finding.File,
+			Line:       finding.Line,
 			Rule:       finding.Rule,
 			Expression: finding.Expression,
 			Mutation:   finding.Mutation,

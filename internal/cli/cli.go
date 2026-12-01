@@ -32,6 +32,10 @@ func (w sanitizedWriter) Write(p []byte) (int, error) {
 }
 
 func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
+	return ExecuteWithStdin(ctx, args, os.Stdin, out, errOut)
+}
+
+func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
 	safeErr := sanitizedWriter{dst: errOut}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		usage(out)
@@ -40,6 +44,9 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if args[0] == "version" || args[0] == "--version" {
 		fmt.Fprintln(out, SanitizeInline(version()))
 		return 0
+	}
+	if args[0] == "explain" {
+		return runExplain(args[1:], in, out, safeErr)
 	}
 	isBaselineCmd := args[0] == "baseline"
 	if args[0] != "analyze" && !isBaselineCmd {
@@ -106,9 +113,10 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 		cfg.ExcludeFiles = append(cfg.ExcludeFiles, value)
 		return nil
 	})
-	format := options.String("format", "text", "report format (text, json, jsonl, or sarif)")
+	format := options.String("format", "text", "report format (text, json, jsonl, sarif, or markdown)")
 	baselinePath := options.String("baseline", "", "suppress known findings from this baseline file")
 	writeBaselinePath := options.String("write-baseline", "", "save findings from a complete campaign as a baseline")
+	emitTodosPath := options.String("emit-todos", "", "write a Go test skeleton with TODO stubs for unsuppressed gaps (refuses to overwrite)")
 	var baselineOutPath *string
 	if isBaselineCmd {
 		baselineOutPath = options.String("out", "", "path to write the baseline file (required for baseline)")
@@ -124,6 +132,9 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if err := options.Parse(reordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
+		}
+		if suggestion := suggestUnknownFlag(options, err); suggestion != "" {
+			fmt.Fprintf(safeErr, "did you mean --%s?\n", suggestion)
 		}
 		return 1
 	}
@@ -167,7 +178,7 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if setFlags["kill-grace"] {
 		cfg.KillGraceExplicit = true
 	}
-	if *format != "text" && *format != "json" && *format != "jsonl" && *format != "sarif" {
+	if *format != "text" && *format != "json" && *format != "jsonl" && *format != "sarif" && *format != "markdown" {
 		fmt.Fprintf(safeErr, "invalid report format %q\n", *format)
 		return 1
 	}
@@ -217,8 +228,8 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(safeErr, "--verify-witnesses is incompatible with --conventional")
 		return 1
 	}
-	if cfg.List && (*baselinePath != "" || *writeBaselinePath != "" || isBaselineCmd) {
-		fmt.Fprintln(safeErr, "--baseline and --write-baseline require an evaluated campaign")
+	if cfg.List && (*baselinePath != "" || *writeBaselinePath != "" || isBaselineCmd || *emitTodosPath != "") {
+		fmt.Fprintln(safeErr, "--baseline, --write-baseline, and --emit-todos require an evaluated campaign")
 		return 1
 	}
 	if isBaselineCmd {
@@ -266,12 +277,22 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if *writeBaselinePath != "" {
 		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, *writeBaselinePath)
 	}
+	if *emitTodosPath != "" {
+		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, *emitTodosPath)
+	}
 	report, err := campaign.Run(ctx, cfg)
 	if err != nil {
 		fmt.Fprintln(safeErr, err)
-		if report.Evaluation == "baseline-failed" && (*format == "json" || *format == "jsonl") {
-			if writeErr := writeStructuredReport(out, *format, report); writeErr != nil {
-				fmt.Fprintln(safeErr, writeErr)
+		if report.Evaluation == "baseline-failed" {
+			switch *format {
+			case "json", "jsonl":
+				if writeErr := writeStructuredReport(out, *format, report); writeErr != nil {
+					fmt.Fprintln(safeErr, writeErr)
+				}
+			case "markdown":
+				if writeErr := reporting.WriteMarkdown(out, report); writeErr != nil {
+					fmt.Fprintln(safeErr, writeErr)
+				}
 			}
 		}
 		return 1
@@ -323,9 +344,23 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 		}
 		report.Reconcile()
 	}
+	if *emitTodosPath != "" {
+		written, todoErr := emitTodosFile(*emitTodosPath, report)
+		if todoErr != nil {
+			fmt.Fprintln(safeErr, todoErr)
+			return 1
+		}
+		if written == 0 {
+			fmt.Fprintf(safeErr, "note: no unsuppressed gaps; skipping --emit-todos %s\n", *emitTodosPath)
+		} else {
+			fmt.Fprintf(safeErr, "wrote %d TODO test stub(s) to %s\n", written, *emitTodosPath)
+		}
+	}
 	switch *format {
 	case "json", "jsonl":
 		err = writeStructuredReport(out, *format, report)
+	case "markdown":
+		err = reporting.WriteMarkdown(out, report)
 	case "sarif":
 		projectDir := cfg.Dir
 		if absDir, absErr := filepath.Abs(projectDir); absErr == nil {
@@ -393,6 +428,7 @@ func writeStructuredReport(out io.Writer, format string, report campaign.Report)
 func usage(out io.Writer) {
 	fmt.Fprintln(out, "Usage: targeted-mutation-go analyze [flags] [packages...]")
 	fmt.Fprintln(out, "       targeted-mutation-go baseline --out <FILE> [flags] [packages...]")
+	fmt.Fprintln(out, "       targeted-mutation-go explain <id|file:line:col> [--from FILE]")
 	fmt.Fprintln(out, "       targeted-mutation-go version")
 	fmt.Fprintln(out, "Package patterns default to ./...; pass analyze --help for all options.")
 }
@@ -477,13 +513,41 @@ func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix st
 			fmt.Fprintf(text, "  %s\n", line)
 		}
 	}
+	if le := finding.LikelyEquivalent; le != nil {
+		fmt.Fprintf(text, "  likely-equivalent: %s\n", SanitizeInline(le.Reason))
+		if le.Counterexample != "" {
+			fmt.Fprintf(text, "  counterexample: %s\n", SanitizeInline(le.Counterexample))
+		}
+		fmt.Fprintf(text, "  suppress: %s\n", SanitizeInline(le.IgnoreHint))
+	}
 }
 
 func writeText(out io.Writer, report campaign.Report, showNonViable bool) error {
 	var text strings.Builder
 	visible := make([]campaign.Finding, 0, len(report.Findings))
+	unreachedCountByFile := make(map[string]int)
+	hasNonUnreachedByFile := make(map[string]bool)
 	for _, finding := range report.Findings {
 		if finding.Status == "non-viable" && !showNonViable {
+			continue
+		}
+		if finding.Status == "unreached" {
+			unreachedCountByFile[finding.File]++
+		} else {
+			hasNonUnreachedByFile[finding.File] = true
+		}
+	}
+	collapsedUnreachedFiles := make(map[string]int)
+	for file, count := range unreachedCountByFile {
+		if count >= 2 && !hasNonUnreachedByFile[file] {
+			collapsedUnreachedFiles[file] = count
+		}
+	}
+	for _, finding := range report.Findings {
+		if finding.Status == "non-viable" && !showNonViable {
+			continue
+		}
+		if finding.Status == "unreached" && collapsedUnreachedFiles[finding.File] > 0 {
 			continue
 		}
 		visible = append(visible, finding)
@@ -604,6 +668,28 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 			text.WriteByte('\n')
 		}
 	}
+	if len(collapsedUnreachedFiles) > 0 {
+		files := make([]string, 0, len(collapsedUnreachedFiles))
+		for file := range collapsedUnreachedFiles {
+			files = append(files, file)
+		}
+		slices.Sort(files)
+		for _, file := range files {
+			fmt.Fprintf(&text, "UNREACHED FILE %s (%d unreached sites; consider --exclude-file)\n",
+				SanitizeInline(file), collapsedUnreachedFiles[file])
+		}
+		text.WriteByte('\n')
+	}
+	if report.Evaluation != "listed" {
+		if fileSummaries := reporting.SummarizeGapsByFile(report.Findings); len(fileSummaries) >= 2 {
+			text.WriteString("Gaps by file:\n")
+			for _, s := range fileSummaries {
+				fmt.Fprintf(&text, "  %s: %d (%d input-gap, %d assertion-gap, %d other)\n",
+					SanitizeInline(s.File), s.Total, s.InputGaps, s.AssertionGaps, s.OtherGaps)
+			}
+			text.WriteByte('\n')
+		}
+	}
 	if report.Evaluation == "listed" {
 		if wc := report.WeakenedCheck; wc != nil {
 			if wc.Note != "" {
@@ -707,4 +793,66 @@ func reorderAnalyzeArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 		flags = append(flags, args[i])
 	}
 	return append(flags, positional...), nil
+}
+
+func suggestUnknownFlag(fs *flag.FlagSet, parseErr error) string {
+	if fs == nil || parseErr == nil {
+		return ""
+	}
+	const prefix = "flag provided but not defined: -"
+	msg := parseErr.Error()
+	idx := strings.Index(msg, prefix)
+	if idx < 0 {
+		return ""
+	}
+	bad := strings.TrimLeft(strings.TrimSpace(msg[idx+len(prefix):]), "-")
+	if bad == "" {
+		return ""
+	}
+	var names []string
+	fs.VisitAll(func(f *flag.Flag) {
+		names = append(names, f.Name)
+	})
+	best := ""
+	bestDist := 3 // suggest only within edit distance <= 2 (or <=3 for longer flags)
+	if len(bad) >= 8 {
+		bestDist = 4
+	}
+	for _, name := range names {
+		d := levenshtein(bad, name)
+		if d < bestDist || (d == bestDist && best != "" && name < best) {
+			bestDist = d
+			best = name
+		}
+	}
+	return best
+}
+
+func levenshtein(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if len(a) == 0 {
+		return len(b)
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	prev := make([]int, len(b)+1)
+	curr := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		curr[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			curr[j] = min(curr[j-1]+1, min(prev[j]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(b)]
 }

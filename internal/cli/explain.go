@@ -1,0 +1,252 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/t-k/targeted-mutation-go/internal/campaign"
+	"github.com/t-k/targeted-mutation-go/internal/target"
+)
+
+func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
+	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fromPath := fs.String("from", "", "path to a JSON or JSONL report file (defaults to stdin)")
+	reordered, reorderErr := reorderAnalyzeArgs(fs, args)
+	if reorderErr != nil {
+		fmt.Fprintln(errOut, reorderErr)
+		return 1
+	}
+	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		if suggestion := suggestUnknownFlag(fs, err); suggestion != "" {
+			fmt.Fprintf(errOut, "did you mean --%s?\n", suggestion)
+		}
+		return 1
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(errOut, "Usage: targeted-mutation-go explain <id|file:line:col> [--from FILE]")
+		return 1
+	}
+	query := strings.TrimSpace(fs.Arg(0))
+	if query == "" {
+		fmt.Fprintln(errOut, "explain requires a non-empty finding ID or location")
+		return 1
+	}
+
+	var data []byte
+	var err error
+	if *fromPath != "" {
+		data, err = os.ReadFile(*fromPath)
+		if err != nil {
+			fmt.Fprintf(errOut, "read report %q: %v\n", *fromPath, err)
+			return 1
+		}
+	} else {
+		if in == nil {
+			fmt.Fprintln(errOut, "no input provided; pass --from <FILE> or pipe a JSON/JSONL report to stdin")
+			return 1
+		}
+		if f, ok := in.(*os.File); ok {
+			if info, statErr := f.Stat(); statErr == nil && info.Mode()&os.ModeCharDevice != 0 {
+				fmt.Fprintln(errOut, "stdin is a terminal; pass --from <FILE> or pipe a JSON/JSONL report to stdin")
+				return 1
+			}
+		}
+		data, err = io.ReadAll(in)
+		if err != nil {
+			fmt.Fprintf(errOut, "read stdin: %v\n", err)
+			return 1
+		}
+	}
+
+	findings, err := parseReportFindings(data)
+	if err != nil {
+		fmt.Fprintf(errOut, "parse report: %v\n", err)
+		return 1
+	}
+	matches, err := resolveExplainQuery(findings, query)
+	if err != nil {
+		fmt.Fprintln(errOut, err)
+		return 1
+	}
+
+	var b strings.Builder
+	for idx, f := range matches {
+		if idx > 0 {
+			b.WriteByte('\n')
+		}
+		formatExplainFinding(&b, f)
+	}
+	if _, err := io.WriteString(out, b.String()); err != nil {
+		fmt.Fprintln(errOut, err)
+		return 1
+	}
+	return 0
+}
+
+func parseReportFindings(data []byte) ([]campaign.Finding, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("empty report input")
+	}
+	// Try full JSON Report first.
+	var report campaign.Report
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&report); err == nil {
+		var trailing any
+		if dec.Decode(&trailing) == io.EOF && (report.Schema > 0 || report.Findings != nil) {
+			return report.Findings, nil
+		}
+	}
+	// Fallback: JSONL records emitted by --format jsonl.
+	var findings []campaign.Finding
+	scanner := bufio.NewScanner(bytes.NewReader(trimmed))
+	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	sawRecord := false
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var rec struct {
+			Type    string            `json:"type"`
+			ID      string            `json:"id"`
+			Finding *campaign.Finding `json:"finding"`
+		}
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return nil, fmt.Errorf("invalid JSON/JSONL report: %w", err)
+		}
+		if rec.Type == "summary" {
+			sawRecord = true
+			continue
+		}
+		if rec.Type == "finding" && rec.Finding != nil {
+			sawRecord = true
+			f := *rec.Finding
+			if f.ID == "" && rec.ID != "" {
+				f.ID = rec.ID
+			}
+			findings = append(findings, f)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if !sawRecord {
+		return nil, fmt.Errorf("input does not look like a targeted-mutation-go JSON or JSONL report")
+	}
+	return findings, nil
+}
+
+func resolveExplainQuery(findings []campaign.Finding, query string) ([]campaign.Finding, error) {
+	// 1. Exact ID match.
+	var exactID []campaign.Finding
+	for _, f := range findings {
+		if f.ID != "" && f.ID == query {
+			exactID = append(exactID, f)
+		}
+	}
+	if len(exactID) > 0 {
+		return exactID, nil
+	}
+	// 2. Exact file:line:col match.
+	var exactLoc []campaign.Finding
+	for _, f := range findings {
+		loc := fmt.Sprintf("%s:%d:%d", f.File, f.Line, f.Column)
+		if loc == query {
+			exactLoc = append(exactLoc, f)
+		}
+	}
+	if len(exactLoc) > 0 {
+		return exactLoc, nil
+	}
+	// 3. Unique ID prefix match.
+	var prefixMatches []campaign.Finding
+	for _, f := range findings {
+		if f.ID != "" && strings.HasPrefix(f.ID, query) {
+			prefixMatches = append(prefixMatches, f)
+		}
+	}
+	if len(prefixMatches) == 1 {
+		return prefixMatches, nil
+	}
+	if len(prefixMatches) > 1 {
+		var sample []string
+		for i := 0; i < len(prefixMatches) && i < 5; i++ {
+			sample = append(sample, prefixMatches[i].ID)
+		}
+		return nil, fmt.Errorf("ambiguous ID prefix %q matched %d findings: %s",
+			query, len(prefixMatches), strings.Join(sample, ", "))
+	}
+	return nil, fmt.Errorf("no finding matched %q", query)
+}
+
+func formatExplainFinding(b *strings.Builder, f campaign.Finding) {
+	label := strings.ToUpper(strings.ReplaceAll(SanitizeInline(f.Status), "-", " "))
+	fmt.Fprintf(b, "%s %s:%d:%d\n", label, SanitizeInline(f.File), f.Line, f.Column)
+	if f.ID != "" {
+		fmt.Fprintf(b, "  id: %s\n", SanitizeInline(f.ID))
+	}
+	if f.Rule != "" {
+		fmt.Fprintf(b, "  rule: %s\n", SanitizeInline(f.Rule))
+	}
+	if f.Expression != "" {
+		fmt.Fprintf(b, "  expression: %s\n", SanitizeInline(f.Expression))
+	}
+	if f.Mutation != "" {
+		if f.Evidence != "" {
+			fmt.Fprintf(b, "  mutation: %s [%s]\n", SanitizeInline(f.Mutation), SanitizeInline(f.Evidence))
+		} else {
+			fmt.Fprintf(b, "  mutation: %s\n", SanitizeInline(f.Mutation))
+		}
+	}
+	if len(f.Interval) == 2 {
+		fmt.Fprintf(b, "  observed-equivalent thresholds: %s..%s\n", SanitizeInline(f.Interval[0]), SanitizeInline(f.Interval[1]))
+	}
+	if f.Witness != nil {
+		if f.Witness.Call != "" {
+			fmt.Fprintf(b, "  witness: %s == %t (mutant: %t)\n", SanitizeInline(f.Witness.Call), f.Witness.Original, f.Witness.Mutant)
+		} else if f.Witness.Operand != "" {
+			fmt.Fprintf(b, "  witness: %s = %s (original: %t, mutant: %t)\n",
+				SanitizeInline(f.Witness.Operand), SanitizeInline(f.Witness.Input), f.Witness.Original, f.Witness.Mutant)
+		}
+		writeSuggestion(b, f.Witness.Code)
+	}
+	if f.SourceWitness != nil && f.SourceWitness.Call != "" {
+		fmt.Fprintf(b, "  verified witness: %s (original %s, mutant %s)\n",
+			SanitizeInline(f.SourceWitness.Call), SanitizeInline(f.SourceWitness.Original), SanitizeInline(f.SourceWitness.Mutated))
+		writeSuggestion(b, f.SourceWitness.Code)
+	}
+	if len(f.Tests) > 0 {
+		tests := make([]string, len(f.Tests))
+		for i, t := range f.Tests {
+			tests[i] = SanitizeInline(t)
+		}
+		fmt.Fprintf(b, "  tests: %s\n", strings.Join(tests, ", "))
+	}
+	if f.Detail != "" {
+		for line := range strings.SplitSeq(SanitizeBlock(f.Detail), "\n") {
+			fmt.Fprintf(b, "  detail: %s\n", line)
+		}
+	}
+	if f.LikelyEquivalent != nil {
+		fmt.Fprintf(b, "  likely-equivalent: %s\n", SanitizeInline(f.LikelyEquivalent.Reason))
+		if f.LikelyEquivalent.Counterexample != "" {
+			fmt.Fprintf(b, "  counterexample: %s\n", SanitizeInline(f.LikelyEquivalent.Counterexample))
+		}
+		fmt.Fprintf(b, "  suppress: %s\n", SanitizeInline(f.LikelyEquivalent.IgnoreHint))
+	} else if f.Rule != "" {
+		sel := target.FormatIgnoreSelector(f.Rule, f.Column, f.Mutation)
+		fmt.Fprintf(b, "  suppress: // tmt:ignore[%s] <reason>\n", SanitizeInline(sel))
+	}
+}

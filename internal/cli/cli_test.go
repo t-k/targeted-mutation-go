@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/t-k/targeted-mutation-go/internal/campaign"
+	"github.com/t-k/targeted-mutation-go/internal/reporting"
 )
 
 func TestCLIHelpAndInvalidArgs(t *testing.T) {
@@ -692,5 +693,192 @@ func TestDiff(t *testing.T) {
 	bfJSONL, ok := repJSONL["baseline_failure"].(map[string]any)
 	if !ok || bfJSONL["phase"] != "instrumented" || bfJSONL["kind"] != "inventory-mismatch" {
 		t.Fatalf("expected instrumented inventory-mismatch baseline_failure in JSONL summary, got %+v", repJSONL["baseline_failure"])
+	}
+}
+
+func TestUnknownFlagDidYouMean(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), []string{"analyze", "--formt", "json", "."}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for unknown flag, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "did you mean --format?") {
+		t.Fatalf("expected flag suggestion in stderr, got:\n%s", stderr.String())
+	}
+}
+
+func TestTextUnreachedFileCollapseAndFileSummary(t *testing.T) {
+	rep := campaign.Report{
+		Schema:    1,
+		Sites:     5,
+		Unreached: 2,
+		Findings: []campaign.Finding{
+			{ID: "g1", Status: "input-gap", File: "a.go", Line: 10, Column: 5, Rule: "boundary", Expression: "x >= 10", Mutation: "x >= 9"},
+			{ID: "g2", Status: "assertion-gap", File: "b.go", Line: 20, Column: 8, Rule: "boundary", Expression: "y > 0", Mutation: "y >= 0",
+				LikelyEquivalent: &campaign.LikelyEquivalent{
+					Reason:     "zero-clamp guard",
+					IgnoreHint: "// tmt:ignore[boundary@8:y >= 0] zero-clamp guard",
+				}},
+			{Status: "unreached", File: "dead.go", Line: 5, Column: 2, Expression: "a > 1"},
+			{Status: "unreached", File: "dead.go", Line: 9, Column: 2, Expression: "b > 2"},
+		},
+	}
+	rep.Reconcile()
+	var buf bytes.Buffer
+	if err := writeText(&buf, rep, false); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "UNREACHED FILE dead.go (2 unreached sites; consider --exclude-file)") {
+		t.Fatalf("expected collapsed UNREACHED FILE line, got:\n%s", out)
+	}
+	if strings.Contains(out, "UNREACHED dead.go:5:2") {
+		t.Fatalf("expected individual unreached lines to be collapsed, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Gaps by file:") || !strings.Contains(out, "a.go: 1") || !strings.Contains(out, "b.go: 1") {
+		t.Fatalf("expected per-file gap summary in text output, got:\n%s", out)
+	}
+	if !strings.Contains(out, "likely-equivalent: zero-clamp guard") || !strings.Contains(out, "suppress: // tmt:ignore[boundary@8:y >= 0] zero-clamp guard") {
+		t.Fatalf("expected likely-equivalent lines in text output, got:\n%s", out)
+	}
+}
+
+func TestExplainCommandJSONJSONLAndStdin(t *testing.T) {
+	dir := t.TempDir()
+	rep := campaign.Report{
+		Schema: 1,
+		Findings: []campaign.Finding{
+			{
+				ID:         "abc111111111",
+				Status:     "input-gap",
+				File:       "calc.go",
+				Line:       12,
+				Column:     9,
+				Rule:       "boundary",
+				Expression: "x >= 10",
+				Mutation:   "x >= 9",
+				Tests:      []string{"TestCalc"},
+			},
+			{
+				ID:         "abc222222222",
+				Status:     "assertion-gap",
+				File:       "calc.go",
+				Line:       24,
+				Column:     11,
+				Rule:       "rounding-mode",
+				Expression: "Round",
+				Mutation:   "Ceil",
+			},
+		},
+	}
+	jsonBytes, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonPath := filepath.Join(dir, "report.json")
+	if err := os.WriteFile(jsonPath, jsonBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Exact ID from --from JSON.
+	var out, errOut bytes.Buffer
+	code := ExecuteWithStdin(context.Background(), []string{"explain", "abc111111111", "--from", jsonPath}, nil, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("explain exact ID failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "INPUT GAP calc.go:12:9") || !strings.Contains(out.String(), "// tmt:ignore[boundary@9:x >= 9]") {
+		t.Fatalf("unexpected explain output:\n%s", out.String())
+	}
+
+	// 2. file:line:col via stdin pipe.
+	out.Reset()
+	errOut.Reset()
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "calc.go:24:11"}, bytes.NewReader(jsonBytes), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("explain stdin location failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "ASSERTION GAP calc.go:24:11") {
+		t.Fatalf("unexpected stdin explain output:\n%s", out.String())
+	}
+
+	// 3. Unique prefix via JSONL stdin.
+	var jsonlBuf bytes.Buffer
+	if err := reporting.WriteJSONL(&jsonlBuf, rep, findingID); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "abc2"}, bytes.NewReader(jsonlBuf.Bytes()), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("explain jsonl prefix failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "abc222222222") {
+		t.Fatalf("expected abc222222222, got:\n%s", out.String())
+	}
+
+	// 4. Ambiguous prefix -> exit 1.
+	out.Reset()
+	errOut.Reset()
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "abc", "--from", jsonPath}, nil, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "ambiguous ID prefix") {
+		t.Fatalf("expected ambiguous prefix error, got code=%d stderr=%q", code, errOut.String())
+	}
+
+	// 5. Not found -> exit 1.
+	out.Reset()
+	errOut.Reset()
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "zzz999", "--from", jsonPath}, nil, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "no finding matched") {
+		t.Fatalf("expected not found error, got code=%d stderr=%q", code, errOut.String())
+	}
+}
+
+func TestEmitTodosSafetyAndGeneration(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "calc.go"), []byte("package calc\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Zero gaps -> must NOT create file.
+	zeroPath := filepath.Join(dir, "zero_todos_test.go")
+	n, err := emitTodosFile(zeroPath, campaign.Report{Findings: []campaign.Finding{{Status: "killed"}}})
+	if err != nil || n != 0 {
+		t.Fatalf("expected (0, nil) for zero gaps, got (%d, %v)", n, err)
+	}
+	if _, statErr := os.Lstat(zeroPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected zero-gap emit-todos NOT to create file, statErr=%v", statErr)
+	}
+
+	// 2. With gaps -> creates valid gofmt'd test file with inferred package name.
+	outPath := filepath.Join(dir, "tmt_todos_test.go")
+	rep := campaign.Report{
+		Findings: []campaign.Finding{
+			{ID: "g1", Status: "input-gap", File: "calc.go", Line: 10, Column: 5, Rule: "boundary", Expression: "x >= 10", Mutation: "x >= 9"},
+		},
+	}
+	n, err = emitTodosFile(outPath, rep)
+	if err != nil || n != 1 {
+		t.Fatalf("expected (1, nil), got (%d, %v)", n, err)
+	}
+	content, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "package calc") || !strings.Contains(string(content), `t.Skip("TODO: cover input-gap at calc.go:10:5 (boundary)")`) {
+		t.Fatalf("unexpected todo test content:\n%s", content)
+	}
+
+	// 3. Refuses to overwrite existing file.
+	if _, err := emitTodosFile(outPath, rep); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+		t.Fatalf("expected overwrite refusal for existing file, got %v", err)
+	}
+
+	// 4. Refuses to overwrite existing symlink (even dangling symlink).
+	linkPath := filepath.Join(dir, "symlink_todos_test.go")
+	if err := os.Symlink(filepath.Join(dir, "nonexistent_target.go"), linkPath); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	if _, err := emitTodosFile(linkPath, rep); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+		t.Fatalf("expected overwrite refusal for dangling symlink, got %v", err)
 	}
 }
