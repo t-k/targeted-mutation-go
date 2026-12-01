@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/constant"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"go/types"
 	"math"
@@ -44,13 +45,25 @@ type Package struct {
 	Paths                   []string
 }
 
+// AutoSuppressedEdit records a mutation automatically skipped as statically equivalent.
+type AutoSuppressedEdit struct {
+	File     string
+	Line     int
+	Column   int
+	Rule     string
+	Category string
+	Mutation string
+	Reason   string
+}
+
 type File struct {
-	Path    string
-	Data    []byte
-	Sites   []*Site
-	Edits   []Edit
-	Owners  []Declaration
-	Ignored map[int]IgnoreDirective
+	Path           string
+	Data           []byte
+	Sites          []*Site
+	Edits          []Edit
+	AutoSuppressed []AutoSuppressedEdit
+	Owners         []Declaration
+	Ignored        map[int]IgnoreDirective
 }
 
 // IgnoreDirective describes an inline tmt:ignore suppression for a single line.
@@ -71,42 +84,155 @@ func (d IgnoreDirective) Matches(rule, category string) bool {
 // Supported bracket selectors:
 //   - rule (e.g. boundary)
 //   - rule:category or rule:mutation (e.g. string-literal:messages, condition-constant:true, source-operator:==)
+//   - natural aliases such as rounding-mode:math.Ceil or whitespace-normalized Go expressions (x>=5000)
 //   - rule@col (e.g. boolean-operand@15)
 //   - rule@col:qualifier (e.g. condition-constant@15:true)
 //   - @col or @col:qualifier
 func (d IgnoreDirective) MatchesFinding(rule, category, mutation string, column int) bool {
+	matchedAll, specs := d.MatchedSpecs(rule, category, mutation, column)
+	return matchedAll || len(specs) > 0
+}
+
+// MatchedSpecs returns whether d.All matched and all specific bracket selectors that matched.
+func (d IgnoreDirective) MatchedSpecs(rule, category, mutation string, column int) (bool, []string) {
 	if d.All {
-		return true
+		return true, nil
 	}
 	if len(d.Rules) == 0 {
+		return false, nil
+	}
+	var matched []string
+	for spec := range d.Rules {
+		if MatchesIgnoreSelector(spec, rule, category, mutation, column) {
+			matched = append(matched, spec)
+		}
+	}
+	return false, matched
+}
+
+// MatchesIgnoreSelector reports whether a single selector inside tmt:ignore[...] matches a finding.
+func MatchesIgnoreSelector(spec, rule, category, mutation string, column int) bool {
+	selRule, selCol, selQual, ok := ParseIgnoreSelector(spec)
+	if !ok {
 		return false
 	}
-	trimmedMut := strings.TrimSpace(mutation)
-	for spec := range d.Rules {
-		selRule, selCol, selQual, ok := ParseIgnoreSelector(spec)
-		if !ok {
-			continue
-		}
-		if selRule != "" {
-			if rule == "" {
-				if selRule != "unreached" {
-					continue
-				}
-			} else if selRule != rule {
-				continue
+	if selRule != "" {
+		if rule == "" {
+			if selRule != "unreached" {
+				return false
 			}
+		} else if selRule != rule {
+			return false
 		}
-		if selCol > 0 && column != selCol {
-			continue
-		}
-		if selQual != "" {
-			if category != selQual && trimmedMut != selQual {
-				continue
-			}
-		}
-		return true
 	}
-	return false
+	if selCol > 0 && column != selCol {
+		return false
+	}
+	if selQual != "" {
+		trimmedMut := strings.TrimSpace(mutation)
+		if category != selQual && trimmedMut != selQual && !matchesMutationAlias(trimmedMut, selQual) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesMutationAlias(mutation, qualifier string) bool {
+	if mutation == "" || qualifier == "" {
+		return false
+	}
+	// Package-qualified function alias: e.g. math.Ceil -> Ceil, strings.Contains -> Contains.
+	if dot := strings.LastIndexByte(qualifier, '.'); dot > 0 && dot < len(qualifier)-1 {
+		pkgPart := qualifier[:dot]
+		identPart := qualifier[dot+1:]
+		if isSimpleIdent(pkgPart) && isSimpleIdent(identPart) && identPart == mutation {
+			return true
+		}
+	}
+	// Token-exact Go expression match (tolerates whitespace differences without crossing operator boundaries).
+	return goTokensEqual(mutation, qualifier)
+}
+
+func isSimpleIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+type scannedToken struct {
+	tok token.Token
+	lit string
+}
+
+func scanGoTokens(src string) ([]scannedToken, bool) {
+	fset := token.NewFileSet()
+	file := fset.AddFile("", fset.Base(), len(src))
+	var s scanner.Scanner
+	hasErr := false
+	s.Init(file, []byte(src), func(_ token.Position, _ string) { hasErr = true }, 0)
+	var out []scannedToken
+	for {
+		_, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok == token.ILLEGAL || tok == token.COMMENT {
+			return nil, false
+		}
+		// Ignore auto-inserted trailing semicolons from Go scanner.
+		if tok == token.SEMICOLON && lit == "\n" {
+			continue
+		}
+		out = append(out, scannedToken{tok: tok, lit: lit})
+	}
+	if hasErr || len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func goTokensEqual(a, b string) bool {
+	ta, okA := scanGoTokens(a)
+	if !okA {
+		return false
+	}
+	tb, okB := scanGoTokens(b)
+	if !okB || len(ta) != len(tb) {
+		return false
+	}
+	for i := range ta {
+		if ta[i] != tb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// FormatIgnoreSelector formats a copy-pasteable selector such as rule@col:mutation.
+func FormatIgnoreSelector(rule string, col int, mutation string) string {
+	var b strings.Builder
+	b.WriteString(rule)
+	if col > 0 {
+		fmt.Fprintf(&b, "@%d", col)
+	}
+	mut := strings.TrimSpace(mutation)
+	if mut != "" && !strings.ContainsAny(mut, "[]\n\r,") && len(mut) <= 48 {
+		b.WriteByte(':')
+		b.WriteString(mut)
+	}
+	return b.String()
 }
 
 // ParseIgnoreSelector parses a single selector inside tmt:ignore[...].

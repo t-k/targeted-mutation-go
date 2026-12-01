@@ -131,7 +131,7 @@ func (e *sourceEdits) visit(node ast.Node, ancestors []ast.Node) bool {
 		e.returns(n, ancestors)
 	case *ast.CallExpr:
 		e.errorf(n)
-		e.semanticCall(n)
+		e.semanticCall(n, ancestors)
 	}
 	return true
 }
@@ -208,8 +208,11 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 			continue
 		}
 		for _, replacement := range family {
-			if n.Op == replacement || (n.Op == token.ADD || n.Op == token.SUB) && replacement == token.REM ||
-				e.isBoundEquivalent(n, replacement) {
+			if n.Op == replacement || (n.Op == token.ADD || n.Op == token.SUB) && replacement == token.REM {
+				continue
+			}
+			if e.isBoundEquivalent(n, replacement) {
+				e.recordAutoSuppressed(n.OpPos, "source-operator", "", replacement.String(), "equivalent at type bound")
 				continue
 			}
 			other := operator(replacement)
@@ -312,6 +315,22 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 	if n.Op == token.NEQ && (e.errorAndNil(n.X, n.Y) || e.errorAndNil(n.Y, n.X)) {
 		e.boolean(n, false, "error-check")
 	}
+}
+
+func (e *sourceEdits) recordAutoSuppressed(pos token.Pos, rule, category, mutation, reason string) {
+	if !pos.IsValid() || e.positions == nil {
+		return
+	}
+	p := e.positions.PositionFor(pos, false)
+	e.file.AutoSuppressed = append(e.file.AutoSuppressed, AutoSuppressedEdit{
+		File:     e.file.Path,
+		Line:     p.Line,
+		Column:   p.Column,
+		Rule:     rule,
+		Category: category,
+		Mutation: mutation,
+		Reason:   reason,
+	})
 }
 
 func (e *sourceEdits) isBoundEquivalent(n *ast.BinaryExpr, replacement token.Token) bool {

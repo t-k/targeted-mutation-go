@@ -904,6 +904,34 @@ func TestTargetBoundaryConditions(t *testing.T) {
 	if !fg.MatchesFinding("boundary", "", "x > 0", 20) || fg.MatchesFinding("boundary", "", "x > 0", 21) {
 		t.Fatal("expected @20 to match only col 20")
 	}
+	// Natural aliases: package-qualified names and token-normalized Go expressions.
+	aliases := IgnoreDirective{Rules: map[string]bool{
+		"rounding-mode:math.Ceil":   true,
+		"affix-contains:strings.Contains": true,
+		"boundary:x>=5000":          true,
+		"source-operator:x==nil":    true,
+	}}
+	if !aliases.MatchesFinding("rounding-mode", "", "Ceil", 10) {
+		t.Fatal("expected rounding-mode:math.Ceil to match Ceil")
+	}
+	if aliases.MatchesFinding("rounding-mode", "", "Floor", 10) {
+		t.Fatal("expected rounding-mode:math.Ceil NOT to match Floor")
+	}
+	if !aliases.MatchesFinding("affix-contains", "", "Contains", 10) {
+		t.Fatal("expected affix-contains:strings.Contains to match Contains")
+	}
+	if !aliases.MatchesFinding("boundary", "", "x >= 5000", 10) {
+		t.Fatal("expected boundary:x>=5000 to match x >= 5000")
+	}
+	if aliases.MatchesFinding("boundary", "", "x > 5000", 10) {
+		t.Fatal("expected boundary:x>=5000 NOT to match x > 5000")
+	}
+	if !aliases.MatchesFinding("source-operator", "", "x == nil", 10) {
+		t.Fatal("expected source-operator:x==nil to match x == nil")
+	}
+	if aliases.MatchesFinding("source-operator", "", "x != nil", 10) {
+		t.Fatal("expected source-operator:x==nil NOT to match x != nil")
+	}
 	if !isLineWhitespaceBefore([]byte("//"), 0) || isLineWhitespaceBefore([]byte("a"), -1) || isLineWhitespaceBefore([]byte("a"), 2) {
 		t.Fatal("isLineWhitespaceBefore bounds failed")
 	}

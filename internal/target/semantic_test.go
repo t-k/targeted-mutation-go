@@ -412,3 +412,108 @@ func TestRoundingDivisionByUnitWithSignedWrap(t *testing.T) {
 		}
 	}
 }
+
+func TestNonNegativeRoundingAutoSuppression(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "go.mod", "module example.org/nonneg\n\ngo 1.26.0\n")
+	write(t, dir, "round.go", `package nonneg
+
+import "math"
+
+func DirectAbs(x float64) float64 {
+	return math.Floor(math.Abs(x))
+}
+
+func ImmutableLocal(x float64) float64 {
+	abs := math.Abs(x)
+	return math.Trunc(abs / 100)
+}
+
+func UnsignedAndLen(u uint, xs []int) float64 {
+	return math.Floor(float64(u) + float64(len(xs)))
+}
+
+func ReassignedLocal(x float64, neg bool) float64 {
+	v := math.Abs(x)
+	if neg {
+		v = -1.5
+	}
+	return math.Floor(v)
+}
+
+func AddressTaken(x float64) float64 {
+	v := math.Abs(x)
+	p := &v
+	*p = -2.5
+	return math.Floor(v)
+}
+
+func SwitchShadowing(x float64, k int) float64 {
+	amount := math.Abs(x)
+	switch k {
+	case 1:
+		return math.Floor(amount)
+	default:
+		amount := -1.5
+		return math.Floor(amount)
+	}
+}
+
+func ParamValue(x float64) float64 {
+	return math.Floor(x)
+}
+`)
+	pkgs, err := Discover(context.Background(), dir, []string{"."}, "", nil, Discovery{Full: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := pkgs[0].Files[0]
+	hasEdit := func(line int, mut string) bool {
+		for _, ed := range file.Edits {
+			if ed.Line == line && ed.Kind == "rounding-mode" && ed.After == mut {
+				return true
+			}
+		}
+		return false
+	}
+	hasAuto := func(line int, mut string) bool {
+		for _, a := range file.AutoSuppressed {
+			if a.Line == line && a.Rule == "rounding-mode" && a.Mutation == mut {
+				return true
+			}
+		}
+		return false
+	}
+	// Line 6: math.Floor(math.Abs(x)) -> Trunc auto-suppressed, Ceil kept.
+	if hasEdit(6, "Trunc") || !hasAuto(6, "Trunc") || !hasEdit(6, "Ceil") {
+		t.Fatalf("line 6 (DirectAbs): edits=%+v auto=%+v", file.Edits, file.AutoSuppressed)
+	}
+	// Line 11: math.Trunc(abs / 100) -> Floor auto-suppressed.
+	if hasEdit(11, "Floor") || !hasAuto(11, "Floor") {
+		t.Fatalf("line 11 (ImmutableLocal): expected Floor auto-suppressed, auto=%+v", file.AutoSuppressed)
+	}
+	// Line 15: math.Floor(float64(u) + float64(len(xs))) -> Trunc auto-suppressed.
+	if hasEdit(15, "Trunc") || !hasAuto(15, "Trunc") {
+		t.Fatalf("line 15 (UnsignedAndLen): expected Trunc auto-suppressed")
+	}
+	// Line 23: ReassignedLocal -> Trunc MUST NOT be auto-suppressed.
+	if !hasEdit(23, "Trunc") || hasAuto(23, "Trunc") {
+		t.Fatalf("line 23 (ReassignedLocal): expected Trunc kept")
+	}
+	// Line 30: AddressTaken -> Trunc MUST NOT be auto-suppressed.
+	if !hasEdit(30, "Trunc") || hasAuto(30, "Trunc") {
+		t.Fatalf("line 30 (AddressTaken): expected Trunc kept")
+	}
+	// Line 37: SwitchShadowing case 1 (outer abs) -> Trunc auto-suppressed.
+	if hasEdit(37, "Trunc") || !hasAuto(37, "Trunc") {
+		t.Fatalf("line 37 (SwitchShadowing outer): expected Trunc auto-suppressed")
+	}
+	// Line 40: SwitchShadowing default (shadowed -1.5) -> Trunc MUST NOT be auto-suppressed.
+	if !hasEdit(40, "Trunc") || hasAuto(40, "Trunc") {
+		t.Fatalf("line 40 (SwitchShadowing shadowed): expected Trunc kept")
+	}
+	// Line 45: ParamValue -> Trunc MUST NOT be auto-suppressed.
+	if !hasEdit(45, "Trunc") || hasAuto(45, "Trunc") {
+		t.Fatalf("line 45 (ParamValue): expected Trunc kept")
+	}
+}

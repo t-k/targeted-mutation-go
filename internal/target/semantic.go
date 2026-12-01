@@ -14,7 +14,7 @@ type semanticCallee struct {
 	function  *types.Func
 }
 
-func (e *sourceEdits) semanticCall(call *ast.CallExpr) {
+func (e *sourceEdits) semanticCall(call *ast.CallExpr, ancestors []ast.Node) {
 	if e.rawSource {
 		return
 	}
@@ -61,10 +61,16 @@ func (e *sourceEdits) semanticCall(call *ast.CallExpr) {
 		case "Min", "Max":
 			e.swapSemanticName(callee, otherName(name, "Min", "Max"), "min-max")
 		case "Floor", "Ceil", "Round", "RoundToEven", "Trunc":
+			nonNegArg := len(call.Args) == 1 && e.isNonNegativeFloatExpr(call.Args[0], enclosingFunction(ancestors))
 			for _, alternative := range []string{"Floor", "Ceil", "Round", "RoundToEven", "Trunc"} {
-				if alternative != name {
-					e.swapSemanticName(callee, alternative, "rounding-mode")
+				if alternative == name {
+					continue
 				}
+				if nonNegArg && ((name == "Floor" && alternative == "Trunc") || (name == "Trunc" && alternative == "Floor")) {
+					e.recordAutoSuppressed(callee.name.Pos(), "rounding-mode", "", alternative, "non-negative argument makes Floor and Trunc equivalent")
+					continue
+				}
+				e.swapSemanticName(callee, alternative, "rounding-mode")
 			}
 		}
 	case "strings", "bytes":
@@ -286,4 +292,233 @@ func (e *sourceEdits) integerRounding(expr *ast.BinaryExpr) {
 			e.replace(expr, "integer-rounding-order", candidate.source)
 		}
 	}
+}
+
+func enclosingFunction(ancestors []ast.Node) ast.Node {
+	for i := len(ancestors) - 1; i >= 0; i-- {
+		switch fn := ancestors[i].(type) {
+		case *ast.FuncDecl:
+			return fn
+		case *ast.FuncLit:
+			return fn
+		}
+	}
+	return nil
+}
+
+func (e *sourceEdits) isNonNegativeFloatExpr(expr ast.Expr, fn ast.Node) bool {
+	if e.pkg == nil || e.pkg.TypesInfo == nil {
+		return false
+	}
+	return e.isNonNegativeExpr(expr, fn, make(map[*types.Var]bool))
+}
+
+func (e *sourceEdits) isNonNegativeExpr(expr ast.Expr, fn ast.Node, visited map[*types.Var]bool) bool {
+	if expr == nil {
+		return false
+	}
+	expr = ast.Unparen(expr)
+	info := e.pkg.TypesInfo
+	if tv, ok := info.Types[expr]; ok {
+		if tv.Value != nil {
+			return constant.Sign(tv.Value) >= 0
+		}
+		if tv.Type != nil {
+			if basic, ok := tv.Type.Underlying().(*types.Basic); ok && basic.Info()&types.IsUnsigned != 0 {
+				return true
+			}
+		}
+	}
+	switch n := expr.(type) {
+	case *ast.UnaryExpr:
+		if n.Op == token.ADD {
+			return e.isNonNegativeExpr(n.X, fn, visited)
+		}
+		return false
+	case *ast.BinaryExpr:
+		// Only propagate +, *, / on floating-point or unsigned types so signed integer overflow cannot wrap negative.
+		tv, ok := info.Types[n]
+		if !ok || tv.Type == nil {
+			return false
+		}
+		basic, ok := tv.Type.Underlying().(*types.Basic)
+		if !ok || (basic.Info()&types.IsFloat == 0 && basic.Info()&types.IsUnsigned == 0) {
+			return false
+		}
+		switch n.Op {
+		case token.ADD, token.MUL:
+			return e.isNonNegativeExpr(n.X, fn, visited) && e.isNonNegativeExpr(n.Y, fn, visited)
+		case token.QUO:
+			if !e.isNonNegativeExpr(n.X, fn, visited) {
+				return false
+			}
+			// Require a strictly positive constant divisor to avoid division by -0.0 yielding -Inf.
+			if ytv, ok := info.Types[n.Y]; ok && ytv.Value != nil && constant.Sign(ytv.Value) > 0 {
+				return true
+			}
+			return false
+		}
+		return false
+	case *ast.CallExpr:
+		if len(n.Args) == 1 && info.Types[n.Fun].IsType() {
+			return e.isNonNegativeExpr(n.Args[0], fn, visited)
+		}
+		switch fun := ast.Unparen(n.Fun).(type) {
+		case *ast.Ident:
+			if b, ok := info.Uses[fun].(*types.Builtin); ok && (b.Name() == "len" || b.Name() == "cap") {
+				return true
+			}
+			if fnObj, ok := info.Uses[fun].(*types.Func); ok && isNonNegativeMathFunc(fnObj) {
+				return true
+			}
+		case *ast.SelectorExpr:
+			if fnObj, ok := info.Uses[fun.Sel].(*types.Func); ok && isNonNegativeMathFunc(fnObj) {
+				return true
+			}
+		}
+		return false
+	case *ast.Ident:
+		v, ok := info.Uses[n].(*types.Var)
+		if !ok || v == nil || visited[v] || fn == nil {
+			return false
+		}
+		visited[v] = true
+		defer delete(visited, v)
+		initExpr, ok := e.immutableLocalInit(v, fn)
+		if !ok {
+			return false
+		}
+		if initExpr == nil {
+			// Zero-initialized immutable local variable (0 or 0.0) is non-negative.
+			return true
+		}
+		return e.isNonNegativeExpr(initExpr, fn, visited)
+	}
+	return false
+}
+
+func isNonNegativeMathFunc(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != "math" {
+		return false
+	}
+	switch fn.Name() {
+	case "Abs", "Sqrt", "Exp", "Exp2", "Hypot":
+		return true
+	}
+	return false
+}
+
+// immutableLocalInit returns the single initializer expression for a local variable
+// declared inside fn that is never reassigned, incremented, decremented, address-taken,
+// or bound as a parameter/receiver/range variable.
+func (e *sourceEdits) immutableLocalInit(target *types.Var, fn ast.Node) (ast.Expr, bool) {
+	info := e.pkg.TypesInfo
+	// Reject parameters, receivers, and named result parameters.
+	var funcType *ast.FuncType
+	var body *ast.BlockStmt
+	switch f := fn.(type) {
+	case *ast.FuncDecl:
+		funcType = f.Type
+		body = f.Body
+		if f.Recv != nil {
+			for _, field := range f.Recv.List {
+				for _, name := range field.Names {
+					if info.Defs[name] == target {
+						return nil, false
+					}
+				}
+			}
+		}
+	case *ast.FuncLit:
+		funcType = f.Type
+		body = f.Body
+	}
+	if body == nil {
+		return nil, false
+	}
+	if funcType != nil {
+		for _, fl := range []*ast.FieldList{funcType.Params, funcType.Results} {
+			if fl == nil {
+				continue
+			}
+			for _, field := range fl.List {
+				for _, name := range field.Names {
+					if info.Defs[name] == target {
+						return nil, false
+					}
+				}
+			}
+		}
+	}
+	var initExpr ast.Expr
+	foundDef := false
+	mutated := false
+	ast.Inspect(body, func(node ast.Node) bool {
+		if mutated || node == nil {
+			return false
+		}
+		switch n := node.(type) {
+		case *ast.RangeStmt:
+			for _, lhs := range []ast.Expr{n.Key, n.Value} {
+				if id, ok := lhs.(*ast.Ident); ok && (info.Defs[id] == target || info.Uses[id] == target) {
+					mutated = true
+					return false
+				}
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range n.Lhs {
+				id, ok := ast.Unparen(lhs).(*ast.Ident)
+				if !ok {
+					continue
+				}
+				if n.Tok == token.DEFINE && info.Defs[id] == target {
+					if foundDef || len(n.Rhs) != len(n.Lhs) {
+						mutated = true
+						return false
+					}
+					foundDef = true
+					initExpr = n.Rhs[i]
+				} else if info.Uses[id] == target {
+					mutated = true
+					return false
+				}
+			}
+		case *ast.ValueSpec:
+			for i, name := range n.Names {
+				if info.Defs[name] == target {
+					if foundDef {
+						mutated = true
+						return false
+					}
+					if len(n.Values) == 0 {
+						foundDef = true
+						initExpr = nil
+					} else if len(n.Values) == len(n.Names) {
+						foundDef = true
+						initExpr = n.Values[i]
+					} else {
+						mutated = true
+						return false
+					}
+				}
+			}
+		case *ast.IncDecStmt:
+			if id, ok := ast.Unparen(n.X).(*ast.Ident); ok && info.Uses[id] == target {
+				mutated = true
+				return false
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND {
+				if id, ok := ast.Unparen(n.X).(*ast.Ident); ok && info.Uses[id] == target {
+					mutated = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	if !foundDef || mutated {
+		return nil, false
+	}
+	return initExpr, true
 }
