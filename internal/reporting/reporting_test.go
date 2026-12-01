@@ -725,21 +725,44 @@ func TestWriteMarkdownStatesAndCountParity(t *testing.T) {
 		t.Fatalf("expected interrupted warning, got:\n%s", buf.String())
 	}
 
-	// 5. Baseline failed.
+	// 5. Baseline failed with HTML/Markdown special characters.
 	buf.Reset()
 	if err := WriteMarkdown(&buf, campaign.Report{
 		Evaluation: "baseline-failed",
 		BaselineFailure: &campaign.BaselineFailure{
 			Kind:    "test-failed",
-			Message: "baseline failed",
+			Message: "baseline <script>alert(1)</script> failed",
 			Packages: []campaign.BaselinePackageStatus{
-				{Package: "example.org/p", Status: "failed", Detail: "TestA failed"},
+				{Package: "example.org/p", Status: "failed", Detail: "TestA | <b>boom</b> [x](y)"},
 			},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "Baseline failed (`test-failed`)") || !strings.Contains(buf.String(), "`example.org/p`") {
-		t.Fatalf("expected baseline-failed markdown, got:\n%s", buf.String())
+	bfMD := buf.String()
+	if !strings.Contains(bfMD, "Baseline failed (`test-failed`)") || !strings.Contains(bfMD, "`example.org/p`") {
+		t.Fatalf("expected baseline-failed markdown, got:\n%s", bfMD)
+	}
+	if strings.Contains(bfMD, "<script>") || strings.Contains(bfMD, "<b>") {
+		t.Fatalf("expected HTML tags escaped in markdown, got:\n%s", bfMD)
+	}
+	if !strings.Contains(bfMD, `TestA \| &lt;b&gt;boom&lt;/b&gt; \[x\](y)`) {
+		t.Fatalf("expected escaped pipe/HTML/brackets in markdown cell, got:\n%s", bfMD)
+	}
+
+	// 6. Explicit non-gap findings (--show-unreached) appear under Other Findings without affecting gap counts.
+	buf.Reset()
+	if err := WriteMarkdown(&buf, campaign.Report{
+		Schema:    1,
+		Sites:     2,
+		Unreached: 1,
+		Findings: []campaign.Finding{
+			{Status: "unreached", File: "dead.go", Line: 7, Column: 3, Expression: "a > 1"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "## Other Findings") || !strings.Contains(buf.String(), "`dead.go:7:3`") {
+		t.Fatalf("expected unreached finding under Other Findings, got:\n%s", buf.String())
 	}
 }

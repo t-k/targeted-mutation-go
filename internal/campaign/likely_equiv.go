@@ -95,13 +95,13 @@ func detectHalfStepRounding(fset *token.FileSet, file *ast.File, data []byte, f 
 			return true
 		}
 		orig := sel.Sel.Name
-		isRoundCeilPair := ((orig == "Round" || orig == "RoundToEven") && mut == "Ceil") ||
-			(orig == "Ceil" && (mut == "Round" || mut == "RoundToEven"))
+		// RoundToEven diverges from Ceil at odd integer half-steps (e.g. 1 * 0.5 = 0.5 -> RoundToEven=0, Ceil=1).
+		isRoundCeilPair := (orig == "Round" && mut == "Ceil") || (orig == "Ceil" && mut == "Round")
 		if !isRoundCeilPair {
 			return false
 		}
 		if isHalfStepExpr(call.Args[0]) {
-			found = "half-step (* 0.5 or / 2) matches between Round and Ceil for integers"
+			found = "half-step (* 0.5 or / 2) matches between Round and Ceil for non-negative integers"
 		}
 		return false
 	})
@@ -146,7 +146,7 @@ func detectZeroClampOrDiffGuard(fset *token.FileSet, file *ast.File, data []byte
 			return false
 		}
 		ifStmt, ok := n.(*ast.IfStmt)
-		if !ok || ifStmt.Cond == nil {
+		if !ok || ifStmt.Cond == nil || ifStmt.Else != nil {
 			return true
 		}
 		cond, ok := ast.Unparen(ifStmt.Cond).(*ast.BinaryExpr)
@@ -182,10 +182,10 @@ func detectZeroClampOrDiffGuard(fset *token.FileSet, file *ast.File, data []byte
 				}
 			}
 		}
-		// Case 2: Zero-difference guard (`if a <= b { return 0 }; ... a - b ...`).
+		// Case 2: Zero-difference guard (`if a <= b { return 0 }; return a - b` or `d := a - b; return d`).
 		if isSingleReturnZero(ifStmt.Body) && !isZeroLit(cond.Y) {
 			if block := enclosingBlock(stack); block != nil {
-				if hasZeroDiffAfterIf(block, ifStmt, cond.X, cond.Y) && !hasNonZeroOffsetAfterIf(block, ifStmt, cond.X, cond.Y) {
+				if returnsZeroDiffAfterIf(block, ifStmt, cond.X, cond.Y) {
 					reason = "zero-difference guard returns 0 at equality where subsequent subtraction also yields 0"
 					return false
 				}
@@ -275,25 +275,36 @@ func returnsIdent(block *ast.BlockStmt, ifStmt *ast.IfStmt, x ast.Expr) bool {
 	return ok && len(ret.Results) == 1 && sameIdent(ret.Results[0], x)
 }
 
-func hasZeroDiffAfterIf(block *ast.BlockStmt, ifStmt *ast.IfStmt, a, b ast.Expr) bool {
-	after := stmtsAfterIf(block, ifStmt)
-	found := false
-	for _, st := range after {
-		ast.Inspect(st, func(n ast.Node) bool {
-			if found || n == nil {
-				return false
-			}
-			bin, ok := n.(*ast.BinaryExpr)
-			if ok && bin.Op == token.SUB {
-				if (sameIdent(bin.X, a) && sameIdent(bin.Y, b)) || (sameIdent(bin.X, b) && sameIdent(bin.Y, a)) {
-					found = true
-					return false
-				}
-			}
-			return true
-		})
+func isDiffExpr(expr, a, b ast.Expr) bool {
+	bin, ok := ast.Unparen(expr).(*ast.BinaryExpr)
+	if !ok || bin.Op != token.SUB {
+		return false
 	}
-	return found
+	return (sameIdent(bin.X, a) && sameIdent(bin.Y, b)) || (sameIdent(bin.X, b) && sameIdent(bin.Y, a))
+}
+
+// returnsZeroDiffAfterIf verifies that the fallthrough path immediately after ifStmt
+// directly returns (a - b) / (b - a), either as `return a - b` or `d := a - b; return d`,
+// ensuring that equality truly returns 0 (excluding offsets like `d + offset` or unrelated returns).
+func returnsZeroDiffAfterIf(block *ast.BlockStmt, ifStmt *ast.IfStmt, a, b ast.Expr) bool {
+	after := stmtsAfterIf(block, ifStmt)
+	if len(after) == 0 {
+		return false
+	}
+	if ret, ok := after[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+		return isDiffExpr(ret.Results[0], a, b)
+	}
+	if len(after) >= 2 {
+		assign, ok1 := after[0].(*ast.AssignStmt)
+		ret, ok2 := after[1].(*ast.ReturnStmt)
+		if ok1 && ok2 && (assign.Tok == token.DEFINE || assign.Tok == token.ASSIGN) &&
+			len(assign.Lhs) == 1 && len(assign.Rhs) == 1 && len(ret.Results) == 1 {
+			if isDiffExpr(assign.Rhs[0], a, b) && sameIdent(assign.Lhs[0], ret.Results[0]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hasNonZeroOffsetAfterIf guards against false positives such as:

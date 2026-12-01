@@ -917,8 +917,11 @@ func TestTargetBoundaryConditions(t *testing.T) {
 	if aliases.MatchesFinding("rounding-mode", "", "Floor", 10) {
 		t.Fatal("expected rounding-mode:math.Ceil NOT to match Floor")
 	}
-	if !aliases.MatchesFinding("affix-contains", "", "Contains", 10) {
-		t.Fatal("expected affix-contains:strings.Contains to match Contains")
+	if !aliases.MatchesFindingWithPkg("affix-contains", "", "Contains", "strings", 10) {
+		t.Fatal("expected affix-contains:strings.Contains to match strings.Contains")
+	}
+	if aliases.MatchesFindingWithPkg("affix-contains", "", "Contains", "bytes", 10) {
+		t.Fatal("expected affix-contains:strings.Contains NOT to match bytes.Contains")
 	}
 	if !aliases.MatchesFinding("boundary", "", "x >= 5000", 10) {
 		t.Fatal("expected boundary:x>=5000 to match x >= 5000")

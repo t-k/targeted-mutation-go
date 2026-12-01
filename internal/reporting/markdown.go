@@ -59,15 +59,15 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 
 	if report.Evaluation == "baseline-failed" && report.BaselineFailure != nil {
 		bf := report.BaselineFailure
-		fmt.Fprintf(&b, "**Status:** Baseline failed (`%s`)\n\n", mdInline(bf.Kind))
+		fmt.Fprintf(&b, "**Status:** Baseline failed (%s)\n\n", mdCode(bf.Kind))
 		if bf.Message != "" {
-			fmt.Fprintf(&b, "%s\n\n", mdInline(bf.Message))
+			fmt.Fprintf(&b, "%s\n\n", mdText(bf.Message))
 		}
 		if len(bf.Packages) > 0 {
 			b.WriteString("| Package | Status | Detail |\n")
 			b.WriteString("| --- | --- | --- |\n")
 			for _, pkg := range bf.Packages {
-				fmt.Fprintf(&b, "| `%s` | `%s` | %s |\n", mdCell(pkg.Package), mdCell(pkg.Status), mdCell(pkg.Detail))
+				fmt.Fprintf(&b, "| %s | %s | %s |\n", mdCellCode(pkg.Package), mdCellCode(pkg.Status), mdCellText(pkg.Detail))
 			}
 			b.WriteByte('\n')
 		}
@@ -96,9 +96,12 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 	}
 
 	var gaps []campaign.Finding
+	var others []campaign.Finding
 	for _, f := range report.Findings {
 		if IsGap(f.Status) {
 			gaps = append(gaps, f)
+		} else if f.Status != "non-viable" {
+			others = append(others, f)
 		}
 	}
 
@@ -126,54 +129,71 @@ func WriteMarkdown(w io.Writer, report campaign.Report) error {
 
 	if len(gaps) == 0 {
 		b.WriteString("No unsuppressed test gaps found.\n")
-		_, err := io.WriteString(w, b.String())
-		return err
+	} else {
+		b.WriteString("## Findings\n\n")
+		for _, f := range gaps {
+			label := strings.ToUpper(strings.ReplaceAll(f.Status, "-", " "))
+			fmt.Fprintf(&b, "### %s `%s:%d:%d`\n\n", mdInline(label), mdInline(f.File), f.Line, f.Column)
+			if f.Rule != "" {
+				fmt.Fprintf(&b, "- **Rule:** `%s`\n", mdInline(f.Rule))
+			}
+			if f.Expression != "" {
+				fmt.Fprintf(&b, "- **Expression:** `%s`\n", mdInline(f.Expression))
+			}
+			if f.Mutation != "" {
+				if f.Evidence != "" {
+					fmt.Fprintf(&b, "- **Mutation:** `%s` (%s)\n", mdInline(f.Mutation), mdText(f.Evidence))
+				} else {
+					fmt.Fprintf(&b, "- **Mutation:** `%s`\n", mdInline(f.Mutation))
+				}
+			}
+			if len(f.Interval) == 2 {
+				fmt.Fprintf(&b, "- **Observed-equivalent thresholds:** `%s..%s`\n", mdInline(f.Interval[0]), mdInline(f.Interval[1]))
+			}
+			if f.Witness != nil {
+				if f.Witness.Call != "" {
+					fmt.Fprintf(&b, "- **Witness:** `%s == %t` (mutant: `%t`)\n", mdInline(f.Witness.Call), f.Witness.Original, f.Witness.Mutant)
+				} else if f.Witness.Operand != "" {
+					fmt.Fprintf(&b, "- **Witness:** `%s = %s` (original: `%t`, mutant: `%t`)\n",
+						mdInline(f.Witness.Operand), mdInline(f.Witness.Input), f.Witness.Original, f.Witness.Mutant)
+				}
+			}
+			if f.SourceWitness != nil && f.SourceWitness.Call != "" {
+				fmt.Fprintf(&b, "- **Verified witness:** `%s` (original `%s`, mutant `%s`)\n",
+					mdInline(f.SourceWitness.Call), mdInline(f.SourceWitness.Original), mdInline(f.SourceWitness.Mutated))
+			}
+			if len(f.Tests) > 0 {
+				fmt.Fprintf(&b, "- **Tests:** `%s`\n", mdInline(strings.Join(f.Tests, ", ")))
+			}
+			if f.Detail != "" {
+				fmt.Fprintf(&b, "- **Detail:** %s\n", mdText(f.Detail))
+			}
+			if f.LikelyEquivalent != nil {
+				fmt.Fprintf(&b, "- **Likely equivalent:** %s\n", mdText(f.LikelyEquivalent.Reason))
+				if f.LikelyEquivalent.Counterexample != "" {
+					fmt.Fprintf(&b, "- **Counterexample:** %s\n", mdText(f.LikelyEquivalent.Counterexample))
+				}
+				fmt.Fprintf(&b, "- **Suppress:** `%s`\n", mdInline(f.LikelyEquivalent.IgnoreHint))
+			}
+			if f.ID != "" {
+				fmt.Fprintf(&b, "- **ID:** `%s`\n", mdInline(f.ID))
+			}
+			b.WriteByte('\n')
+		}
 	}
 
-	b.WriteString("## Findings\n\n")
-	for _, f := range gaps {
-		label := strings.ToUpper(strings.ReplaceAll(f.Status, "-", " "))
-		fmt.Fprintf(&b, "### %s `%s:%d:%d`\n\n", mdInline(label), mdInline(f.File), f.Line, f.Column)
-		if f.Rule != "" {
-			fmt.Fprintf(&b, "- **Rule:** `%s`\n", mdInline(f.Rule))
-		}
-		if f.Expression != "" {
-			fmt.Fprintf(&b, "- **Expression:** `%s`\n", mdInline(f.Expression))
-		}
-		if f.Mutation != "" {
-			if f.Evidence != "" {
-				fmt.Fprintf(&b, "- **Mutation:** `%s` (%s)\n", mdInline(f.Mutation), mdInline(f.Evidence))
-			} else {
-				fmt.Fprintf(&b, "- **Mutation:** `%s`\n", mdInline(f.Mutation))
+	if len(others) > 0 {
+		b.WriteString("\n## Other Findings\n\n")
+		b.WriteString("| Status | Location | Rule | Detail |\n")
+		b.WriteString("| --- | --- | --- | --- |\n")
+		for _, f := range others {
+			loc := fmt.Sprintf("%s:%d:%d", f.File, f.Line, f.Column)
+			detail := f.Detail
+			if detail == "" {
+				detail = f.Expression
 			}
-		}
-		if len(f.Interval) == 2 {
-			fmt.Fprintf(&b, "- **Observed-equivalent thresholds:** `%s..%s`\n", mdInline(f.Interval[0]), mdInline(f.Interval[1]))
-		}
-		if f.Witness != nil {
-			if f.Witness.Call != "" {
-				fmt.Fprintf(&b, "- **Witness:** `%s == %t` (mutant: `%t`)\n", mdInline(f.Witness.Call), f.Witness.Original, f.Witness.Mutant)
-			} else if f.Witness.Operand != "" {
-				fmt.Fprintf(&b, "- **Witness:** `%s = %s` (original: `%t`, mutant: `%t`)\n",
-					mdInline(f.Witness.Operand), mdInline(f.Witness.Input), f.Witness.Original, f.Witness.Mutant)
-			}
-		}
-		if f.SourceWitness != nil && f.SourceWitness.Call != "" {
-			fmt.Fprintf(&b, "- **Verified witness:** `%s` (original `%s`, mutant `%s`)\n",
-				mdInline(f.SourceWitness.Call), mdInline(f.SourceWitness.Original), mdInline(f.SourceWitness.Mutated))
-		}
-		if len(f.Tests) > 0 {
-			fmt.Fprintf(&b, "- **Tests:** `%s`\n", mdInline(strings.Join(f.Tests, ", ")))
-		}
-		if f.LikelyEquivalent != nil {
-			fmt.Fprintf(&b, "- **Likely equivalent:** %s\n", mdInline(f.LikelyEquivalent.Reason))
-			if f.LikelyEquivalent.Counterexample != "" {
-				fmt.Fprintf(&b, "- **Counterexample:** %s\n", mdInline(f.LikelyEquivalent.Counterexample))
-			}
-			fmt.Fprintf(&b, "- **Suppress:** `%s`\n", mdInline(f.LikelyEquivalent.IgnoreHint))
-		}
-		if f.ID != "" {
-			fmt.Fprintf(&b, "- **ID:** `%s`\n", mdInline(f.ID))
+			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
+				mdCellCode(f.Status), mdCellCode(loc), mdCellCode(f.Rule), mdCellText(detail))
 		}
 		b.WriteByte('\n')
 	}
@@ -193,4 +213,36 @@ func mdCell(s string) string {
 	s = mdInline(s)
 	s = strings.ReplaceAll(s, "|", "\\|")
 	return s
+}
+
+func mdCode(s string) string {
+	s = mdInline(s)
+	return "`" + s + "`"
+}
+
+func mdCellCode(s string) string {
+	return "`" + mdCell(s) + "`"
+}
+
+func mdText(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.TrimSpace(s)
+	replacer := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		"\\", "\\\\",
+		"`", "\\`",
+		"*", "\\*",
+		"_", "\\_",
+		"[", "\\[",
+		"]", "\\]",
+		"|", "\\|",
+	)
+	return replacer.Replace(s)
+}
+
+func mdCellText(s string) string {
+	return mdText(s)
 }

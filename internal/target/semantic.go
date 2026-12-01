@@ -67,7 +67,7 @@ func (e *sourceEdits) semanticCall(call *ast.CallExpr, ancestors []ast.Node) {
 					continue
 				}
 				if nonNegArg && ((name == "Floor" && alternative == "Trunc") || (name == "Trunc" && alternative == "Floor")) {
-					e.recordAutoSuppressed(callee.name.Pos(), "rounding-mode", "", alternative, "non-negative argument makes Floor and Trunc equivalent")
+					e.recordAutoSuppressed(callee.name.Pos(), "rounding-mode", "", alternative, "math", "non-negative argument makes Floor and Trunc equivalent")
 					continue
 				}
 				e.swapSemanticName(callee, alternative, "rounding-mode")
@@ -138,7 +138,9 @@ func (e *sourceEdits) canNameAlternative(callee semanticCallee, name string) boo
 
 func (e *sourceEdits) swapSemanticName(callee semanticCallee, name, rule string) {
 	if e.canNameAlternative(callee, name) {
-		e.replace(callee.name, rule, name)
+		if edit := e.replace(callee.name, rule, name); edit != nil && callee.function != nil && callee.function.Pkg() != nil {
+			edit.PkgQualifier = callee.function.Pkg().Name()
+		}
 	}
 }
 
@@ -361,6 +363,15 @@ func (e *sourceEdits) isNonNegativeExpr(expr ast.Expr, fn ast.Node, visited map[
 		return false
 	case *ast.CallExpr:
 		if len(n.Args) == 1 && info.Types[n.Fun].IsType() {
+			dstType := info.Types[n.Fun].Type
+			if dstType == nil {
+				return false
+			}
+			dstBasic, ok := dstType.Underlying().(*types.Basic)
+			if !ok || (dstBasic.Info()&types.IsFloat == 0 && dstBasic.Info()&types.IsUnsigned == 0) {
+				// Reject conversions to signed integers (e.g., int8(uint8(255)) == -1).
+				return false
+			}
 			return e.isNonNegativeExpr(n.Args[0], fn, visited)
 		}
 		switch fun := ast.Unparen(n.Fun).(type) {

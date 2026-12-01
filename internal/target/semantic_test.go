@@ -462,6 +462,10 @@ func SwitchShadowing(x float64, k int) float64 {
 func ParamValue(x float64) float64 {
 	return math.Floor(x)
 }
+
+func NarrowSignedCast(u uint8) float64 {
+	return math.Floor(float64(int8(u)) / 2)
+}
 `)
 	pkgs, err := Discover(context.Background(), dir, []string{"."}, "", nil, Discovery{Full: true})
 	if err != nil {
@@ -515,5 +519,9 @@ func ParamValue(x float64) float64 {
 	// Line 45: ParamValue -> Trunc MUST NOT be auto-suppressed.
 	if !hasEdit(45, "Trunc") || hasAuto(45, "Trunc") {
 		t.Fatalf("line 45 (ParamValue): expected Trunc kept")
+	}
+	// Line 49: NarrowSignedCast (int8(uint8(253)) == -3) -> Trunc MUST NOT be auto-suppressed.
+	if !hasEdit(49, "Trunc") || hasAuto(49, "Trunc") {
+		t.Fatalf("line 49 (NarrowSignedCast): expected Trunc kept")
 	}
 }

@@ -1641,7 +1641,7 @@ func (s *session) isIgnored(f Finding) bool {
 		return false
 	}
 	directive, ok := lines[f.Line]
-	return ok && directive.MatchesFinding(f.Rule, f.RuleCategory, f.Mutation, f.Column)
+	return ok && directive.MatchesFindingWithPkg(f.Rule, f.RuleCategory, f.Mutation, f.PkgQualifier, f.Column)
 }
 
 func (s *session) warnUnknownIgnoreRules() {
@@ -1722,7 +1722,8 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 				edit := &file.Edits[i]
 				finding := Finding{File: rel, Line: edit.Line, Column: edit.Column,
 					StartLine: edit.StartLine, EndLine: edit.EndLine,
-					Expression: edit.Before, Mutation: edit.After, Rule: edit.Kind, RuleCategory: edit.Category}
+					Expression: edit.Before, Mutation: edit.After, Rule: edit.Kind, RuleCategory: edit.Category,
+					PkgQualifier: edit.PkgQualifier}
 				s.identify(&finding)
 				if !s.enabled(finding) {
 					continue
@@ -1766,9 +1767,19 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 			if mutation == "" {
 				mutation = "restore previous Git hunk"
 			}
+			var detail string
+			if entry.AddedOnly {
+				if entry.Expression != "" {
+					detail = "added-only hunk: " + entry.Expression
+				} else {
+					detail = "added-only hunk (removing added lines)"
+				}
+			} else if entry.Expression != "" {
+				detail = "hunk snippet: " + entry.Expression
+			}
 			finding := Finding{File: rel, Line: entry.Line, Column: max(1, entry.Column),
 				StartLine: entry.Line, EndLine: max(entry.Line, entry.EndLine),
-				Expression: entry.Expression, Rule: "revert", Mutation: mutation}
+				Rule: "revert", Mutation: mutation, Detail: detail}
 			s.identify(&finding)
 			if s.enabled(finding) {
 				s.sources = append(s.sources, sourceJob{replacement: entry, finding: finding, pkgPath: pkg.Path})
@@ -3090,7 +3101,7 @@ func (s *session) recordIgnoreObservation(f Finding) {
 			s.availableOnLine[loc] = append(s.availableOnLine[loc], sel)
 		}
 	}
-	matchedAll, specs := directive.MatchedSpecs(f.Rule, f.RuleCategory, f.Mutation, f.Column)
+	matchedAll, specs := directive.MatchedSpecsWithPkg(f.Rule, f.RuleCategory, f.Mutation, f.PkgQualifier, f.Column)
 	if matchedAll {
 		if s.matchedIgnoreAll == nil {
 			s.matchedIgnoreAll = make(map[ignoreLocation]bool)
@@ -3121,17 +3132,39 @@ func (s *session) warnUnmatchedIgnores() {
 	groups := make(map[ignoreLocation]*commentGroup)
 	for file, lines := range s.ignored {
 		for line, d := range lines {
-			cLine := d.CommentLine
-			if cLine <= 0 {
-				cLine = line
+			entries := d.Entries
+			if len(entries) == 0 {
+				entries = []target.IgnoreEntry{{CommentLine: d.CommentLine, All: d.All, Rules: d.Rules}}
 			}
-			key := ignoreLocation{file: file, line: cLine}
-			g := groups[key]
-			if g == nil {
-				g = &commentGroup{file: file, commentLine: cLine, directive: d}
-				groups[key] = g
+			for _, ent := range entries {
+				cLine := ent.CommentLine
+				if cLine <= 0 {
+					cLine = line
+				}
+				key := ignoreLocation{file: file, line: cLine}
+				g := groups[key]
+				if g == nil {
+					g = &commentGroup{
+						file:        file,
+						commentLine: cLine,
+						directive:   target.IgnoreDirective{All: ent.All, Rules: ent.Rules, CommentLine: cLine},
+					}
+					groups[key] = g
+				} else {
+					g.directive.All = g.directive.All || ent.All
+					if len(ent.Rules) > 0 {
+						if g.directive.Rules == nil {
+							g.directive.Rules = make(map[string]bool, len(ent.Rules))
+						}
+						for r := range ent.Rules {
+							g.directive.Rules[r] = true
+						}
+					}
+				}
+				if !slices.Contains(g.targetLines, line) {
+					g.targetLines = append(g.targetLines, line)
+				}
 			}
-			g.targetLines = append(g.targetLines, line)
 		}
 	}
 	ordered := make([]*commentGroup, 0, len(groups))
@@ -3217,7 +3250,7 @@ func (s *session) warnUnmatchedIgnores() {
 			}
 			matchedAuto := false
 			for _, auto := range autoEdits {
-				if target.MatchesIgnoreSelector(spec, auto.Rule, auto.Category, auto.Mutation, auto.Column) {
+				if target.MatchesIgnoreSelectorWithPkg(spec, auto.Rule, auto.Category, auto.Mutation, auto.PkgQualifier, auto.Column) {
 					matchedAuto = true
 					break
 				}

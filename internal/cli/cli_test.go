@@ -881,4 +881,24 @@ func TestEmitTodosSafetyAndGeneration(t *testing.T) {
 	if _, err := emitTodosFile(linkPath, rep); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
 		t.Fatalf("expected overwrite refusal for dangling symlink, got %v", err)
 	}
+
+	// 5. Refuses non-_test.go filename so generated stubs cannot pollute production builds.
+	nonTestPath := filepath.Join(dir, "todo.go")
+	if _, err := emitTodosFile(nonTestPath, rep); err == nil || !strings.Contains(err.Error(), "must end with _test.go") {
+		t.Fatalf("expected _test.go filename enforcement, got %v", err)
+	}
+
+	// 6. Reserved Go keyword directory name (e.g. range/) falls back to valid package name.
+	kwDir := filepath.Join(dir, "range")
+	kwPath := filepath.Join(kwDir, "todos_test.go")
+	if n, err := emitTodosFile(kwPath, rep); err != nil || n != 1 {
+		t.Fatalf("expected valid generation in keyword dir, got (%d, %v)", n, err)
+	}
+	kwContent, err := os.ReadFile(kwPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(kwContent), "package tmt_todo_test") {
+		t.Fatalf("expected fallback package name tmt_todo_test, got:\n%s", kwContent)
+	}
 }

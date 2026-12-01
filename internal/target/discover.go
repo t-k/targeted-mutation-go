@@ -47,13 +47,22 @@ type Package struct {
 
 // AutoSuppressedEdit records a mutation automatically skipped as statically equivalent.
 type AutoSuppressedEdit struct {
-	File     string
-	Line     int
-	Column   int
-	Rule     string
-	Category string
-	Mutation string
-	Reason   string
+	File         string
+	Line         int
+	Column       int
+	Rule         string
+	Category     string
+	Mutation     string
+	PkgQualifier string
+	Reason       string
+}
+
+// IgnoreEntry preserves the origin comment line and selectors of a single tmt:ignore
+// comment even when multiple consecutive comments target the same code line.
+type IgnoreEntry struct {
+	CommentLine int
+	All         bool
+	Rules       map[string]bool
 }
 
 type File struct {
@@ -72,6 +81,7 @@ type IgnoreDirective struct {
 	Rules       map[string]bool
 	Reason      string
 	CommentLine int
+	Entries     []IgnoreEntry
 }
 
 // Matches reports whether this directive suppresses a finding with the given rule and optional category.
@@ -81,20 +91,25 @@ func (d IgnoreDirective) Matches(rule, category string) bool {
 
 // MatchesFinding reports whether this directive suppresses a finding with the given
 // rule, optional category, mutation text, and 1-based column.
-// Supported bracket selectors:
-//   - rule (e.g. boundary)
-//   - rule:category or rule:mutation (e.g. string-literal:messages, condition-constant:true, source-operator:==)
-//   - natural aliases such as rounding-mode:math.Ceil or whitespace-normalized Go expressions (x>=5000)
-//   - rule@col (e.g. boolean-operand@15)
-//   - rule@col:qualifier (e.g. condition-constant@15:true)
-//   - @col or @col:qualifier
 func (d IgnoreDirective) MatchesFinding(rule, category, mutation string, column int) bool {
-	matchedAll, specs := d.MatchedSpecs(rule, category, mutation, column)
+	return d.MatchesFindingWithPkg(rule, category, mutation, "", column)
+}
+
+// MatchesFindingWithPkg reports whether this directive suppresses a finding with the given
+// rule, optional category, mutation text, optional package qualifier (e.g. "math", "strings"),
+// and 1-based column.
+func (d IgnoreDirective) MatchesFindingWithPkg(rule, category, mutation, pkgQualifier string, column int) bool {
+	matchedAll, specs := d.MatchedSpecsWithPkg(rule, category, mutation, pkgQualifier, column)
 	return matchedAll || len(specs) > 0
 }
 
 // MatchedSpecs returns whether d.All matched and all specific bracket selectors that matched.
 func (d IgnoreDirective) MatchedSpecs(rule, category, mutation string, column int) (bool, []string) {
+	return d.MatchedSpecsWithPkg(rule, category, mutation, "", column)
+}
+
+// MatchedSpecsWithPkg returns whether d.All matched and all specific bracket selectors that matched.
+func (d IgnoreDirective) MatchedSpecsWithPkg(rule, category, mutation, pkgQualifier string, column int) (bool, []string) {
 	if d.All {
 		return true, nil
 	}
@@ -103,7 +118,7 @@ func (d IgnoreDirective) MatchedSpecs(rule, category, mutation string, column in
 	}
 	var matched []string
 	for spec := range d.Rules {
-		if MatchesIgnoreSelector(spec, rule, category, mutation, column) {
+		if MatchesIgnoreSelectorWithPkg(spec, rule, category, mutation, pkgQualifier, column) {
 			matched = append(matched, spec)
 		}
 	}
@@ -112,6 +127,12 @@ func (d IgnoreDirective) MatchedSpecs(rule, category, mutation string, column in
 
 // MatchesIgnoreSelector reports whether a single selector inside tmt:ignore[...] matches a finding.
 func MatchesIgnoreSelector(spec, rule, category, mutation string, column int) bool {
+	return MatchesIgnoreSelectorWithPkg(spec, rule, category, mutation, "", column)
+}
+
+// MatchesIgnoreSelectorWithPkg reports whether a single selector matches a finding,
+// enforcing package-name agreement when the qualifier uses pkg.Ident form.
+func MatchesIgnoreSelectorWithPkg(spec, rule, category, mutation, pkgQualifier string, column int) bool {
 	selRule, selCol, selQual, ok := ParseIgnoreSelector(spec)
 	if !ok {
 		return false
@@ -130,23 +151,28 @@ func MatchesIgnoreSelector(spec, rule, category, mutation string, column int) bo
 	}
 	if selQual != "" {
 		trimmedMut := strings.TrimSpace(mutation)
-		if category != selQual && trimmedMut != selQual && !matchesMutationAlias(trimmedMut, selQual) {
+		if category != selQual && trimmedMut != selQual && !matchesMutationAlias(rule, trimmedMut, pkgQualifier, selQual) {
 			return false
 		}
 	}
 	return true
 }
 
-func matchesMutationAlias(mutation, qualifier string) bool {
+func matchesMutationAlias(rule, mutation, pkgQualifier, qualifier string) bool {
 	if mutation == "" || qualifier == "" {
 		return false
 	}
 	// Package-qualified function alias: e.g. math.Ceil -> Ceil, strings.Contains -> Contains.
+	// Require exact package qualifier agreement so strings.Contains does not match bytes.Contains.
 	if dot := strings.LastIndexByte(qualifier, '.'); dot > 0 && dot < len(qualifier)-1 {
 		pkgPart := qualifier[:dot]
 		identPart := qualifier[dot+1:]
 		if isSimpleIdent(pkgPart) && isSimpleIdent(identPart) && identPart == mutation {
-			return true
+			if pkgQualifier != "" {
+				return pkgPart == pkgQualifier
+			}
+			// rounding-mode is exclusively from package math.
+			return rule == "rounding-mode" && pkgPart == "math"
 		}
 	}
 	// Token-exact Go expression match (tolerates whitespace differences without crossing operator boundaries).
@@ -313,6 +339,7 @@ type Edit struct {
 	Start, End          int
 	Before, After, Kind string
 	Category            string
+	PkgQualifier        string
 	MissingReturn       bool
 	Site                *Site
 	Operator            analysis.Operator
@@ -2023,9 +2050,24 @@ func parseIgnoreCommentText(text string) (IgnoreDirective, bool) {
 }
 
 func mergeIgnoreDirective(ignored map[int]IgnoreDirective, line int, incoming IgnoreDirective) {
+	entry := IgnoreEntry{
+		CommentLine: incoming.CommentLine,
+		All:         incoming.All,
+	}
+	if len(incoming.Rules) != 0 {
+		entry.Rules = make(map[string]bool, len(incoming.Rules))
+		for r := range incoming.Rules {
+			entry.Rules[r] = true
+		}
+	}
 	existing, ok := ignored[line]
 	if !ok {
-		cloned := IgnoreDirective{All: incoming.All, Reason: incoming.Reason, CommentLine: incoming.CommentLine}
+		cloned := IgnoreDirective{
+			All:         incoming.All,
+			Reason:      incoming.Reason,
+			CommentLine: incoming.CommentLine,
+			Entries:     []IgnoreEntry{entry},
+		}
 		if len(incoming.Rules) != 0 {
 			cloned.Rules = make(map[string]bool, len(incoming.Rules))
 			for r := range incoming.Rules {
@@ -2042,6 +2084,7 @@ func mergeIgnoreDirective(ignored map[int]IgnoreDirective, line int, incoming Ig
 	if existing.CommentLine == 0 {
 		existing.CommentLine = incoming.CommentLine
 	}
+	existing.Entries = append(existing.Entries, entry)
 	if len(incoming.Rules) != 0 {
 		if existing.Rules == nil {
 			existing.Rules = make(map[string]bool, len(incoming.Rules))

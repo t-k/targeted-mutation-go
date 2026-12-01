@@ -41,6 +41,7 @@ type Replacement struct {
 	Column      int
 	Expression  string
 	Description string
+	AddedOnly   bool
 	Data        []byte
 	Synthetic   bool
 }

@@ -212,7 +212,7 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 				continue
 			}
 			if e.isBoundEquivalent(n, replacement) {
-				e.recordAutoSuppressed(n.OpPos, "source-operator", "", replacement.String(), "equivalent at type bound")
+				e.recordAutoSuppressed(n.OpPos, "source-operator", "", replacement.String(), "", "equivalent at type bound")
 				continue
 			}
 			other := operator(replacement)
@@ -317,19 +317,20 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 	}
 }
 
-func (e *sourceEdits) recordAutoSuppressed(pos token.Pos, rule, category, mutation, reason string) {
+func (e *sourceEdits) recordAutoSuppressed(pos token.Pos, rule, category, mutation, pkgQualifier, reason string) {
 	if !pos.IsValid() || e.positions == nil {
 		return
 	}
 	p := e.positions.PositionFor(pos, false)
 	e.file.AutoSuppressed = append(e.file.AutoSuppressed, AutoSuppressedEdit{
-		File:     e.file.Path,
-		Line:     p.Line,
-		Column:   p.Column,
-		Rule:     rule,
-		Category: category,
-		Mutation: mutation,
-		Reason:   reason,
+		File:         e.file.Path,
+		Line:         p.Line,
+		Column:       p.Column,
+		Rule:         rule,
+		Category:     category,
+		Mutation:     mutation,
+		PkgQualifier: pkgQualifier,
+		Reason:       reason,
 	})
 }
 

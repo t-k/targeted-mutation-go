@@ -20,6 +20,9 @@ import (
 // unsuppressed gap. When there are 0 gaps, it skips creating the file and returns (0, nil).
 // It refuses to overwrite any existing file, directory, or symlink.
 func emitTodosFile(path string, report campaign.Report) (int, error) {
+	if !strings.HasSuffix(path, "_test.go") {
+		return 0, fmt.Errorf("--emit-todos path %q must end with _test.go", path)
+	}
 	var gaps []campaign.Finding
 	for _, f := range report.Findings {
 		if reporting.IsGap(f.Status) {
@@ -36,9 +39,6 @@ func emitTodosFile(path string, report campaign.Report) (int, error) {
 	}
 
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return 0, fmt.Errorf("create directory for %q: %w", path, err)
-	}
 	pkgName := inferTestPackageName(dir)
 
 	var buf bytes.Buffer
@@ -67,9 +67,12 @@ func emitTodosFile(path string, report campaign.Report) (int, error) {
 
 	formatted, err := format.Source(buf.Bytes())
 	if err != nil {
-		formatted = buf.Bytes()
+		return 0, fmt.Errorf("format generated --emit-todos file %q: %w", path, err)
 	}
 
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return 0, fmt.Errorf("create directory for %q: %w", path, err)
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return 0, fmt.Errorf("create --emit-todos file %q: %w", path, err)
@@ -110,11 +113,11 @@ func inferTestPackageName(dir string) string {
 			return prodPkg
 		}
 	}
-	base := sanitizeGoIdent(filepath.Base(dir))
-	if base == "" || !unicode.IsLetter(rune(base[0])) {
+	base := strings.ToLower(sanitizeGoIdent(filepath.Base(dir)))
+	if base == "" || !unicode.IsLetter(rune(base[0])) || token.Lookup(base) != token.IDENT {
 		return "tmt_todo_test"
 	}
-	return strings.ToLower(base)
+	return base
 }
 
 func sanitizeGoIdent(s string) string {

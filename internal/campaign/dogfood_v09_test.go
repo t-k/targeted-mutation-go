@@ -35,6 +35,12 @@ func UnusedEmptyLine(x int) int {
 	// tmt:ignore[boundary] no boundary on next line
 	return x
 }
+
+func StackedIgnores(x int) bool {
+	// tmt:ignore[boundary] ignore boundary
+	// tmt:ignore[negation] ignore negation
+	return x >= 5
+}
 `)
 	fixture(t, dir, "lib_test.go", `package igwarn
 
@@ -49,6 +55,9 @@ func TestAll(t *testing.T) {
 	}
 	if UnusedEmptyLine(3) != 3 {
 		t.Fatal("UnusedEmptyLine")
+	}
+	if !StackedIgnores(5) || StackedIgnores(4) {
+		t.Fatal("StackedIgnores")
 	}
 }
 `)
@@ -72,6 +81,9 @@ func TestAll(t *testing.T) {
 	if !strings.Contains(w, "unused tmt:ignore[boundary] at lib.go:14 matched no mutation") {
 		t.Fatalf("expected unused warning on line 14, got:\n%s", w)
 	}
+	if strings.Contains(w, "unused tmt:ignore[negation]") {
+		t.Fatalf("stacked consecutive ignore comment must not be reported unused, got:\n%s", w)
+	}
 }
 
 func TestLikelyEquivalentAnnotations(t *testing.T) {
@@ -85,6 +97,10 @@ func HalfRound(x float64) float64 {
 	return math.Round(x * 0.5)
 }
 
+func HalfRoundToEven(x float64) float64 {
+	return math.RoundToEven(x * 0.5)
+}
+
 func ZeroDiff(days, grace int) int {
 	if days <= grace {
 		return 0
@@ -92,12 +108,19 @@ func ZeroDiff(days, grace int) int {
 	return days - grace
 }
 
-func NonZeroOffset(days, grace int) int {
+func UnusedDiffReturnsOne(days, grace int) int {
 	if days <= grace {
 		return 0
 	}
-	d := days - grace
-	return d + 1
+	_ = days - grace
+	return 1
+}
+
+func VarOffsetDiff(days, grace, extra int) int {
+	if days <= grace {
+		return 0
+	}
+	return days - grace + extra
 }
 
 func ZeroClamp(x int) int {
@@ -115,11 +138,17 @@ func TestAll(t *testing.T) {
 	if HalfRound(3) != 2 {
 		t.Fatal("HalfRound")
 	}
+	if HalfRoundToEven(2) != 1 {
+		t.Fatal("HalfRoundToEven")
+	}
 	if ZeroDiff(1, 5) != 0 || ZeroDiff(10, 5) != 5 {
 		t.Fatal("ZeroDiff")
 	}
-	if NonZeroOffset(1, 5) != 0 || NonZeroOffset(10, 5) != 6 {
-		t.Fatal("NonZeroOffset")
+	if UnusedDiffReturnsOne(1, 5) != 0 || UnusedDiffReturnsOne(10, 5) != 1 {
+		t.Fatal("UnusedDiffReturnsOne")
+	}
+	if VarOffsetDiff(1, 5, 2) != 0 || VarOffsetDiff(10, 5, 2) != 7 {
+		t.Fatal("VarOffsetDiff")
 	}
 	if ZeroClamp(-3) != 0 || ZeroClamp(4) != 4 {
 		t.Fatal("ZeroClamp")
@@ -148,15 +177,18 @@ func TestAll(t *testing.T) {
 			foundHalf = true
 		}
 		if f.Line == 10 && f.LikelyEquivalent != nil {
+			t.Fatalf("RoundToEven must NOT be annotated as LikelyEquivalent: %+v", f)
+		}
+		if f.Line == 14 && f.LikelyEquivalent != nil {
 			if !strings.Contains(f.LikelyEquivalent.IgnoreHint, "@") {
 				t.Fatalf("expected @col in ignore hint, got %+v", f.LikelyEquivalent)
 			}
 			foundZeroDiff = true
 		}
-		if f.Line == 17 && f.LikelyEquivalent != nil {
-			t.Fatalf("NonZeroOffset (d + 1) must NOT be annotated as LikelyEquivalent: %+v", f)
+		if (f.Line == 21 || f.Line == 29) && f.LikelyEquivalent != nil {
+			t.Fatalf("UnusedDiffReturnsOne / VarOffsetDiff must NOT be annotated as LikelyEquivalent: %+v", f)
 		}
-		if f.Line == 25 && f.LikelyEquivalent != nil {
+		if f.Line == 36 && f.LikelyEquivalent != nil {
 			foundZeroClamp = true
 		}
 	}
@@ -220,11 +252,11 @@ func Extra(x int) int {
 	for _, f := range report.Findings {
 		if f.Rule == "revert" && f.Status == "untested-change" {
 			found = true
-			if f.Mutation != "remove added lines" {
-				t.Fatalf("expected added-only mutation 'remove added lines', got %q", f.Mutation)
+			if f.Mutation != "restore previous Git hunk" || f.Expression != "" {
+				t.Fatalf("expected revert Mutation/Expression preserved for ID compat, got mutation=%q expr=%q", f.Mutation, f.Expression)
 			}
-			if !strings.Contains(f.Expression, "func Extra") {
-				t.Fatalf("expected snippet in Expression, got %q", f.Expression)
+			if !strings.Contains(f.Detail, "added-only hunk:") || !strings.Contains(f.Detail, "func Extra") {
+				t.Fatalf("expected added-only snippet in Detail, got %q", f.Detail)
 			}
 		}
 	}

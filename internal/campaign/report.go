@@ -112,6 +112,7 @@ type Finding struct {
 	Mutation         string            `json:"mutation,omitempty"`
 	Rule             string            `json:"rule,omitempty"`
 	RuleCategory     string            `json:"rule_category,omitempty"`
+	PkgQualifier     string            `json:"-"`
 	Detail           string            `json:"detail,omitempty"`
 	Packages         []string          `json:"packages,omitempty"`
 	Tests            []string          `json:"tests,omitempty"`
