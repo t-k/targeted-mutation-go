@@ -95,7 +95,12 @@ func gitScope(ctx context.Context, dir, revision string, undo bool) (target.Scop
 			data = append(data, bytes.Join(previous[oldOffset:oldOffset+oldCount], nil)...)
 			data = append(data, bytes.Join(current[newOffset+newCount:], nil)...)
 			dir := filepath.Dir(path)
-			reverts[dir] = append(reverts[dir], target.Replacement{Path: path, Data: data, Line: line, EndLine: max(line, newStart+newCount-1)})
+			desc := "restore previous Git hunk"
+			if oldCount == 0 {
+				desc = "remove added lines"
+			}
+			expr := firstSnippetLine(current[newOffset : newOffset+newCount])
+			reverts[dir] = append(reverts[dir], target.Replacement{Path: path, Data: data, Line: line, EndLine: max(line, newStart+newCount-1), Expression: expr, Description: desc})
 			reverts[dir] = append(reverts[dir], subHunkReverts(parsed, data, offsets[newOffset], offsets[newOffset+newCount])...)
 		}
 	}
@@ -123,6 +128,20 @@ func sourceLines(data []byte) [][]byte {
 		return lines[:len(lines)-1]
 	}
 	return lines
+}
+
+func firstSnippetLine(lines [][]byte) string {
+	for _, raw := range lines {
+		s := strings.TrimSpace(string(raw))
+		if s == "" || strings.HasPrefix(s, "//") {
+			continue
+		}
+		if len(s) > 80 {
+			return s[:77] + "..."
+		}
+		return s
+	}
+	return ""
 }
 
 func isGoSource(path string) bool {

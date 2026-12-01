@@ -1,0 +1,334 @@
+package campaign
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"strings"
+
+	"github.com/t-k/targeted-mutation-go/internal/target"
+)
+
+// annotateLikelyEquivalent attaches a LikelyEquivalent advisory (with a copy-pasteable
+// @col-scoped tmt:ignore hint) to surviving gaps matching known near-equivalent patterns
+// without silently auto-suppressing them.
+func annotateLikelyEquivalent(packages []target.Package, rel func(string) string, findings []Finding) {
+	if len(findings) == 0 {
+		return
+	}
+	type parsedFile struct {
+		fset *token.FileSet
+		ast  *ast.File
+		data []byte
+	}
+	files := make(map[string]*parsedFile)
+	for _, pkg := range packages {
+		for _, f := range pkg.Files {
+			if len(f.Data) == 0 {
+				continue
+			}
+			key := rel(f.Path)
+			if _, exists := files[key]; exists {
+				continue
+			}
+			fset := token.NewFileSet()
+			tree, err := parser.ParseFile(fset, f.Path, f.Data, parser.SkipObjectResolution)
+			if err != nil {
+				continue
+			}
+			files[key] = &parsedFile{fset: fset, ast: tree, data: f.Data}
+		}
+	}
+	for i := range findings {
+		f := &findings[i]
+		if !isGapStatus(f.Status) || f.LikelyEquivalent != nil {
+			continue
+		}
+		pf := files[f.File]
+		if pf == nil {
+			continue
+		}
+		reason, counterexample := detectLikelyEquivalent(pf.fset, pf.ast, pf.data, *f)
+		if reason == "" {
+			continue
+		}
+		sel := target.FormatIgnoreSelector(f.Rule, f.Column, f.Mutation)
+		f.LikelyEquivalent = &LikelyEquivalent{
+			Reason:         reason,
+			Counterexample: counterexample,
+			IgnoreHint:     fmt.Sprintf("// tmt:ignore[%s] %s", sel, reason),
+		}
+	}
+}
+
+func detectLikelyEquivalent(fset *token.FileSet, file *ast.File, data []byte, f Finding) (reason, counterexample string) {
+	switch f.Rule {
+	case "rounding-mode":
+		return detectHalfStepRounding(fset, file, data, f)
+	case "boundary", "source-operator":
+		if r, ce := detectZeroClampOrDiffGuard(fset, file, data, f); r != "" {
+			return r, ce
+		}
+	}
+	return "", ""
+}
+
+// detectHalfStepRounding detects math.Round / math.RoundToEven <-> math.Ceil on x * 0.5 or x / 2.
+func detectHalfStepRounding(fset *token.FileSet, file *ast.File, data []byte, f Finding) (string, string) {
+	mut := strings.TrimSpace(f.Mutation)
+	var found string
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found != "" || n == nil {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			return true
+		}
+		sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pos := fset.PositionFor(sel.Sel.Pos(), false)
+		if pos.Line != f.Line || (f.Column > 0 && pos.Column != f.Column) {
+			return true
+		}
+		orig := sel.Sel.Name
+		isRoundCeilPair := ((orig == "Round" || orig == "RoundToEven") && mut == "Ceil") ||
+			(orig == "Ceil" && (mut == "Round" || mut == "RoundToEven"))
+		if !isRoundCeilPair {
+			return false
+		}
+		if isHalfStepExpr(call.Args[0]) {
+			found = "half-step (* 0.5 or / 2) matches between Round and Ceil for integers"
+		}
+		return false
+	})
+	if found != "" {
+		return found, "e.g. 2.25 * 0.5 = 1.125 (Round=1, Ceil=2) or negative values"
+	}
+	return "", ""
+}
+
+func isHalfStepExpr(expr ast.Expr) bool {
+	bin, ok := ast.Unparen(expr).(*ast.BinaryExpr)
+	if !ok {
+		return false
+	}
+	switch bin.Op {
+	case token.MUL:
+		return isLiteralFloat(bin.X, "0.5") || isLiteralFloat(bin.Y, "0.5")
+	case token.QUO:
+		return isLiteralFloat(bin.Y, "2") || isLiteralFloat(bin.Y, "2.0")
+	}
+	return false
+}
+
+func isLiteralFloat(expr ast.Expr, want string) bool {
+	lit, ok := ast.Unparen(expr).(*ast.BasicLit)
+	if !ok || (lit.Kind != token.FLOAT && lit.Kind != token.INT) {
+		return false
+	}
+	return lit.Value == want
+}
+
+// detectZeroClampOrDiffGuard detects:
+// 1) Zero-clamp guard: `if x <= 0 { return 0 }` (or `x < 0` / `x = 0`) where <= vs < agrees at x == 0.
+// 2) Zero-difference guard: `if a <= b { return 0 }` followed by `a - b` without a non-zero offset.
+func detectZeroClampOrDiffGuard(fset *token.FileSet, file *ast.File, data []byte, f Finding) (string, string) {
+	if !isStrictLooseBoundarySwap(f) {
+		return "", ""
+	}
+	var reason string
+	ast.PreorderStack(file, nil, func(n ast.Node, stack []ast.Node) bool {
+		if reason != "" {
+			return false
+		}
+		ifStmt, ok := n.(*ast.IfStmt)
+		if !ok || ifStmt.Cond == nil {
+			return true
+		}
+		cond, ok := ast.Unparen(ifStmt.Cond).(*ast.BinaryExpr)
+		if !ok {
+			return true
+		}
+		pos := fset.PositionFor(cond.OpPos, false)
+		if pos.Line != f.Line {
+			return true
+		}
+		if f.Column > 0 && pos.Column != f.Column {
+			return true
+		}
+		if cond.Op != token.LEQ && cond.Op != token.LSS && cond.Op != token.GEQ && cond.Op != token.GTR {
+			return true
+		}
+		// Check if body returns 0 or clamps LHS to 0.
+		clampsZero := isSingleReturnZero(ifStmt.Body) || isSingleAssignZero(ifStmt.Body, cond.X)
+		if !clampsZero {
+			return true
+		}
+		// Case 1: Zero clamp (`if x <= 0 { return 0 }` or `if x < 0 { x = 0 }`).
+		if isZeroLit(cond.Y) {
+			if isSingleAssignZero(ifStmt.Body, cond.X) {
+				reason = "zero-clamp guard yields 0 at equality under both < and <="
+				return false
+			}
+			// For `if x <= 0 { return 0 }`, check if subsequent code in enclosing block returns x directly or uses x without non-zero offset.
+			if block := enclosingBlock(stack); block != nil && !hasNonZeroOffsetAfterIf(block, ifStmt, cond.X, nil) {
+				if returnsIdent(block, ifStmt, cond.X) {
+					reason = "zero-clamp guard returns 0 at equality where fallthrough also returns 0"
+					return false
+				}
+			}
+		}
+		// Case 2: Zero-difference guard (`if a <= b { return 0 }; ... a - b ...`).
+		if isSingleReturnZero(ifStmt.Body) && !isZeroLit(cond.Y) {
+			if block := enclosingBlock(stack); block != nil {
+				if hasZeroDiffAfterIf(block, ifStmt, cond.X, cond.Y) && !hasNonZeroOffsetAfterIf(block, ifStmt, cond.X, cond.Y) {
+					reason = "zero-difference guard returns 0 at equality where subsequent subtraction also yields 0"
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return reason, ""
+}
+
+func isStrictLooseBoundarySwap(f Finding) bool {
+	expr := strings.TrimSpace(f.Expression)
+	mut := strings.TrimSpace(f.Mutation)
+	if f.Rule == "source-operator" {
+		return (expr == "<=" && mut == "<") || (expr == "<" && mut == "<=") ||
+			(expr == ">=" && mut == ">") || (expr == ">" && mut == ">=")
+	}
+	if f.Rule == "boundary" {
+		return (strings.Contains(expr, "<=") && strings.Contains(mut, "<") && !strings.Contains(mut, "<=")) ||
+			(strings.Contains(expr, "<") && !strings.Contains(expr, "<=") && strings.Contains(mut, "<=")) ||
+			(strings.Contains(expr, ">=") && strings.Contains(mut, ">") && !strings.Contains(mut, ">=")) ||
+			(strings.Contains(expr, ">") && !strings.Contains(expr, ">=") && strings.Contains(mut, ">="))
+	}
+	return false
+}
+
+func isZeroLit(expr ast.Expr) bool {
+	lit, ok := ast.Unparen(expr).(*ast.BasicLit)
+	if !ok {
+		return false
+	}
+	return (lit.Kind == token.INT && lit.Value == "0") || (lit.Kind == token.FLOAT && (lit.Value == "0.0" || lit.Value == "0."))
+}
+
+func isSingleReturnZero(body *ast.BlockStmt) bool {
+	if body == nil || len(body.List) != 1 {
+		return false
+	}
+	ret, ok := body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return false
+	}
+	return isZeroLit(ret.Results[0])
+}
+
+func isSingleAssignZero(body *ast.BlockStmt, lhs ast.Expr) bool {
+	if body == nil || len(body.List) != 1 {
+		return false
+	}
+	assign, ok := body.List[0].(*ast.AssignStmt)
+	if !ok || assign.Tok != token.ASSIGN || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+		return false
+	}
+	return sameIdent(assign.Lhs[0], lhs) && isZeroLit(assign.Rhs[0])
+}
+
+func sameIdent(a, b ast.Expr) bool {
+	ia, okA := ast.Unparen(a).(*ast.Ident)
+	ib, okB := ast.Unparen(b).(*ast.Ident)
+	return okA && okB && ia.Name == ib.Name
+}
+
+func enclosingBlock(stack []ast.Node) *ast.BlockStmt {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if b, ok := stack[i].(*ast.BlockStmt); ok {
+			return b
+		}
+	}
+	return nil
+}
+
+func stmtsAfterIf(block *ast.BlockStmt, ifStmt *ast.IfStmt) []ast.Stmt {
+	for i, st := range block.List {
+		if st == ifStmt && i+1 < len(block.List) {
+			return block.List[i+1:]
+		}
+	}
+	return nil
+}
+
+func returnsIdent(block *ast.BlockStmt, ifStmt *ast.IfStmt, x ast.Expr) bool {
+	after := stmtsAfterIf(block, ifStmt)
+	if len(after) == 0 {
+		return false
+	}
+	ret, ok := after[0].(*ast.ReturnStmt)
+	return ok && len(ret.Results) == 1 && sameIdent(ret.Results[0], x)
+}
+
+func hasZeroDiffAfterIf(block *ast.BlockStmt, ifStmt *ast.IfStmt, a, b ast.Expr) bool {
+	after := stmtsAfterIf(block, ifStmt)
+	found := false
+	for _, st := range after {
+		ast.Inspect(st, func(n ast.Node) bool {
+			if found || n == nil {
+				return false
+			}
+			bin, ok := n.(*ast.BinaryExpr)
+			if ok && bin.Op == token.SUB {
+				if (sameIdent(bin.X, a) && sameIdent(bin.Y, b)) || (sameIdent(bin.X, b) && sameIdent(bin.Y, a)) {
+					found = true
+					return false
+				}
+			}
+			return true
+		})
+	}
+	return found
+}
+
+// hasNonZeroOffsetAfterIf guards against false positives such as:
+// `if a <= b { return 0 }; d := a - b; return d + 1` where equality yields 1 != 0.
+func hasNonZeroOffsetAfterIf(block *ast.BlockStmt, ifStmt *ast.IfStmt, a, b ast.Expr) bool {
+	after := stmtsAfterIf(block, ifStmt)
+	hasOffset := false
+	for _, st := range after {
+		ast.Inspect(st, func(n ast.Node) bool {
+			if hasOffset || n == nil {
+				return false
+			}
+			bin, ok := n.(*ast.BinaryExpr)
+			if !ok || (bin.Op != token.ADD && bin.Op != token.SUB) {
+				return true
+			}
+			// Ignore the primary (a - b) / (b - a) subtraction itself.
+			if b != nil && bin.Op == token.SUB &&
+				((sameIdent(bin.X, a) && sameIdent(bin.Y, b)) || (sameIdent(bin.X, b) && sameIdent(bin.Y, a))) {
+				return true
+			}
+			if isNonZeroNumericLit(bin.X) || isNonZeroNumericLit(bin.Y) {
+				hasOffset = true
+				return false
+			}
+			return true
+		})
+	}
+	return hasOffset
+}
+
+func isNonZeroNumericLit(expr ast.Expr) bool {
+	lit, ok := ast.Unparen(expr).(*ast.BasicLit)
+	if !ok || (lit.Kind != token.INT && lit.Kind != token.FLOAT) {
+		return false
+	}
+	return !isZeroLit(expr)
+}

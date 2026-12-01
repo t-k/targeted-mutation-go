@@ -106,6 +106,12 @@ type ignoreLocation struct {
 	line int
 }
 
+type ignoreSpecKey struct {
+	file string
+	line int
+	spec string
+}
+
 const defaultBaselineTimeout = 2 * time.Minute
 
 type session struct {
@@ -123,7 +129,12 @@ type session struct {
 	replacements         []target.Replacement
 	anchors              map[string][]sourceAnchor
 	ignored              map[string]map[int]target.IgnoreDirective
+	autoSuppressed       map[ignoreLocation][]target.AutoSuppressedEdit
+	matchedIgnoreAll     map[ignoreLocation]bool
+	matchedIgnoreSpecs   map[ignoreSpecKey]bool
+	availableOnLine      map[ignoreLocation][]string
 	killedIgnored        map[ignoreLocation]int
+	ignoreScope          target.Scope
 	idRoot               string
 	excludedFileCount    int
 	shard                shardSelection
@@ -333,7 +344,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Jobs > 1 {
 		workerProcs = max(1, runtime.GOMAXPROCS(0)/cfg.Jobs)
 	}
-	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, abnormalHookMu: &sync.Mutex{}}
+	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope}
 	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
 	if testPackages != nil {
 		s.testPackages = testPackages
@@ -528,6 +539,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				f := Finding{Status: "unreached", File: s.rel(site.File), Line: site.Line, Column: site.Column,
 					StartLine: site.StartLine, EndLine: site.EndLine, Expression: site.Expression}
 				s.identify(&f)
+				s.recordIgnoreObservation(f)
 				if s.enabled(f) && !s.isIgnored(f) {
 					report.Unreached++
 					if s.cfg.ShowUnreached {
@@ -828,8 +840,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		return report, nil
 	}
 	slices.SortStableFunc(report.Findings, compareFindings)
+	annotateLikelyEquivalent(s.packages, s.rel, report.Findings)
 	s.applyKillGraceStats(&report)
 	s.warnKilledIgnored()
+	s.warnUnmatchedIgnores()
 	report.Reconcile()
 	if s.cfg.RequireReached {
 		if len(probeJobs)+len(s.sources) == 0 && report.Unreached == 0 {
@@ -1687,6 +1701,7 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 	var replacements []target.Replacement
 	s.anchors = make(map[string][]sourceAnchor)
 	s.ignored = make(map[string]map[int]target.IgnoreDirective)
+	s.autoSuppressed = make(map[ignoreLocation][]target.AutoSuppressedEdit)
 	for _, pkg := range s.packages {
 		hasSites := false
 		for _, file := range pkg.Files {
@@ -1698,6 +1713,10 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 			s.anchors[rel] = sourceAnchors(file.Data, file.Owners)
 			if len(file.Ignored) != 0 {
 				s.ignored[rel] = file.Ignored
+			}
+			for _, auto := range file.AutoSuppressed {
+				loc := ignoreLocation{file: rel, line: auto.Line}
+				s.autoSuppressed[loc] = append(s.autoSuppressed[loc], auto)
 			}
 			for i := range file.Edits {
 				edit := &file.Edits[i]
@@ -1749,7 +1768,7 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 			}
 			finding := Finding{File: rel, Line: entry.Line, Column: max(1, entry.Column),
 				StartLine: entry.Line, EndLine: max(entry.Line, entry.EndLine),
-				Rule: "revert", Mutation: mutation}
+				Expression: entry.Expression, Rule: "revert", Mutation: mutation}
 			s.identify(&finding)
 			if s.enabled(finding) {
 				s.sources = append(s.sources, sourceJob{replacement: entry, finding: finding, pkgPath: pkg.Path})
@@ -2817,6 +2836,7 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 			f := Finding{Status: "unreached", File: s.rel(site.File), Line: site.Line, Column: site.Column,
 				StartLine: site.StartLine, EndLine: site.EndLine, Expression: site.Expression}
 			s.identify(&f)
+			s.recordIgnoreObservation(f)
 			if s.enabled(f) && !s.isIgnored(f) {
 				report.Unreached++
 				if s.cfg.ShowUnreached {
@@ -3031,6 +3051,7 @@ func (s *session) recordFinding(r *Report, f Finding, timedOutKilled bool) {
 	if f.Status == "" {
 		return
 	}
+	s.recordIgnoreObservation(f)
 	if isGapStatus(f.Status) && s.isIgnored(f) {
 		r.Suppressed++
 		return
@@ -3045,6 +3066,184 @@ func (s *session) recordFinding(r *Report, f Finding, timedOutKilled bool) {
 		r.TimedOut++
 	}
 	r.add(f, s.cfg.KilledFindings)
+}
+
+func (s *session) recordIgnoreObservation(f Finding) {
+	if len(s.ignored) == 0 || f.File == "" || f.Line <= 0 {
+		return
+	}
+	lines := s.ignored[f.File]
+	if len(lines) == 0 {
+		return
+	}
+	directive, ok := lines[f.Line]
+	if !ok {
+		return
+	}
+	loc := ignoreLocation{file: f.File, line: f.Line}
+	if f.Status != "non-viable" && f.Rule != "" {
+		sel := target.FormatIgnoreSelector(f.Rule, f.Column, f.Mutation)
+		if s.availableOnLine == nil {
+			s.availableOnLine = make(map[ignoreLocation][]string)
+		}
+		if !slices.Contains(s.availableOnLine[loc], sel) {
+			s.availableOnLine[loc] = append(s.availableOnLine[loc], sel)
+		}
+	}
+	matchedAll, specs := directive.MatchedSpecs(f.Rule, f.RuleCategory, f.Mutation, f.Column)
+	if matchedAll {
+		if s.matchedIgnoreAll == nil {
+			s.matchedIgnoreAll = make(map[ignoreLocation]bool)
+		}
+		s.matchedIgnoreAll[loc] = true
+	}
+	if len(specs) > 0 {
+		if s.matchedIgnoreSpecs == nil {
+			s.matchedIgnoreSpecs = make(map[ignoreSpecKey]bool)
+		}
+		for _, spec := range specs {
+			s.matchedIgnoreSpecs[ignoreSpecKey{file: f.File, line: f.Line, spec: spec}] = true
+		}
+	}
+}
+
+func (s *session) warnUnmatchedIgnores() {
+	if s.cfg.Warn == nil || len(s.ignored) == 0 || s.cfg.Shard != "" {
+		return
+	}
+	validRules := append(slices.Clone(knownRules), "unreached")
+	type commentGroup struct {
+		file        string
+		commentLine int
+		targetLines []int
+		directive   target.IgnoreDirective
+	}
+	groups := make(map[ignoreLocation]*commentGroup)
+	for file, lines := range s.ignored {
+		for line, d := range lines {
+			cLine := d.CommentLine
+			if cLine <= 0 {
+				cLine = line
+			}
+			key := ignoreLocation{file: file, line: cLine}
+			g := groups[key]
+			if g == nil {
+				g = &commentGroup{file: file, commentLine: cLine, directive: d}
+				groups[key] = g
+			}
+			g.targetLines = append(g.targetLines, line)
+		}
+	}
+	ordered := make([]*commentGroup, 0, len(groups))
+	for _, g := range groups {
+		slices.Sort(g.targetLines)
+		ordered = append(ordered, g)
+	}
+	slices.SortFunc(ordered, func(a, b *commentGroup) int {
+		if c := strings.Compare(a.file, b.file); c != 0 {
+			return c
+		}
+		return a.commentLine - b.commentLine
+	})
+	for _, g := range ordered {
+		// Skip directives completely outside the active scope (--lines / --since).
+		if s.ignoreScope != nil {
+			absPath := filepath.Join(s.cfg.Dir, filepath.FromSlash(g.file))
+			inScope := false
+			for _, ln := range g.targetLines {
+				if s.ignoreScope.Contains(absPath, ln, ln) {
+					inScope = true
+					break
+				}
+			}
+			if !inScope {
+				continue
+			}
+		}
+		// Collect available non-auto-suppressed selectors and auto-suppressed edits across target lines.
+		var available []string
+		var autoEdits []target.AutoSuppressedEdit
+		for _, ln := range g.targetLines {
+			loc := ignoreLocation{file: g.file, line: ln}
+			for _, sel := range s.availableOnLine[loc] {
+				if !slices.Contains(available, sel) {
+					available = append(available, sel)
+				}
+			}
+			autoEdits = append(autoEdits, s.autoSuppressed[loc]...)
+		}
+		slices.Sort(available)
+		if g.directive.All {
+			matched := false
+			for _, ln := range g.targetLines {
+				if s.matchedIgnoreAll[ignoreLocation{file: g.file, line: ln}] {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+			if len(autoEdits) > 0 {
+				fmt.Fprintf(s.cfg.Warn, "warning: redundant tmt:ignore at %s:%d; already auto-suppressed as equivalent (safe to remove)\n",
+					g.file, g.commentLine)
+			} else {
+				s.emitUnusedIgnoreWarning(g.file, g.commentLine, g.targetLines[len(g.targetLines)-1], "", available)
+			}
+			continue
+		}
+		specs := make([]string, 0, len(g.directive.Rules))
+		for spec := range g.directive.Rules {
+			specs = append(specs, spec)
+		}
+		slices.Sort(specs)
+		for _, spec := range specs {
+			rule, _, _, ok := target.ParseIgnoreSelector(spec)
+			if !ok || (rule != "" && !slices.Contains(validRules, rule)) {
+				continue // Already warned by warnUnknownIgnoreRules.
+			}
+			if rule != "" && slices.Contains(s.cfg.ExcludeRules, rule) {
+				continue // Rule was explicitly excluded via --exclude-rule.
+			}
+			matched := false
+			for _, ln := range g.targetLines {
+				if s.matchedIgnoreSpecs[ignoreSpecKey{file: g.file, line: ln, spec: spec}] {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+			matchedAuto := false
+			for _, auto := range autoEdits {
+				if target.MatchesIgnoreSelector(spec, auto.Rule, auto.Category, auto.Mutation, auto.Column) {
+					matchedAuto = true
+					break
+				}
+			}
+			if matchedAuto {
+				fmt.Fprintf(s.cfg.Warn, "warning: redundant tmt:ignore[%s] at %s:%d; already auto-suppressed as equivalent (safe to remove)\n",
+					spec, g.file, g.commentLine)
+			} else {
+				s.emitUnusedIgnoreWarning(g.file, g.commentLine, g.targetLines[len(g.targetLines)-1], spec, available)
+			}
+		}
+	}
+}
+
+func (s *session) emitUnusedIgnoreWarning(file string, commentLine, targetLine int, spec string, available []string) {
+	label := "tmt:ignore"
+	if spec != "" {
+		label = "tmt:ignore[" + spec + "]"
+	}
+	if len(available) > 0 {
+		fmt.Fprintf(s.cfg.Warn, "warning: unused %s at %s:%d matched no mutation; available on line %d: %s\n",
+			label, file, commentLine, targetLine, strings.Join(available, ", "))
+	} else {
+		fmt.Fprintf(s.cfg.Warn, "warning: unused %s at %s:%d matched no mutation\n",
+			label, file, commentLine)
+	}
 }
 
 func (s *session) warnKilledIgnored() {

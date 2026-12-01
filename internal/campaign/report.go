@@ -99,25 +99,34 @@ func isGapStatus(status string) bool {
 }
 
 type Finding struct {
-	ID            string         `json:"id,omitempty"`
-	LegacyID      string         `json:"-"`
-	Status        string         `json:"status"`
-	Evidence      string         `json:"evidence,omitempty"`
-	File          string         `json:"file"`
-	Line          int            `json:"line"`
-	Column        int            `json:"column"`
-	StartLine     int            `json:"-"`
-	EndLine       int            `json:"-"`
-	Expression    string         `json:"expression,omitempty"`
-	Mutation      string         `json:"mutation,omitempty"`
-	Rule          string         `json:"rule,omitempty"`
-	RuleCategory  string         `json:"rule_category,omitempty"`
-	Detail        string         `json:"detail,omitempty"`
-	Packages      []string       `json:"packages,omitempty"`
-	Tests         []string       `json:"tests,omitempty"`
-	Interval      []string       `json:"threshold_interval,omitempty"`
-	Witness       *Witness       `json:"witness,omitempty"`
-	SourceWitness *SourceWitness `json:"source_witness,omitempty"`
+	ID               string            `json:"id,omitempty"`
+	LegacyID         string            `json:"-"`
+	Status           string            `json:"status"`
+	Evidence         string            `json:"evidence,omitempty"`
+	File             string            `json:"file"`
+	Line             int               `json:"line"`
+	Column           int               `json:"column"`
+	StartLine        int               `json:"-"`
+	EndLine          int               `json:"-"`
+	Expression       string            `json:"expression,omitempty"`
+	Mutation         string            `json:"mutation,omitempty"`
+	Rule             string            `json:"rule,omitempty"`
+	RuleCategory     string            `json:"rule_category,omitempty"`
+	Detail           string            `json:"detail,omitempty"`
+	Packages         []string          `json:"packages,omitempty"`
+	Tests            []string          `json:"tests,omitempty"`
+	Interval         []string          `json:"threshold_interval,omitempty"`
+	Witness          *Witness          `json:"witness,omitempty"`
+	SourceWitness    *SourceWitness    `json:"source_witness,omitempty"`
+	LikelyEquivalent *LikelyEquivalent `json:"likely_equivalent,omitempty"`
+}
+
+// LikelyEquivalent annotates a surviving gap that matches a common near-equivalent
+// pattern with a rationale, optional counterexample, and a copy-pasteable ignore comment.
+type LikelyEquivalent struct {
+	Reason         string `json:"reason"`
+	Counterexample string `json:"counterexample,omitempty"`
+	IgnoreHint     string `json:"ignore_hint"`
 }
 
 func (f Finding) spanLines() (int, int) {

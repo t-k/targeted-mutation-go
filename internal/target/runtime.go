@@ -39,6 +39,7 @@ type Replacement struct {
 	Line        int
 	EndLine     int
 	Column      int
+	Expression  string
 	Description string
 	Data        []byte
 	Synthetic   bool
