@@ -1567,35 +1567,54 @@ func annotateDiscoverError(ctx context.Context, dir string, patterns []string, e
 	if err == nil {
 		return nil
 	}
-	if hint := absolutePatternDirHint(patterns); hint != "" {
+	if annotated := annotateWorkspaceDiscoverError(ctx, dir, env, err); annotated != err {
+		return annotated
+	}
+	if hint := absolutePatternDirHint(patterns, err); hint != "" {
 		return fmt.Errorf("%w\n%s", err, hint)
 	}
-	return annotateWorkspaceDiscoverError(ctx, dir, env, err)
+	return err
 }
 
-func absolutePatternDirHint(patterns []string) string {
-	for _, pattern := range patterns {
-		if !filepath.IsAbs(pattern) {
-			continue
+func absolutePatternDirHint(patterns []string, err error) string {
+	if len(patterns) != 1 || err == nil {
+		return ""
+	}
+	pattern := patterns[0]
+	if !filepath.IsAbs(pattern) {
+		return ""
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "outside main module") &&
+		!strings.Contains(msg, "does not contain main module") &&
+		!strings.Contains(msg, "no Go packages match") &&
+		!strings.Contains(msg, "cannot find package") &&
+		!strings.Contains(msg, "malformed module path") &&
+		!strings.Contains(msg, "is not in std") &&
+		!strings.Contains(msg, "outside the main module") {
+		return ""
+	}
+	recursive := false
+	candidate := pattern
+	if trimmed, ok := strings.CutSuffix(pattern, string(filepath.Separator)+"..."); ok {
+		candidate = trimmed
+		recursive = true
+	} else if trimmed, ok := strings.CutSuffix(pattern, "/..."); ok {
+		candidate = trimmed
+		recursive = true
+	}
+	if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {
+		pkgPattern := "."
+		if recursive {
+			pkgPattern = "./..."
 		}
-		recursive := false
-		candidate := pattern
-		if trimmed, ok := strings.CutSuffix(pattern, string(filepath.Separator)+"..."); ok {
-			candidate = trimmed
-			recursive = true
-		} else if trimmed, ok := strings.CutSuffix(pattern, "/..."); ok {
-			candidate = trimmed
-			recursive = true
-		}
-		if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {
-			pkgPattern := "."
-			if recursive {
-				pkgPattern = "./..."
-			}
-			return fmt.Sprintf("hint: package patterns are resolved relative to --dir; did you mean --dir %q %s?", candidate, pkgPattern)
-		}
+		return fmt.Sprintf("hint: package patterns are resolved relative to --dir; did you mean --dir %s %s?", shellSingleQuote(candidate), pkgPattern)
 	}
 	return ""
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func annotateWorkspaceDiscoverError(ctx context.Context, dir string, env goEnvironment, err error) error {
@@ -2960,23 +2979,25 @@ func (s *session) describe(job probeJob, seen analysis.Summary) Finding {
 		case site.Domain != nil && c.Witness != nil:
 			w := *c.Witness
 			rawInput := rankString(*site.Domain, w)
-			input := formatSiteRank(site, w)
-			f.Witness = &Witness{Input: input, Operand: site.Left,
+			f.Witness = &Witness{Input: rawInput, DisplayInput: durationRankString(site, w), Operand: site.Left,
 				Original: analysis.Evaluate(site.Op, w, site.Domain.Pivot), Mutant: analysis.Evaluate(c.Op, w, c.Pivot)}
 			f.Witness.Call = witnessCall(site, rawInput)
 			if lo, hi, ok := analysis.ThresholdInterval(site.Op, *site.Domain, seen); ok {
-				f.Interval = []string{formatSiteRank(site, lo), formatSiteRank(site, hi)}
+				f.Interval = []string{rankString(*site.Domain, lo), rankString(*site.Domain, hi)}
+				if dLo, dHi := durationRankString(site, lo), durationRankString(site, hi); dLo != "" && dHi != "" {
+					f.DisplayInterval = []string{dLo, dHi}
+				}
 			}
 		}
 	}
 	return f
 }
 
-func formatSiteRank(site *target.Site, rank uint64) string {
+func durationRankString(site *target.Site, rank uint64) string {
 	if site != nil && site.Duration && site.Domain != nil && site.Domain.Signed {
 		return time.Duration(analysis.UnrankSigned(rank)).String()
 	}
-	return rankString(*site.Domain, rank)
+	return ""
 }
 
 func rankString(d analysis.Domain, rank uint64) string {

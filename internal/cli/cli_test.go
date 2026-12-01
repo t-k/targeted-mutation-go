@@ -1250,8 +1250,8 @@ func TestCLIAbsolutePathPatternHint(t *testing.T) {
 		t.Fatalf("expected valid in-module absolute pattern to succeed, got code=%d stderr=%q stdout=%q", code, errOut.String(), out.String())
 	}
 
-	// 2. Out-of-module absolute directory passed without --dir fails with a quoted --dir hint preserving scope.
-	spaceParent := filepath.Join(t.TempDir(), "my project")
+	// 2. Out-of-module absolute directory (with space, $, and single quote) fails with POSIX shell-quoted --dir hint.
+	spaceParent := filepath.Join(t.TempDir(), "my $HOME's project")
 	if err := os.MkdirAll(spaceParent, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1261,14 +1261,15 @@ func TestCLIAbsolutePathPatternHint(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(spaceParent, "a.go"), []byte("package outside\nfunc Positive(n int) bool { return n > 0 }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	quotedParent := "'" + strings.ReplaceAll(spaceParent, "'", `'\''`) + "'"
 	out.Reset()
 	errOut.Reset()
 	code = Execute(context.Background(), []string{"analyze", "--list", "--dir", repoDir, spaceParent}, &out, &errOut)
 	if code != 1 {
 		t.Fatalf("expected exit 1 for out-of-module absolute dir pattern, got %d", code)
 	}
-	if !strings.Contains(errOut.String(), `did you mean --dir "`+spaceParent+`" .?`) {
-		t.Fatalf("expected quoted --dir hint with '.' scope, got stderr=%q", errOut.String())
+	if !strings.Contains(errOut.String(), "did you mean --dir "+quotedParent+" .?") {
+		t.Fatalf("expected POSIX single-quoted --dir hint with '.' scope, got stderr=%q", errOut.String())
 	}
 
 	// 3. Recursive /... suffix preserves ./... scope in the hint.
@@ -1278,7 +1279,77 @@ func TestCLIAbsolutePathPatternHint(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("expected exit 1 for out-of-module recursive absolute pattern, got %d", code)
 	}
-	if !strings.Contains(errOut.String(), `did you mean --dir "`+spaceParent+`" ./...`) {
-		t.Fatalf("expected quoted --dir hint with './...' scope, got stderr=%q", errOut.String())
+	if !strings.Contains(errOut.String(), "did you mean --dir "+quotedParent+" ./...?") {
+		t.Fatalf("expected POSIX single-quoted --dir hint with './...' scope, got stderr=%q", errOut.String())
+	}
+
+	// 4. Multi-pattern failure with one valid absolute pattern does NOT emit a misleading single-dir hint.
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--list", "--dir", repoDir, pkgDir, "./nonexistent"}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for mixed valid+invalid patterns, got %d", code)
+	}
+	if strings.Contains(errOut.String(), "did you mean --dir") {
+		t.Fatalf("multi-pattern failure must NOT suggest narrowing to a single --dir: stderr=%q", errOut.String())
+	}
+}
+
+func TestCLIDurationDisplayVsJSONSchema(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.org/durcli\n\ngo 1.26.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dur.go"), []byte("package durcli\nimport \"time\"\nfunc Norm(d time.Duration) time.Duration {\n\tif d <= 0 {\n\t\td = 30 * time.Second\n\t}\n\treturn d\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dur_test.go"), []byte("package durcli\nimport (\n\t\"testing\"\n\t\"time\"\n)\nfunc TestNorm(t *testing.T) {\n\tif Norm(0) != 30*time.Second || Norm(5*time.Second) != 5*time.Second {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Text output renders human-readable duration units (1ns, 0s..4.999999999s).
+	var out, errOut bytes.Buffer
+	code := Execute(context.Background(), []string{"analyze", "--dir", dir, "."}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("expected exit 2, got %d stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "d = 1ns") || !strings.Contains(out.String(), "0s..4.999999999s") {
+		t.Fatalf("expected duration units in text output, got:\n%s", out.String())
+	}
+
+	// Markdown output renders human-readable duration units.
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--format", "markdown", "."}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for markdown, got %d stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "d = 1ns") || !strings.Contains(out.String(), "0s..4.999999999s") {
+		t.Fatalf("expected duration units in markdown output, got:\n%s", out.String())
+	}
+
+	// JSON output preserves base-10 integer strings in schema 1 fields while exposing display fields.
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--format", "json", "."}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for json, got %d stderr=%q", code, errOut.String())
+	}
+	var rep campaign.Report
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Witness == nil {
+		t.Fatalf("unexpected findings: %+v", rep.Findings)
+	}
+	f := rep.Findings[0]
+	if f.Witness.Input != "1" || f.Witness.DisplayInput != "1ns" {
+		t.Fatalf("expected JSON witness input=1 display_input=1ns, got %+v", f.Witness)
+	}
+	if len(f.Interval) != 2 || f.Interval[0] != "0" || f.Interval[1] != "4999999999" {
+		t.Fatalf("expected JSON threshold_interval base-10 strings, got %v", f.Interval)
+	}
+	if len(f.DisplayInterval) != 2 || f.DisplayInterval[0] != "0s" || f.DisplayInterval[1] != "4.999999999s" {
+		t.Fatalf("expected JSON display_interval duration strings, got %v", f.DisplayInterval)
 	}
 }

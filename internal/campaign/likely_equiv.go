@@ -119,11 +119,17 @@ func detectDurationDefaultFallback(site *target.Site, f Finding) (string, string
 	if site == nil || !site.DurationDefaultFallback || f.Status != "input-gap" || f.Witness == nil {
 		return "", ""
 	}
-	if f.Witness.Input != "1ns" && f.Witness.Input != "-1ns" {
+	var label string
+	switch f.Witness.Input {
+	case "1":
+		label = "1ns"
+	case "-1":
+		label = "-1ns"
+	default:
 		return "", ""
 	}
-	return fmt.Sprintf("time.Duration default fallback guard requires %s to distinguish from 0s", f.Witness.Input),
-		fmt.Sprintf("pass %s directly or test the duration normalizer in isolation", f.Witness.Input)
+	return fmt.Sprintf("time.Duration default fallback guard requires %s to distinguish from 0s", label),
+		fmt.Sprintf("pass %s directly or test the duration normalizer in isolation", label)
 }
 
 // detectHTTP1xxStatusCode detects net/http.Client response StatusCode comparisons whose

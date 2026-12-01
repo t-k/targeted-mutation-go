@@ -494,14 +494,22 @@ func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix st
 		}
 	}
 	if len(finding.Interval) == 2 {
-		fmt.Fprintf(text, "  observed-equivalent thresholds: %s..%s\n", SanitizeInline(finding.Interval[0]), SanitizeInline(finding.Interval[1]))
+		lo, hi := finding.Interval[0], finding.Interval[1]
+		if len(finding.DisplayInterval) == 2 {
+			lo, hi = finding.DisplayInterval[0], finding.DisplayInterval[1]
+		}
+		fmt.Fprintf(text, "  observed-equivalent thresholds: %s..%s\n", SanitizeInline(lo), SanitizeInline(hi))
 	}
 	if includeWitness {
 		if witness := finding.Witness; witness != nil {
 			if witness.Call != "" {
 				fmt.Fprintf(text, "  add a check for %s == %t (mutant: %t)", SanitizeInline(witness.Call), witness.Original, witness.Mutant)
 			} else {
-				fmt.Fprintf(text, "  distinguishing operand: %s = %s (original: %t, mutant: %t)", SanitizeInline(witness.Operand), SanitizeInline(witness.Input), witness.Original, witness.Mutant)
+				input := witness.Input
+				if witness.DisplayInput != "" {
+					input = witness.DisplayInput
+				}
+				fmt.Fprintf(text, "  distinguishing operand: %s = %s (original: %t, mutant: %t)", SanitizeInline(witness.Operand), SanitizeInline(input), witness.Original, witness.Mutant)
 			}
 			if witness.Verified {
 				text.WriteString(" [verified]")

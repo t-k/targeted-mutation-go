@@ -208,8 +208,7 @@ func observedWitness(job probeJob, seen analysis.Summary) *Witness {
 		mutant := analysis.Evaluate(candidate.Op, point.value, candidate.Pivot)
 		if original != mutant && site.Domain.Possible(point.value) {
 			rawInput := rankString(*site.Domain, point.value)
-			input := formatSiteRank(site, point.value)
-			return &Witness{Input: input, Operand: site.Left, Original: original, Mutant: mutant, Call: witnessCall(site, rawInput)}
+			return &Witness{Input: rawInput, DisplayInput: durationRankString(site, point.value), Operand: site.Left, Original: original, Mutant: mutant, Call: witnessCall(site, rawInput)}
 		}
 	}
 	return nil

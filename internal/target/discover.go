@@ -1550,6 +1550,10 @@ func isHTTPClientStatusCode(variable ast.Expr, fn *ast.FuncDecl, info *types.Inf
 		switch s := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range s.Lhs {
+				if isFieldOfVar(lhs, v, info) {
+					nonClientAssign = true
+					return false
+				}
 				lhsID, ok := ast.Unparen(lhs).(*ast.Ident)
 				if !ok {
 					continue
@@ -1574,6 +1578,29 @@ func isHTTPClientStatusCode(variable ast.Expr, fn *ast.FuncDecl, info *types.Inf
 					return false
 				}
 			}
+			for _, rhs := range s.Rhs {
+				if isVarIdent(rhs, v, info) {
+					nonClientAssign = true
+					return false
+				}
+			}
+		case *ast.IncDecStmt:
+			if isFieldOfVar(s.X, v, info) {
+				nonClientAssign = true
+				return false
+			}
+		case *ast.UnaryExpr:
+			if s.Op == token.AND && (isVarIdent(s.X, v, info) || isFieldOfVar(s.X, v, info)) {
+				nonClientAssign = true
+				return false
+			}
+		case *ast.CallExpr:
+			for _, arg := range s.Args {
+				if isVarIdent(arg, v, info) {
+					nonClientAssign = true
+					return false
+				}
+			}
 		case *ast.ValueSpec:
 			for i, name := range s.Names {
 				if info.Defs[name] != v {
@@ -1586,10 +1613,29 @@ func isHTTPClientStatusCode(variable ast.Expr, fn *ast.FuncDecl, info *types.Inf
 					return false
 				}
 			}
+			for _, val := range s.Values {
+				if isVarIdent(val, v, info) {
+					nonClientAssign = true
+					return false
+				}
+			}
 		}
 		return true
 	})
 	return foundClientAssign && !nonClientAssign
+}
+
+func isVarIdent(expr ast.Expr, v *types.Var, info *types.Info) bool {
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	return ok && info.Uses[id] == v
+}
+
+func isFieldOfVar(expr ast.Expr, v *types.Var, info *types.Info) bool {
+	sel, ok := ast.Unparen(expr).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	return isVarIdent(sel.X, v, info)
 }
 
 func isFuncParamOrResult(v *types.Var, fn *ast.FuncDecl, info *types.Info) bool {

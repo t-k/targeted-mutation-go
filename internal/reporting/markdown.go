@@ -173,7 +173,11 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 				}
 			}
 			if len(f.Interval) == 2 {
-				fmt.Fprintf(&b, "- **Observed-equivalent thresholds:** %s\n", mdCode(f.Interval[0]+".."+f.Interval[1]))
+				lo, hi := f.Interval[0], f.Interval[1]
+				if len(f.DisplayInterval) == 2 {
+					lo, hi = f.DisplayInterval[0], f.DisplayInterval[1]
+				}
+				fmt.Fprintf(&b, "- **Observed-equivalent thresholds:** %s\n", mdCode(lo+".."+hi))
 			}
 			if f.Witness != nil {
 				if f.Witness.Call != "" {
@@ -181,8 +185,12 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 						mdCode(fmt.Sprintf("%s == %t", f.Witness.Call, f.Witness.Original)),
 						mdCode(fmt.Sprintf("%t", f.Witness.Mutant)))
 				} else if f.Witness.Operand != "" {
+					input := f.Witness.Input
+					if f.Witness.DisplayInput != "" {
+						input = f.Witness.DisplayInput
+					}
 					fmt.Fprintf(&b, "- **Witness:** %s (original: %s, mutant: %s)\n",
-						mdCode(fmt.Sprintf("%s = %s", f.Witness.Operand, f.Witness.Input)),
+						mdCode(fmt.Sprintf("%s = %s", f.Witness.Operand, input)),
 						mdCode(fmt.Sprintf("%t", f.Witness.Original)),
 						mdCode(fmt.Sprintf("%t", f.Witness.Mutant)))
 				}

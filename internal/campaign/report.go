@@ -123,6 +123,7 @@ type Finding struct {
 	Packages         []string          `json:"packages,omitempty"`
 	Tests            []string          `json:"tests,omitempty"`
 	Interval         []string          `json:"threshold_interval,omitempty"`
+	DisplayInterval  []string          `json:"display_interval,omitempty"`
 	Witness          *Witness          `json:"witness,omitempty"`
 	SourceWitness    *SourceWitness    `json:"source_witness,omitempty"`
 	LikelyEquivalent *LikelyEquivalent `json:"likely_equivalent,omitempty"`
@@ -148,11 +149,12 @@ func (f Finding) spanLines() (int, int) {
 }
 
 type Witness struct {
-	Input    string `json:"input"`
-	Operand  string `json:"operand"`
-	Original bool   `json:"original"`
-	Mutant   bool   `json:"mutant"`
-	Call     string `json:"call,omitempty"`
-	Code     string `json:"code,omitempty"`
-	Verified bool   `json:"verified"`
+	Input        string `json:"input"`
+	DisplayInput string `json:"display_input,omitempty"`
+	Operand      string `json:"operand"`
+	Original     bool   `json:"original"`
+	Mutant       bool   `json:"mutant"`
+	Call         string `json:"call,omitempty"`
+	Code         string `json:"code,omitempty"`
+	Verified     bool   `json:"verified"`
 }

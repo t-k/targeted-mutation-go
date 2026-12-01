@@ -145,39 +145,42 @@ func TestDur(t *testing.T) {
 		seen[f.Line] = true
 		switch f.Line {
 		case 14: // IsDefaultTimeout: d <= 0 -> d <= 1
-			if f.Witness == nil || f.Witness.Input != "1ns" || f.Witness.Call != "IsDefaultTimeout(1)" || !f.Witness.Verified {
+			if f.Witness == nil || f.Witness.Input != "1" || f.Witness.DisplayInput != "1ns" || f.Witness.Call != "IsDefaultTimeout(1)" || !f.Witness.Verified {
 				t.Errorf("line 14 unexpected witness: %+v (detail=%q)", f.Witness, f.Detail)
 			}
-			if len(f.Interval) != 2 || f.Interval[0] != "0s" || f.Interval[1] != "4.999999999s" {
-				t.Errorf("line 14 unexpected interval: %v", f.Interval)
+			if len(f.Interval) != 2 || f.Interval[0] != "0" || f.Interval[1] != "4999999999" {
+				t.Errorf("line 14 unexpected base-10 interval: %v", f.Interval)
+			}
+			if len(f.DisplayInterval) != 2 || f.DisplayInterval[0] != "0s" || f.DisplayInterval[1] != "4.999999999s" {
+				t.Errorf("line 14 unexpected display interval: %v", f.DisplayInterval)
 			}
 			if f.LikelyEquivalent != nil {
 				t.Errorf("line 14 direct boolean return must NOT be LikelyEquivalent: %+v", f.LikelyEquivalent)
 			}
 		case 18, 25: // NormalizeTimeout (named zero & positive const) & NormalizeAlias (type alias)
-			if f.Witness == nil || f.Witness.Input != "1ns" {
-				t.Errorf("line %d expected 1ns witness, got %+v", f.Line, f.Witness)
+			if f.Witness == nil || f.Witness.Input != "1" || f.Witness.DisplayInput != "1ns" {
+				t.Errorf("line %d expected input=1 display=1ns witness, got %+v", f.Line, f.Witness)
 			}
 			if f.LikelyEquivalent == nil || !strings.Contains(f.LikelyEquivalent.IgnoreHint, "@") {
 				t.Errorf("line %d expected LikelyEquivalent, got %+v", f.Line, f.LikelyEquivalent)
 			}
 		case 32: // NormalizeCustom (defined type CustomDur, NOT time.Duration)
-			if f.Witness == nil || f.Witness.Input != "1" {
-				t.Errorf("line 32 expected plain integer witness=1, got %+v", f.Witness)
+			if f.Witness == nil || f.Witness.Input != "1" || f.Witness.DisplayInput != "" {
+				t.Errorf("line 32 expected plain integer witness=1 without DisplayInput, got %+v", f.Witness)
 			}
 			if f.LikelyEquivalent != nil {
 				t.Errorf("line 32 defined CustomDur must NOT be LikelyEquivalent: %+v", f.LikelyEquivalent)
 			}
 		case 39, 46, 53, 62: // AbsDuration (-d), OffsetDuration (d+1s), ComputeDuration (call), ZeroExprDuration (0*s)
-			if f.Witness == nil || f.Witness.Input != "1ns" {
-				t.Errorf("line %d expected 1ns witness, got %+v", f.Line, f.Witness)
+			if f.Witness == nil || f.Witness.Input != "1" || f.Witness.DisplayInput != "1ns" {
+				t.Errorf("line %d expected input=1 display=1ns witness, got %+v", f.Line, f.Witness)
 			}
 			if f.LikelyEquivalent != nil {
 				t.Errorf("line %d non-constant or zero RHS must NOT be LikelyEquivalent: %+v", f.Line, f.LikelyEquivalent)
 			}
 		case 69: // GuardStrictNegative: if d < 0 { d = 10 * time.Second }
-			if f.Witness == nil || f.Witness.Input != "-1ns" {
-				t.Errorf("line 69 expected -1ns witness, got %+v", f.Witness)
+			if f.Witness == nil || f.Witness.Input != "-1" || f.Witness.DisplayInput != "-1ns" {
+				t.Errorf("line 69 expected input=-1 display=-1ns witness, got %+v", f.Witness)
 			}
 			if f.LikelyEquivalent == nil {
 				t.Errorf("line 69 expected LikelyEquivalent, got nil")
@@ -225,6 +228,25 @@ func CheckParam(resp *http.Response) bool {
 	return true
 }
 
+func FetchMutatedStatus(client *http.Client, url string, override int) bool {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if override != 0 {
+		resp.StatusCode = override
+	}
+	if resp.StatusCode < 200 {
+		return false
+	}
+	return true
+}
+
 func CheckFake(resp *FakeResponse) bool {
 	if resp.StatusCode < 200 {
 		return false
@@ -264,6 +286,9 @@ func TestCheck(t *testing.T) {
 	rec.WriteHeader(http.StatusEarlyHints)
 	_ = CheckParam(rec.Result())
 
+	if !FetchMutatedStatus(srv.Client(), srv.URL+"/ok", 200) {
+		t.Fatal("mutated 200")
+	}
 	if !CheckFake(&FakeResponse{StatusCode: 200}) {
 		t.Fatal("fake 200")
 	}
@@ -277,7 +302,7 @@ func TestCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var foundClient199, foundClient300, foundParamAssertionGap, foundFake199 bool
+	var foundClient199, foundClient300, foundParamAssertionGap, foundMutated199, foundFake199 bool
 	for _, f := range report.Findings {
 		switch f.Line {
 		case 19: // Fetch: client.Do(req) response
@@ -304,7 +329,14 @@ func TestCheck(t *testing.T) {
 			if f.LikelyEquivalent != nil {
 				t.Errorf("parameter *http.Response / assertion-gap must NOT be LikelyEquivalent, got %+v", f)
 			}
-		case 33: // CheckFake: custom struct
+		case 45: // FetchMutatedStatus: resp.StatusCode overwritten before comparison
+			if f.Witness != nil && f.Witness.Input == "199" {
+				foundMutated199 = true
+				if f.LikelyEquivalent != nil {
+					t.Errorf("overwritten resp.StatusCode=199 must NOT be LikelyEquivalent, got %+v", f.LikelyEquivalent)
+				}
+			}
+		case 52: // CheckFake: custom struct
 			if f.Witness != nil && f.Witness.Input == "199" {
 				foundFake199 = true
 				if f.LikelyEquivalent != nil {
@@ -313,9 +345,9 @@ func TestCheck(t *testing.T) {
 			}
 		}
 	}
-	if !foundClient199 || !foundClient300 || !foundParamAssertionGap || !foundFake199 {
-		t.Fatalf("missing expected findings: client199=%t client300=%t paramAssert=%t fake199=%t findings=%+v",
-			foundClient199, foundClient300, foundParamAssertionGap, foundFake199, report.Findings)
+	if !foundClient199 || !foundClient300 || !foundParamAssertionGap || !foundMutated199 || !foundFake199 {
+		t.Fatalf("missing expected findings: client199=%t client300=%t paramAssert=%t mutated199=%t fake199=%t findings=%+v",
+			foundClient199, foundClient300, foundParamAssertionGap, foundMutated199, foundFake199, report.Findings)
 	}
 }
 
@@ -370,15 +402,15 @@ func TestDogfoodV092LikelyEquivalentPICT(t *testing.T) {
 				DurationDefaultFallback: opType == "time-duration" && bodyKind == "default-fallback",
 				HTTPClientStatusCode:    opType == "http-response-status",
 			}
-			var rule, mut, witnessInput string
+			var rule, mut, witnessInput, displayInput string
 			switch mutKind {
 			case "shift-1ns":
 				rule = "threshold"
 				if opType == "time-duration" {
 					if cmpKind == "lt-zero" {
-						mut, witnessInput = "x < -1", "-1ns"
+						mut, witnessInput, displayInput = "x < -1", "-1", "-1ns"
 					} else {
-						mut, witnessInput = "x <= 1", "1ns"
+						mut, witnessInput, displayInput = "x <= 1", "1", "1ns"
 					}
 				} else {
 					mut, witnessInput = "x <= 1", "1"
@@ -390,10 +422,9 @@ func TestDogfoodV092LikelyEquivalentPICT(t *testing.T) {
 				} else {
 					mut = "x < 0"
 				}
+				witnessInput = "0"
 				if opType == "time-duration" {
-					witnessInput = "0s"
-				} else {
-					witnessInput = "0"
+					displayInput = "0s"
 				}
 			case "shift-199":
 				rule = "threshold"
@@ -413,7 +444,7 @@ func TestDogfoodV092LikelyEquivalentPICT(t *testing.T) {
 				Expression: condExpr,
 				Rule:       rule,
 				Mutation:   mut,
-				Witness:    &Witness{Input: witnessInput, Operand: "x"},
+				Witness:    &Witness{Input: witnessInput, DisplayInput: displayInput, Operand: "x"},
 			}
 			pkgs := []target.Package{{
 				Files: []*target.File{{

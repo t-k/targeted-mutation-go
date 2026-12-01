@@ -228,14 +228,22 @@ func formatExplainFinding(b *strings.Builder, f campaign.Finding) {
 		}
 	}
 	if len(f.Interval) == 2 {
-		fmt.Fprintf(b, "  observed-equivalent thresholds: %s..%s\n", SanitizeInline(f.Interval[0]), SanitizeInline(f.Interval[1]))
+		lo, hi := f.Interval[0], f.Interval[1]
+		if len(f.DisplayInterval) == 2 {
+			lo, hi = f.DisplayInterval[0], f.DisplayInterval[1]
+		}
+		fmt.Fprintf(b, "  observed-equivalent thresholds: %s..%s\n", SanitizeInline(lo), SanitizeInline(hi))
 	}
 	if f.Witness != nil {
 		if f.Witness.Call != "" {
 			fmt.Fprintf(b, "  witness: %s == %t (mutant: %t)\n", SanitizeInline(f.Witness.Call), f.Witness.Original, f.Witness.Mutant)
 		} else if f.Witness.Operand != "" {
+			input := f.Witness.Input
+			if f.Witness.DisplayInput != "" {
+				input = f.Witness.DisplayInput
+			}
 			fmt.Fprintf(b, "  witness: %s = %s (original: %t, mutant: %t)\n",
-				SanitizeInline(f.Witness.Operand), SanitizeInline(f.Witness.Input), f.Witness.Original, f.Witness.Mutant)
+				SanitizeInline(f.Witness.Operand), SanitizeInline(input), f.Witness.Original, f.Witness.Mutant)
 		}
 		writeSuggestion(b, f.Witness.Code)
 	}
