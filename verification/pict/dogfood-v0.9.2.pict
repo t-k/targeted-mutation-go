@@ -1,0 +1,10 @@
+OperandType: time-duration, int-plain, http-response-status, custom-status-field
+Comparison: le-zero, lt-zero, lt-200, ge-200, lt-300
+BodyKind: default-fallback, zero-clamp, other
+MutationKind: shift-1ns, strict-loose, shift-199, shift-101, shift-200
+
+IF [OperandType] IN {"time-duration", "int-plain"} THEN [Comparison] IN {"le-zero", "lt-zero"};
+IF [OperandType] IN {"http-response-status", "custom-status-field"} THEN [Comparison] IN {"lt-200", "ge-200", "lt-300"} AND [BodyKind] = "other";
+IF [Comparison] IN {"le-zero", "lt-zero"} THEN [MutationKind] IN {"shift-1ns", "strict-loose"};
+IF [Comparison] IN {"lt-200", "ge-200"} THEN [MutationKind] IN {"shift-199", "shift-101", "shift-200"};
+IF [Comparison] = "lt-300" THEN [MutationKind] = "shift-200";

@@ -306,6 +306,8 @@ type Site struct {
 	InputArgument           int
 	Reversed, String        bool
 	Float, Margin           bool
+	Duration                bool
+	HTTPStatusCode          bool
 	Arith                   bool
 	Bool                    bool
 	Logic                   bool
@@ -1402,12 +1404,42 @@ func makeIntegerSite(site *Site, expr *ast.BinaryExpr, fn *ast.FuncDecl, pkg *pa
 		site.Op = site.Op.Reverse()
 		site.Reversed = true
 	}
+	site.Duration = isTimeDuration(left.Type)
+	site.HTTPStatusCode = isHTTPResponseStatusCode(variable, pkg.TypesInfo)
 	site.Domain = &domain
 	constrainOperand(site.Domain, variable, pkg.TypesInfo, bits)
 	if id := directWitnessIdent(variable, pkg.TypesInfo); id != nil && directReturn(fn, expr) {
 		findCallArguments(site, id, fn, pkg.TypesInfo)
 	}
 	return true
+}
+
+func isTimeDuration(typ types.Type) bool {
+	named, ok := typ.(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	return named.Obj().Pkg().Path() == "time" && named.Obj().Name() == "Duration"
+}
+
+func isHTTPResponseStatusCode(expr ast.Expr, info *types.Info) bool {
+	sel, ok := ast.Unparen(expr).(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "StatusCode" || info == nil {
+		return false
+	}
+	selection, ok := info.Selections[sel]
+	if !ok || selection == nil || selection.Kind() != types.FieldVal {
+		return false
+	}
+	recv := selection.Recv()
+	if ptr, ok := recv.(*types.Pointer); ok {
+		recv = ptr.Elem()
+	}
+	named, ok := recv.(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	return named.Obj().Pkg().Path() == "net/http" && named.Obj().Name() == "Response"
 }
 
 func directWitnessIdent(expr ast.Expr, info *types.Info) *ast.Ident {

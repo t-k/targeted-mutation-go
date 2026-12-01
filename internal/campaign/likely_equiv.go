@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strconv"
 	"strings"
 
 	"github.com/t-k/targeted-mutation-go/internal/target"
@@ -33,13 +34,24 @@ func annotateLikelyEquivalent(packages []target.Package, rel func(string) string
 		ast  *ast.File
 		data []byte
 	}
+	type siteKey struct {
+		file string
+		line int
+		col  int
+	}
 	files := make(map[string]*parsedFile)
+	sitesByLoc := make(map[siteKey]*target.Site)
 	for _, pkg := range packages {
 		for _, f := range pkg.Files {
+			key := rel(f.Path)
+			for _, st := range f.Sites {
+				if st != nil {
+					sitesByLoc[siteKey{file: key, line: st.Line, col: st.Column}] = st
+				}
+			}
 			if len(f.Data) == 0 {
 				continue
 			}
-			key := rel(f.Path)
 			if _, exists := files[key]; exists {
 				continue
 			}
@@ -60,7 +72,8 @@ func annotateLikelyEquivalent(packages []target.Package, rel func(string) string
 		if pf == nil {
 			continue
 		}
-		reason, counterexample := detectLikelyEquivalent(pf.fset, pf.ast, pf.data, *f)
+		st := sitesByLoc[siteKey{file: f.File, line: f.Line, col: f.Column}]
+		reason, counterexample := detectLikelyEquivalent(pf.fset, pf.ast, pf.data, st, *f)
 		if reason == "" {
 			continue
 		}
@@ -73,16 +86,118 @@ func annotateLikelyEquivalent(packages []target.Package, rel func(string) string
 	}
 }
 
-func detectLikelyEquivalent(fset *token.FileSet, file *ast.File, data []byte, f Finding) (reason, counterexample string) {
+func detectLikelyEquivalent(fset *token.FileSet, file *ast.File, data []byte, site *target.Site, f Finding) (reason, counterexample string) {
 	switch f.Rule {
 	case "rounding-mode":
 		return detectHalfStepRounding(fset, file, data, f)
+	case "threshold":
+		if r, ce := detectDurationDefaultFallback(fset, file, site, f); r != "" {
+			return r, ce
+		}
+		if r, ce := detectHTTP1xxStatusCode(site, f); r != "" {
+			return r, ce
+		}
 	case "boundary", "source-operator":
 		if r, ce := detectZeroClampOrDiffGuard(fset, file, data, f); r != "" {
 			return r, ce
 		}
+		if f.Rule == "boundary" {
+			if r, ce := detectDurationDefaultFallback(fset, file, site, f); r != "" {
+				return r, ce
+			}
+			if r, ce := detectHTTP1xxStatusCode(site, f); r != "" {
+				return r, ce
+			}
+		}
 	}
 	return "", ""
+}
+
+// detectDurationDefaultFallback detects `if d <= 0 { d = default }` (or `< 0`, `0 >= d`, `0 > d`)
+// on time.Duration where the surviving mutant requires a ±1ns witness to distinguish from 0s.
+func detectDurationDefaultFallback(fset *token.FileSet, file *ast.File, site *target.Site, f Finding) (string, string) {
+	if site == nil || !site.Duration || f.Witness == nil {
+		return "", ""
+	}
+	if f.Witness.Input != "1ns" && f.Witness.Input != "-1ns" {
+		return "", ""
+	}
+	matched := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if matched || n == nil {
+			return false
+		}
+		ifStmt, ok := n.(*ast.IfStmt)
+		if !ok || ifStmt.Cond == nil || ifStmt.Else != nil || ifStmt.Init != nil {
+			return true
+		}
+		cond, ok := ast.Unparen(ifStmt.Cond).(*ast.BinaryExpr)
+		if !ok {
+			return true
+		}
+		pos := fset.PositionFor(cond.OpPos, false)
+		if pos.Line != f.Line || (f.Column > 0 && pos.Column != f.Column) {
+			return true
+		}
+		var durExpr ast.Expr
+		switch {
+		case (cond.Op == token.LEQ || cond.Op == token.LSS) && isZeroLit(cond.Y):
+			durExpr = cond.X
+		case (cond.Op == token.GEQ || cond.Op == token.GTR) && isZeroLit(cond.X):
+			durExpr = cond.Y
+		default:
+			return false
+		}
+		if isSingleAssignNonZero(ifStmt.Body, durExpr) {
+			matched = true
+		}
+		return false
+	})
+	if !matched {
+		return "", ""
+	}
+	return fmt.Sprintf("time.Duration default fallback guard requires %s to distinguish from 0s", f.Witness.Input),
+		fmt.Sprintf("pass %s directly or test the duration normalizer in isolation", f.Witness.Input)
+}
+
+func isSingleAssignNonZero(body *ast.BlockStmt, lhs ast.Expr) bool {
+	if body == nil || len(body.List) != 1 {
+		return false
+	}
+	assign, ok := body.List[0].(*ast.AssignStmt)
+	if !ok || assign.Tok != token.ASSIGN || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+		return false
+	}
+	return sameSimpleExpr(assign.Lhs[0], lhs) && !isZeroLit(assign.Rhs[0])
+}
+
+func sameSimpleExpr(a, b ast.Expr) bool {
+	a = ast.Unparen(a)
+	b = ast.Unparen(b)
+	switch ea := a.(type) {
+	case *ast.Ident:
+		eb, ok := b.(*ast.Ident)
+		return ok && ea.Name == eb.Name
+	case *ast.SelectorExpr:
+		eb, ok := b.(*ast.SelectorExpr)
+		return ok && ea.Sel.Name == eb.Sel.Name && sameSimpleExpr(ea.X, eb.X)
+	}
+	return false
+}
+
+// detectHTTP1xxStatusCode detects net/http.Response.StatusCode comparisons whose distinguishing
+// witness is an informational 1xx status code (100..199 except 101 Switching Protocols), which
+// Go's standard net/http client skips per RFC 9110.
+func detectHTTP1xxStatusCode(site *target.Site, f Finding) (string, string) {
+	if site == nil || !site.HTTPStatusCode || f.Witness == nil {
+		return "", ""
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(f.Witness.Input), 10, 64)
+	if err != nil || v < 100 || v > 199 || v == 101 {
+		return "", ""
+	}
+	return fmt.Sprintf("net/http client skips 1xx informational responses (except 101), so StatusCode=%d is unreachable via standard http.Client/httptest", v),
+		fmt.Sprintf("construct &http.Response{StatusCode: %d} directly or use a custom http.RoundTripper", v)
 }
 
 // detectHalfStepRounding detects math.Round / math.RoundToEven <-> math.Ceil on x * 0.5 or x / 2.

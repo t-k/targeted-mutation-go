@@ -2924,16 +2924,24 @@ func (s *session) describe(job probeJob, seen analysis.Summary) Finding {
 			f.Detail = fmt.Sprintf("operands %s and %s were never equal", site.Left, site.Right)
 		case site.Domain != nil && c.Witness != nil:
 			w := *c.Witness
-			input := rankString(*site.Domain, w)
+			rawInput := rankString(*site.Domain, w)
+			input := formatSiteRank(site, w)
 			f.Witness = &Witness{Input: input, Operand: site.Left,
 				Original: analysis.Evaluate(site.Op, w, site.Domain.Pivot), Mutant: analysis.Evaluate(c.Op, w, c.Pivot)}
-			f.Witness.Call = witnessCall(site, input)
+			f.Witness.Call = witnessCall(site, rawInput)
 			if lo, hi, ok := analysis.ThresholdInterval(site.Op, *site.Domain, seen); ok {
-				f.Interval = []string{rankString(*site.Domain, lo), rankString(*site.Domain, hi)}
+				f.Interval = []string{formatSiteRank(site, lo), formatSiteRank(site, hi)}
 			}
 		}
 	}
 	return f
+}
+
+func formatSiteRank(site *target.Site, rank uint64) string {
+	if site != nil && site.Duration && site.Domain != nil && site.Domain.Signed {
+		return time.Duration(analysis.UnrankSigned(rank)).String()
+	}
+	return rankString(*site.Domain, rank)
 }
 
 func rankString(d analysis.Domain, rank uint64) string {

@@ -94,16 +94,19 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		result.finding.Status = "source-survivor"
 	case "source-survivor", "killed":
 	case "timeout":
-		if replayed.activatedChanged && replayed.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
+		if s.cfg.TimeoutRecheck == "none" {
+			return result
+		}
+		if replayed.activatedChanged && replayed.deadlineExceeded && s.cfg.Jobs == 1 {
 			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
 			result.timedOutKilled = true
 			return result
 		}
-		if s.cfg.Jobs > 1 && s.cfg.TimeoutRecheck != "none" {
+		if s.cfg.Jobs > 1 {
 			return result
 		}
 		result.jobResult = s.runSource(ctx, job, baseline)
-		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
+		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 {
 			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
 			result.timedOutKilled = true
 		}

@@ -264,13 +264,35 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	if len(cfg.Patterns) == 0 && loadedConfig.hasPatterns {
 		cfg.Patterns = loadedConfig.Patterns
 	}
-	for _, pattern := range append(append([]string(nil), cfg.Patterns...), cfg.TestPatterns...) {
+	for _, pattern := range cfg.Patterns {
 		if strings.HasSuffix(pattern, ".go") {
 			fmt.Fprintf(safeErr, "expected a Go package pattern, got a file: %q\n", pattern)
 			return 1
 		}
 		if strings.HasPrefix(pattern, "-") {
 			fmt.Fprintf(safeErr, "flags must precede package patterns: %q\n", pattern)
+			return 1
+		}
+		if filepath.IsAbs(pattern) {
+			if info, statErr := os.Stat(pattern); statErr == nil && info.IsDir() && !setFlags["dir"] {
+				fmt.Fprintf(safeErr, "expected a Go package pattern, got directory path %q (did you mean --dir %s?)\n", pattern, pattern)
+			} else {
+				fmt.Fprintf(safeErr, "expected a Go package pattern, got absolute path %q (use --dir to select the project root)\n", pattern)
+			}
+			return 1
+		}
+	}
+	for _, pattern := range cfg.TestPatterns {
+		if strings.HasSuffix(pattern, ".go") {
+			fmt.Fprintf(safeErr, "expected a Go package pattern, got a file: %q\n", pattern)
+			return 1
+		}
+		if strings.HasPrefix(pattern, "-") {
+			fmt.Fprintf(safeErr, "flags must precede package patterns: %q\n", pattern)
+			return 1
+		}
+		if filepath.IsAbs(pattern) {
+			fmt.Fprintf(safeErr, "expected a Go package pattern, got absolute path %q\n", pattern)
 			return 1
 		}
 	}

@@ -1227,3 +1227,39 @@ func TestClampZero(t *testing.T) {
 		t.Fatalf("expected --report-only to preserve persisted LikelyEquivalent=1, got %+v", roRep)
 	}
 }
+
+func TestCLIAbsolutePathPatternHint(t *testing.T) {
+	dir := t.TempDir()
+	var out, errOut bytes.Buffer
+
+	// 1. Existing directory passed as positional pattern without --dir suggests --dir <path>.
+	code := Execute(context.Background(), []string{"analyze", dir}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for absolute dir pattern, got %d", code)
+	}
+	if !strings.Contains(errOut.String(), "did you mean --dir "+dir+"?") {
+		t.Fatalf("expected --dir hint, got stderr=%q", errOut.String())
+	}
+
+	// 2. Absolute path passed when --dir is already set gives generic --dir guidance.
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, dir}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for absolute pattern with --dir, got %d", code)
+	}
+	if !strings.Contains(errOut.String(), "use --dir to select the project root") {
+		t.Fatalf("expected generic --dir hint, got stderr=%q", errOut.String())
+	}
+
+	// 3. Absolute path passed to --test-package is also rejected cleanly.
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"analyze", "--dir", dir, "--test-package", dir, "."}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for absolute --test-package, got %d", code)
+	}
+	if !strings.Contains(errOut.String(), "got absolute path") {
+		t.Fatalf("expected absolute path error for --test-package, got stderr=%q", errOut.String())
+	}
+}
