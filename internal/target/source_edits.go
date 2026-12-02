@@ -255,20 +255,23 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 						if edit := e.operator(n.OpPos, n.Op, replacement); edit != nil {
 							edit.Site, edit.ArithOp = site, 1
 						}
+						continue
+					}
+					// Fall through to type-check ordered replacements (e.g. generic T ~int)
+					// that the boolean equality probe cannot represent.
+				} else {
+					if !site.String && (other == original.Boundary() || other == original.Negate()) {
+						continue
+					}
+					// The already-typed operands admit all six comparison operators.
+					if edit := e.operator(n.OpPos, n.Op, replacement); edit != nil {
+						if site.Reversed {
+							other = other.Reverse()
+						}
+						edit.Site, edit.Operator = site, other
 					}
 					continue
 				}
-				if !site.String && (other == original.Boundary() || other == original.Negate()) {
-					continue
-				}
-				// The already-typed operands admit all six comparison operators.
-				if edit := e.operator(n.OpPos, n.Op, replacement); edit != nil {
-					if site.Reversed {
-						other = other.Reverse()
-					}
-					edit.Site, edit.Operator = site, other
-				}
-				continue
 			}
 			edited := *n
 			edited.Op = replacement

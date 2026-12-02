@@ -200,7 +200,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		if cfg.CheckpointReset {
 			return report, fmt.Errorf("--report-only is incompatible with --checkpoint-reset-on-mismatch")
 		}
-		saved, meta, err := checkpoint.ReadAllWithMetadata[Finding](cfg.Checkpoint)
+		saved, meta, err := checkpoint.ReadLatestWithMetadata[Finding](cfg.Checkpoint)
 		if err != nil {
 			return report, err
 		}
@@ -495,7 +495,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	s.baselineTimeout = baselineConfig.cfg.Timeout
 	var coverPath string
 	var coverPkgs []string
-	if len(s.sources) > 0 && (!s.cfg.SourceOnly || s.cfg.RequireReached) && !s.cfg.VerifySurvivors && !s.cfg.Conventional && len(s.virtualDirs) == 0 {
+	if len(s.sources) > 0 && (s.cfg.RequireReached || (!s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional)) && len(s.virtualDirs) == 0 {
 		for _, pkg := range s.packages {
 			if pkg.Path != "" {
 				coverPkgs = append(coverPkgs, pkg.Path)
@@ -644,7 +644,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	reached := s.reachedConsumers()
 	var allObserved []Finding
-	probeJobs := s.plan(&report, reached, &allObserved)
+	probeJobs, planErr := s.plan(&report, reached, &allObserved)
+	if planErr != nil {
+		return report, planErr
+	}
 	replayTotal := 0
 	for _, job := range probeJobs {
 		if len(job.consumers) > 0 {
@@ -904,6 +907,12 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			return report, fmt.Errorf("0 mutation candidates selected in the target scope")
 		}
 		if s.reachedCandidateCount(probeJobs, reached, sourceResults) == 0 {
+			if len(s.sources) > 0 && report.Sites == 0 {
+				if len(s.coverage.blocks) == 0 {
+					return report, fmt.Errorf("0 target candidates reached by tests (%d source candidate(s); coverage data unavailable)", len(s.sources))
+				}
+				return report, fmt.Errorf("0 target candidates reached by tests (%d source candidate(s) uncovered)", len(s.sources))
+			}
 			return report, fmt.Errorf("0 target sites reached by tests (%d unreached across %d site(s))", report.Unreached, report.Sites)
 		}
 	}
@@ -1347,8 +1356,13 @@ func (s *session) reachedCandidateCount(probeJobs []probeJob, reached [][]*consu
 		if item.finding.Evidence == "coverage-unreached" || item.finding.Evidence == "compile-only" || item.finding.Evidence == "coverage" {
 			continue
 		}
-		if s.coverage.isUncovered(job.pkgPath, job.finding.File, job.finding.StartLine, job.finding.Column, job.finding.EndLine) && item.finding.Status != "killed" {
-			continue
+		if item.finding.Status != "killed" {
+			if s.coverage.isUncovered(job.pkgPath, job.finding.File, job.finding.StartLine, job.finding.Column, job.finding.EndLine) {
+				continue
+			}
+			if s.cfg.RequireReached && len(s.coverage.blocks) == 0 && !s.subprocessTestedPkgs[job.pkgPath] {
+				continue
+			}
 		}
 		count++
 	}
@@ -2946,7 +2960,7 @@ func (s *session) reachedConsumers() [][]*consumer {
 	return consumers
 }
 
-func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]Finding) []probeJob {
+func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]Finding) ([]probeJob, error) {
 	var jobs []probeJob
 	for _, site := range s.sites {
 		if site.IsSchemata() {
@@ -2997,6 +3011,10 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 				if allObserved != nil {
 					*allObserved = append(*allObserved, job.finding)
 				}
+				s.annotateFindingLikelyEquivalent(&job.finding)
+				if err := s.storeCachedFinding(job.finding, job.site, reached, job.finding); err != nil {
+					return nil, err
+				}
 				s.recordFinding(report, job.finding, false)
 				jobs = append(jobs, job)
 				continue
@@ -3011,7 +3029,7 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 			jobs = append(jobs, job)
 		}
 	}
-	return jobs
+	return jobs, nil
 }
 
 func (s *session) describe(job probeJob, seen analysis.Summary) Finding {

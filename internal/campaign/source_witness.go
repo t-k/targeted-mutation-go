@@ -204,8 +204,8 @@ func (s *session) runSourceWitness(ctx context.Context, dir string, trial source
 	output := filepath.Join(runDir, "observed")
 	env := testEnv("PATH="+filepath.Join(s.env.GOROOT, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
 		sourceWitnessEnvironment+"="+output)
-	command := runCommand(ctx, s.cfg.Timeout, execDir, env, bin.binary,
-		"-test.v=test2json", "-test.timeout="+s.cfg.Timeout.String(), "-test.run=^"+trial.test+"$")
+	command := s.recordTestResult(runCommandIsolated(ctx, s.cfg.Timeout, s.killGrace(), s.cfg.Network == "none", execDir, env, bin.binary,
+		"-test.v=test2json", "-test.timeout="+s.cfg.Timeout.String(), "-test.run=^"+trial.test+"$"))
 	if err := ctx.Err(); err != nil {
 		return command, nil, err
 	}

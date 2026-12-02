@@ -418,8 +418,8 @@ func TestRejectsSizeLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = lj.Close() })
-	// json.Marshal(string) adds 2 quotes; record wrapper `{"key":"k","result":"..."}` + `\n` adds 23 bytes total around raw string.
-	const wrapperOverhead = len(`{"key":"k","result":""}` + "\n")
+	// json.Marshal(string) adds 2 quotes; record wrapper `{"key":"k","result":"","gen":1}` + `\n` adds 31 bytes total around raw string.
+	const wrapperOverhead = len(`{"key":"k","result":"","gen":1}` + "\n")
 	if err := lj.Put("k", strings.Repeat("a", exactMaxLine-wrapperOverhead)); err != nil {
 		t.Fatalf("Put of exact maxLineSize line rejected: %v", err)
 	}
@@ -430,6 +430,64 @@ func TestRejectsSizeLimits(t *testing.T) {
 	// len(data) == exactMaxLine (raw string of exactMaxLine - 2 quotes) must be rejected at len(data) >= maxLineSize.
 	if err := lj.Put("k3", strings.Repeat("a", exactMaxLine-2)); err == nil {
 		t.Fatalf("Put with len(data) == maxLineSize accepted")
+	}
+}
+
+func TestGenerationReadLatest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gen.jsonl")
+	j1, err := Open[string](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j1.Put("k1", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j1.Put("k2", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second generation reuses k1 via Touch, replaces k2 with k3 (simulating changed test inventory).
+	j2, err := Open[string](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j2.Touch("k1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j2.Put("k3", "v3"); err != nil {
+		t.Fatal(err)
+	}
+	// Cache still retains k2 from gen 1 for future resume.
+	if got, ok := j2.Get("k2"); !ok || got != "v2" {
+		t.Fatalf("Get(k2) = %q, %t; want v2, true", got, ok)
+	}
+	if err := j2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	latest, _, err := ReadLatestWithMetadata[string](path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(latest) != 2 || latest[0] != "v1" || latest[1] != "v3" {
+		t.Fatalf("ReadLatestWithMetadata = %v, want [v1 v3]", latest)
+	}
+
+	// Legacy journal without gen field returns all records.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.jsonl")
+	legacyData := "{\"version\":1,\"fingerprint\":\"fp\"}\n{\"key\":\"a\",\"result\":\"va\"}\n{\"key\":\"b\",\"result\":\"vb\"}\n"
+	if err := os.WriteFile(legacyPath, []byte(legacyData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacyOut, _, err := ReadLatestWithMetadata[string](legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legacyOut) != 2 || legacyOut[0] != "va" || legacyOut[1] != "vb" {
+		t.Fatalf("legacy ReadLatestWithMetadata = %v, want [va vb]", legacyOut)
 	}
 }
 

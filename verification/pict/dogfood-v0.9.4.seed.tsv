@@ -1,0 +1,11 @@
+Mode	ScopeFilter	Reachability	Gate	ReportAction
+default	all	reached	none	analyze
+default	comparison_boundary	reached	none	report_only_same_gen
+conventional	comparison_boundary	reached	none	report_only_new_gen
+verify_survivors	lines	unreached	require_reached	analyze
+conventional	lines	unreached	require_reached	analyze
+source_only	lines	unreached	require_reached	analyze
+source_only	tags	no_sites	list_require_reached	analyze
+full	comparison_boundary	reached	none	baseline_write
+full	tags	reached	none	baseline_write
+full	all	reached	none	analyze

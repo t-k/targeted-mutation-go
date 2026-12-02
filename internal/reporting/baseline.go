@@ -42,7 +42,8 @@ type baselineDocument struct {
 
 // WriteBaselineOptions controls how WriteBaselineWithOptions updates an existing file.
 type WriteBaselineOptions struct {
-	Scoped bool
+	Scoped         bool
+	ComparisonOnly bool
 }
 
 // WriteBaselineResult summarizes the baseline snapshot written to disk.
@@ -318,9 +319,12 @@ func WriteBaselineWithOptions(path string, report campaign.Report, id func(campa
 	}
 	byID := make(map[string]BaselineEntry)
 	preserved := 0
-	if hasPrev && opts.Scoped {
+	if hasPrev {
 		for prevID, entry := range prev.entries {
-			if !report.EvaluatedIDs[prevID] {
+			if report.EvaluatedIDs[prevID] {
+				continue
+			}
+			if opts.Scoped || (opts.ComparisonOnly && entry.Rule != "" && !isComparisonRule(entry.Rule)) {
 				byID[prevID] = entry
 				preserved++
 			}
@@ -386,6 +390,14 @@ func WriteBaselineWithOptions(path string, report campaign.Report, id func(campa
 		return WriteBaselineResult{}, err
 	}
 	return WriteBaselineResult{Count: len(document.IDs), Preserved: preserved, Removed: removed}, nil
+}
+
+func isComparisonRule(rule string) bool {
+	switch rule {
+	case "boundary", "negation", "threshold", "margin":
+		return true
+	}
+	return false
 }
 
 func publishBaseline(path string, document baselineDocument) error {

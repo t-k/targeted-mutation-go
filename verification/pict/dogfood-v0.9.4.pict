@@ -1,0 +1,9 @@
+Mode: default, full, source_only, verify_survivors, conventional
+ScopeFilter: all, comparison_boundary, tags, lines, exclude_rule
+Reachability: reached, unreached, no_sites
+Gate: none, require_reached, list_require_reached
+ReportAction: analyze, report_only_same_gen, report_only_new_gen, baseline_write
+
+IF [Gate] = "list_require_reached" THEN [ReportAction] = "analyze";
+IF [ReportAction] = "report_only_same_gen" OR [ReportAction] = "report_only_new_gen" THEN [Gate] = "none";
+IF [ReportAction] = "baseline_write" THEN [Gate] <> "list_require_reached";

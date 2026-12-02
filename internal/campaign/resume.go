@@ -522,6 +522,9 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 	}
 	key := stableHash(f.ID, s.baselineKey, trace)
 	if saved, ok := s.journal.Get(key); ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout" {
+		if err := s.journal.Touch(key); err != nil {
+			return sourceResult{jobResult: jobResult{err: err}}
+		}
 		saved.LegacyID = f.LegacyID
 		saved.IdentityFile = f.IdentityFile
 		saved.RuleCategory = f.RuleCategory

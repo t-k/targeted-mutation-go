@@ -40,16 +40,19 @@ type header struct {
 type record struct {
 	Key    string          `json:"key"`
 	Result json.RawMessage `json:"result"`
+	Gen    int             `json:"gen,omitempty"`
 }
 
 // Journal owns an exclusive file lock until Close. Values must support a JSON
 // round trip. Get returns independent values and can run concurrently with Put.
 type Journal[T any] struct {
-	mu      sync.RWMutex
-	file    *os.File
-	size    int64
-	results map[string]json.RawMessage
-	failure error
+	mu        sync.RWMutex
+	file      *os.File
+	size      int64
+	gen       int
+	results   map[string]json.RawMessage
+	recordGen map[string]int
+	failure   error
 }
 
 // Open checks the file format and campaign fingerprint before restoring results.
@@ -69,7 +72,7 @@ func OpenWithMetadata[T any](path, fingerprint string, metadata map[string]strin
 	if err != nil {
 		return nil, err
 	}
-	journal := &Journal[T]{file: file, results: make(map[string]json.RawMessage)}
+	journal := &Journal[T]{file: file, gen: 1, results: make(map[string]json.RawMessage), recordGen: make(map[string]int)}
 	if err := journal.restore(fingerprint, metadata); err != nil {
 		_ = file.Close()
 		return nil, fmt.Errorf("checkpoint %s: %w", path, err)
@@ -93,7 +96,7 @@ func OpenOrResetWithMetadata[T any](path, fingerprint string, metadata map[strin
 	if err != nil {
 		return nil, false, err
 	}
-	journal := &Journal[T]{file: file, results: make(map[string]json.RawMessage)}
+	journal := &Journal[T]{file: file, gen: 1, results: make(map[string]json.RawMessage), recordGen: make(map[string]int)}
 	if err := journal.restore(fingerprint, metadata); err != nil {
 		if !errors.Is(err, ErrFingerprint) {
 			_ = file.Close()
@@ -107,7 +110,7 @@ func OpenOrResetWithMetadata[T any](path, fingerprint string, metadata map[strin
 			_ = file.Close()
 			return nil, false, fmt.Errorf("checkpoint %s: %w", path, err)
 		}
-		journal = &Journal[T]{file: file, results: make(map[string]json.RawMessage)}
+		journal = &Journal[T]{file: file, gen: 1, results: make(map[string]json.RawMessage), recordGen: make(map[string]int)}
 		if err := journal.restore(fingerprint, metadata); err != nil {
 			_ = file.Close()
 			return nil, false, fmt.Errorf("checkpoint %s: %w", path, err)
@@ -152,6 +155,7 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 		return ErrFingerprint
 	}
 	j.size = int64(len(first))
+	maxGen := 0
 	for lineNumber := 2; ; lineNumber++ {
 		line, err := reader.ReadSlice('\n')
 		if len(line) > maxLineSize || errors.Is(err, bufio.ErrBufferFull) {
@@ -159,6 +163,7 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 		}
 		switch {
 		case errors.Is(err, io.EOF):
+			j.gen = maxGen + 1
 			if len(line) == 0 {
 				return nil
 			}
@@ -170,7 +175,7 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 			return err
 		}
 		var r record
-		if err := decode(line, &r); err != nil || !validText(r.Key) || len(r.Result) == 0 {
+		if err := decode(line, &r); err != nil || !validText(r.Key) || len(r.Result) == 0 || r.Gen < 0 {
 			return fmt.Errorf("%w: malformed record on line %d", ErrCorrupt, lineNumber)
 		}
 		if _, err := decodeResult[T](r.Result); err != nil {
@@ -185,6 +190,12 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 				return fmt.Errorf("%w: more than %d results", ErrCorrupt, maxResults)
 			}
 			j.results[r.Key] = r.Result
+		}
+		if r.Gen > j.recordGen[r.Key] {
+			j.recordGen[r.Key] = r.Gen
+		}
+		if r.Gen > maxGen {
+			maxGen = r.Gen
 		}
 		j.size += int64(len(line))
 	}
@@ -201,6 +212,17 @@ func ReadAll[T any](path string) ([]T, error) {
 // ReadAllWithMetadata behaves like ReadAll and also returns the header metadata
 // recorded when the checkpoint journal was created.
 func ReadAllWithMetadata[T any](path string) ([]T, map[string]string, error) {
+	return readWithMetadata[T](path, false)
+}
+
+// ReadLatestWithMetadata reads completed records belonging to the latest run
+// generation recorded in an existing checkpoint journal. Legacy journals without
+// generation tags (gen == 0) return all records.
+func ReadLatestWithMetadata[T any](path string) ([]T, map[string]string, error) {
+	return readWithMetadata[T](path, true)
+}
+
+func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]string, error) {
 	file, err := openReadOnly(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("checkpoint %s: %w", path, err)
@@ -225,8 +247,14 @@ func ReadAllWithMetadata[T any](path string) ([]T, map[string]string, error) {
 	if err := decode(first, &h); err != nil || h.Version != version || !validText(h.Fingerprint) {
 		return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed or unsupported header", path, ErrCorrupt)
 	}
+	type entry struct {
+		key string
+		val T
+		gen int
+	}
 	seen := make(map[string]json.RawMessage)
-	var out []T
+	maxGen := 0
+	var entries []entry
 	for lineNumber := 2; ; lineNumber++ {
 		line, err := reader.ReadSlice('\n')
 		if len(line) > maxLineSize || errors.Is(err, bufio.ErrBufferFull) {
@@ -239,7 +267,7 @@ func ReadAllWithMetadata[T any](path string) ([]T, map[string]string, error) {
 			return nil, nil, fmt.Errorf("checkpoint %s: %w", path, err)
 		}
 		var r record
-		if err := decode(line, &r); err != nil || !validText(r.Key) || len(r.Result) == 0 {
+		if err := decode(line, &r); err != nil || !validText(r.Key) || len(r.Result) == 0 || r.Gen < 0 {
 			return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed record on line %d", path, ErrCorrupt, lineNumber)
 		}
 		val, err := decodeResult[T](r.Result)
@@ -250,13 +278,28 @@ func ReadAllWithMetadata[T any](path string) ([]T, map[string]string, error) {
 			if !bytes.Equal(previous, r.Result) {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: conflicting result for %q on line %d", path, ErrCorrupt, r.Key, lineNumber)
 			}
+		} else {
+			if len(seen) == maxResults {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: more than %d results", path, ErrCorrupt, maxResults)
+			}
+			seen[r.Key] = r.Result
+		}
+		if r.Gen > maxGen {
+			maxGen = r.Gen
+		}
+		entries = append(entries, entry{key: r.Key, val: val, gen: r.Gen})
+	}
+	var out []T
+	emitted := make(map[string]bool, len(seen))
+	for _, e := range entries {
+		if latestOnly && e.gen != maxGen {
 			continue
 		}
-		if len(seen) == maxResults {
-			return nil, nil, fmt.Errorf("checkpoint %s: %w: more than %d results", path, ErrCorrupt, maxResults)
+		if emitted[e.key] {
+			continue
 		}
-		seen[r.Key] = r.Result
-		out = append(out, val)
+		emitted[e.key] = true
+		out = append(out, e.val)
 	}
 	return out, h.Metadata, nil
 }
@@ -355,15 +398,6 @@ func (j *Journal[T]) Put(key string, result T) error {
 	if _, err := decodeResult[T](bytes.Clone(data)); err != nil {
 		return fmt.Errorf("decode checkpoint result: %w", err)
 	}
-	line, err := json.Marshal(record{Key: key, Result: data})
-	if err != nil {
-		return fmt.Errorf("encode checkpoint record: %w", err)
-	}
-	line = append(line, '\n')
-	if len(line) > maxLineSize {
-		return fmt.Errorf("checkpoint record exceeds %d bytes", maxLineSize)
-	}
-
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.file == nil {
@@ -372,11 +406,30 @@ func (j *Journal[T]) Put(key string, result T) error {
 	if j.failure != nil {
 		return j.failure
 	}
+	line, err := json.Marshal(record{Key: key, Result: data, Gen: j.gen})
+	if err != nil {
+		return fmt.Errorf("encode checkpoint record: %w", err)
+	}
+	line = append(line, '\n')
+	if len(line) > maxLineSize {
+		return fmt.Errorf("checkpoint record exceeds %d bytes", maxLineSize)
+	}
 	if previous, exists := j.results[key]; exists {
-		if bytes.Equal(previous, data) {
+		if !bytes.Equal(previous, data) {
+			return fmt.Errorf("checkpoint has a conflicting result for %q", key)
+		}
+		if j.recordGen[key] >= j.gen {
 			return nil
 		}
-		return fmt.Errorf("checkpoint has a conflicting result for %q", key)
+		if j.size+int64(len(line)) > maxFileSize {
+			return errors.New("checkpoint capacity exceeded")
+		}
+		if err := j.persist(line); err != nil {
+			j.failure = fmt.Errorf("persist checkpoint result: %w", err)
+			return j.failure
+		}
+		j.recordGen[key] = j.gen
+		return nil
 	}
 	if len(j.results) == maxResults || j.size+int64(len(line)) > maxFileSize {
 		return errors.New("checkpoint capacity exceeded")
@@ -387,6 +440,37 @@ func (j *Journal[T]) Put(key string, result T) error {
 		return j.failure
 	}
 	j.results[key] = data
+	j.recordGen[key] = j.gen
+	return nil
+}
+
+// Touch records that an already-cached key belongs to the current run generation.
+func (j *Journal[T]) Touch(key string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.file == nil {
+		return os.ErrClosed
+	}
+	if j.failure != nil {
+		return j.failure
+	}
+	previous, exists := j.results[key]
+	if !exists || j.recordGen[key] >= j.gen {
+		return nil
+	}
+	line, err := json.Marshal(record{Key: key, Result: previous, Gen: j.gen})
+	if err != nil {
+		return fmt.Errorf("encode checkpoint record: %w", err)
+	}
+	line = append(line, '\n')
+	if len(line) > maxLineSize || j.size+int64(len(line)) > maxFileSize {
+		return errors.New("checkpoint capacity exceeded")
+	}
+	if err := j.persist(line); err != nil {
+		j.failure = fmt.Errorf("persist checkpoint result: %w", err)
+		return j.failure
+	}
+	j.recordGen[key] = j.gen
 	return nil
 }
 
