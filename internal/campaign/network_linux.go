@@ -13,9 +13,12 @@ func checkNetworkIsolation(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("--network none requires unshare on Linux: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, unsharePath, "--user", "--map-root-user", "--net", "--", "true")
+	if _, err := exec.LookPath("ip"); err != nil {
+		return fmt.Errorf("--network none requires ip (iproute2) on Linux to bring up loopback (lo) inside the isolated network namespace: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, unsharePath, "--user", "--map-root-user", "--net", "--", "sh", "-c", "ip link set lo up")
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("--network none probe failed via unshare (user/net namespaces may be disabled; on Ubuntu 24.04+, check sysctl kernel.apparmor_restrict_unprivileged_userns or configure an AppArmor profile permitting userns for unshare): %v (%s)", err, string(out))
+		return fmt.Errorf("--network none probe failed via unshare + ip link set lo up (user/net namespaces may be disabled or iproute2 unavailable; on Ubuntu 24.04+, check sysctl kernel.apparmor_restrict_unprivileged_userns or configure an AppArmor profile permitting userns for unshare): %v (%s)", err, string(out))
 	}
 	return nil
 }
@@ -25,7 +28,7 @@ func wrapNetworkNone(path string, args []string) (string, []string) {
 	// while all external network traffic fails with ENETUNREACH.
 	wrapped := make([]string, 0, len(args)+8)
 	wrapped = append(wrapped, "--user", "--map-root-user", "--net", "--",
-		"sh", "-c", `if command -v ip >/dev/null 2>&1; then ip link set lo up 2>/dev/null || true; fi; exec "$@"`, "sh", path)
+		"sh", "-c", `ip link set lo up && exec "$@"`, "sh", path)
 	wrapped = append(wrapped, args...)
 	return "unshare", wrapped
 }

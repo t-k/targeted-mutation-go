@@ -436,8 +436,13 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		if len(previous) != 0 {
 			report.WeakenedCheck = s.weakenedCheckPreview(previous, testPackages)
 		}
+		s.warnProbeSkippedGoVersion()
+		if cfg.RequireReached && len(report.Findings) == 0 && report.Suppressed == 0 {
+			return report, fmt.Errorf("0 mutation candidates selected in the target scope")
+		}
 		return report, ctx.Err()
 	}
+	s.warnProbeSkippedGoVersion()
 	var beforeDirty map[string][32]byte
 	if cfg.Warn != nil {
 		ignorePaths := collectDirtyIgnorePaths(cfg, env)
@@ -584,6 +589,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			if s.cfg.Warn != nil {
 				fmt.Fprintf(s.cfg.Warn, "warning: 0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package\n", targetCount)
 			}
+			if len(previous) == 0 {
+				report.Evaluation = "no-tests"
+			}
 		}
 		if len(s.sources) > 0 || allSkipped {
 			for _, site := range s.sites {
@@ -698,6 +706,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				serialSession.cfg.Jobs = 1
 				serialSession.workerProcs = 0
 				rechecked := serialSession.replay(ctx, probeJobs[i])
+				item.replays += rechecked.runs
 				if ctx.Err() != nil {
 					probeRecheckProgress.stop()
 					s.finalizePartialReport(&report, probeJobs[i:], results[i:], nil, true)
@@ -707,7 +716,6 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					probeRecheckProgress.stop()
 					return report, rechecked.err
 				}
-				item.replays += rechecked.runs
 				item.jobResult = rechecked
 			}
 			if item.finding.Status == "timeout" && item.activatedChanged && item.deadlineExceeded {
@@ -957,8 +965,8 @@ func (s *session) finalizePartialReport(report *Report, probeJobs []probeJob, pr
 			continue
 		}
 		item := probeResults[i]
+		report.Replays += item.replays
 		if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
-			report.Replays += item.replays
 			if item.resumed {
 				report.Resumed++
 			}
@@ -973,9 +981,9 @@ func (s *session) finalizePartialReport(report *Report, probeJobs []probeJob, pr
 	}
 	for i := range sourceResults {
 		item := sourceResults[i]
+		report.SourceRuns += item.runs
+		report.Replays += item.replays
 		if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
-			report.SourceRuns += item.runs
-			report.Replays += item.replays
 			report.Skipped += item.skipped
 			if item.resumed {
 				report.Resumed++
@@ -1295,6 +1303,32 @@ func (s *session) warnImportersCost(pkgElapsed map[string]time.Duration) {
 	}
 	fmt.Fprintf(s.cfg.Warn, "note: --test-package importers expanded to %d package(s) (sites: %d, source edits: %d; slowest baseline: %s, total baseline: %s): %s\n",
 		expandedCount, len(s.sites), len(s.sources), maxElapsed.Round(10*time.Millisecond), totalElapsed.Round(10*time.Millisecond), strings.Join(parts, ", "))
+}
+
+func (s *session) warnProbeSkippedGoVersion() {
+	if s.cfg.Warn == nil || s.cfg.SourceOnly {
+		return
+	}
+	var skipped []string
+	var version string
+	for _, pkg := range s.packages {
+		if pkg.ProbeSkippedGoVersion != "" {
+			skipped = append(skipped, pkg.Path)
+			if version == "" {
+				version = pkg.ProbeSkippedGoVersion
+			}
+		}
+	}
+	if len(skipped) == 0 {
+		return
+	}
+	slices.Sort(skipped)
+	hint := "pass --full or --source-only to evaluate source mutations without probes"
+	if s.cfg.Full {
+		hint = "evaluating source mutations without probes"
+	}
+	fmt.Fprintf(s.cfg.Warn, "note: skipped probe instrumentation for %d package(s) (%s) because go.mod declares go %s (probes require go 1.18+); %s\n",
+		len(skipped), summarizeList(skipped, 5), version, hint)
 }
 
 func (s *session) warnNoSites(ctx context.Context, scope target.Scope) {
@@ -1830,6 +1864,29 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 	s.anchors = make(map[string][]sourceAnchor)
 	s.ignored = make(map[string]map[int]target.IgnoreDirective)
 	s.autoSuppressed = make(map[ignoreLocation][]target.AutoSuppressedEdit)
+	// Preallocate s.sources based on estimated candidate count, accounting for sharding
+	// and rule exclusions to avoid repeated slice reallocations without over-reserving.
+	estSources := 0
+	for _, pkg := range s.packages {
+		for _, file := range pkg.Files {
+			if !s.isExcludedFile(s.rel(file.Path)) {
+				estSources += len(file.Edits)
+			}
+		}
+		estSources += len(reverts[pkg.Dir])
+	}
+	if estSources > 0 {
+		if s.shard.total > 1 {
+			total := int(s.shard.total)
+			if total > 1 {
+				estSources = (estSources + total - 1) / total
+			}
+		}
+		if len(s.cfg.ExcludeRules) > 0 {
+			estSources = max(1, estSources/2)
+		}
+		s.sources = make([]sourceJob, 0, estSources)
+	}
 	for _, pkg := range s.packages {
 		hasSites := false
 		for _, file := range pkg.Files {
@@ -2855,12 +2912,33 @@ func gitStatusSnapshot(ctx context.Context, dir string, ignorePaths []string) ma
 			continue
 		}
 		var digest [32]byte
-		if data, readErr := os.ReadFile(full); readErr == nil {
-			digest = sha256.Sum256(data)
+		if sum, hashErr := hashFileStreaming(full); hashErr == nil {
+			digest = sum
 		}
 		snap[rel] = digest
 	}
 	return snap
+}
+
+func hashFileStreaming(path string) ([32]byte, error) {
+	var zero [32]byte
+	f, err := os.Open(path)
+	if err != nil {
+		return zero, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return zero, fmt.Errorf("not a regular file")
+	}
+	h := sha256.New()
+	buf := make([]byte, 32*1024)
+	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+		return zero, err
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, nil
 }
 
 func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string][32]byte, ignorePaths []string, warn io.Writer) {
@@ -3115,6 +3193,7 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 				return commandResult{kind: "error", detail: err.Error()}
 			}
 			trace = tpath
+			result.runs++
 			return s.runBinary(ctx, bin, trace, mode, "")
 		})
 		if traceErr != nil {
@@ -3130,7 +3209,6 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 			result.err = err
 			return result
 		}
-		result.runs++
 		f.Packages = append(f.Packages, bin.pkg)
 		if run.kind != "passed" && run.kind != "failed" {
 			result.activatedChanged = flags&24 == 24

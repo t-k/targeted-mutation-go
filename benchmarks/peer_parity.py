@@ -86,16 +86,33 @@ def verdicts(tool, report):
     return normalized
 
 
+# Edits intentionally omitted by TMT's static equivalence filter on testdata/peer/peer.go:
+# line 19 compares `s == ""`, where `s <= ""` is equivalent for all Go strings because "" is minimum.
+INTENTIONALLY_SUPPRESSED_EQUIVALENTS = {
+    (19, "==", "<="): "empty string is minimum in Go string order (s <= \"\" is equivalent to s == \"\")",
+}
+
+
 def compare_verdicts(reports):
     tmt = verdicts("tmt", reports["tmt"])
     for tool, report in reports.items():
         if tool == "tmt":
             continue
         wanted = verdicts(tool, report)
-        differences = {edit: (expected, tmt.get(edit)) for edit, expected in wanted.items() if tmt.get(edit) != expected}
+        suppressed = {}
+        differences = {}
+        for edit, expected in wanted.items():
+            actual = tmt.get(edit)
+            if actual == expected:
+                continue
+            if actual is None and expected == "survived" and edit in INTENTIONALLY_SUPPRESSED_EQUIVALENTS:
+                suppressed[edit] = INTENTIONALLY_SUPPRESSED_EQUIVALENTS[edit]
+                continue
+            differences[edit] = (expected, actual)
         if differences:
             raise RuntimeError(f"{tool} differs from TMT: {differences}")
-        print(f"{tool}: all {len(wanted)} distinct executable fixture mutations matched TMT", flush=True)
+        note = f" ({len(suppressed)} intentionally suppressed equivalent)" if suppressed else ""
+        print(f"{tool}: all {len(wanted) - len(suppressed)} distinct executable fixture mutations matched TMT{note}", flush=True)
 
 
 def main(binaries, outputs):

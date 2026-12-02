@@ -288,6 +288,10 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, *writeBaselinePath)
 	}
 	if *emitTodosPath != "" {
+		if err := validateEmitTodosPath(*emitTodosPath); err != nil {
+			fmt.Fprintln(safeErr, err)
+			return 1
+		}
 		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, *emitTodosPath)
 	}
 	report, err := campaign.Run(ctx, cfg)
@@ -301,6 +305,10 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 				}
 			case "markdown":
 				if writeErr := reporting.WriteMarkdown(out, report); writeErr != nil {
+					fmt.Fprintln(safeErr, writeErr)
+				}
+			case "sarif":
+				if writeErr := reporting.WriteSARIF(out, report, findingID, buildSARIFPaths(cfg.Dir, report.WorkspaceDirs)); writeErr != nil {
 					fmt.Fprintln(safeErr, writeErr)
 				}
 			}
@@ -380,27 +388,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	case "markdown":
 		err = reporting.WriteMarkdownWithOptions(out, report, reporting.MarkdownOptions{Summary: *markdownSummary})
 	case "sarif":
-		projectDir := cfg.Dir
-		if absDir, absErr := filepath.Abs(projectDir); absErr == nil {
-			projectDir = absDir
-		}
-		if evalDir, evalErr := filepath.EvalSymlinks(projectDir); evalErr == nil {
-			projectDir = evalDir
-		}
-		gitCtx, gitCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		root, _ := exec.CommandContext(gitCtx, "git", "-C", projectDir, "rev-parse", "--show-toplevel").Output()
-		gitCancel()
-		repoDir := strings.TrimSpace(string(root))
-		if repoDir != "" {
-			if evalRepo, evalErr := filepath.EvalSymlinks(repoDir); evalErr == nil {
-				repoDir = evalRepo
-			}
-		}
-		err = reporting.WriteSARIF(out, report, findingID, reporting.SARIFPaths{
-			ProjectDir:    projectDir,
-			RepositoryDir: repoDir,
-			WorkspaceDirs: report.WorkspaceDirs,
-		})
+		err = reporting.WriteSARIF(out, report, findingID, buildSARIFPaths(cfg.Dir, report.WorkspaceDirs))
 	default:
 		err = writeText(out, report, *showNonViable)
 	}
@@ -443,6 +431,30 @@ func isLikelyEquivalentGateExempt(f campaign.Finding) bool {
 }
 
 func findingID(f campaign.Finding) string { return f.ID }
+
+func buildSARIFPaths(dir string, workspaceDirs []string) reporting.SARIFPaths {
+	projectDir := dir
+	if absDir, absErr := filepath.Abs(projectDir); absErr == nil {
+		projectDir = absDir
+	}
+	if evalDir, evalErr := filepath.EvalSymlinks(projectDir); evalErr == nil {
+		projectDir = evalDir
+	}
+	gitCtx, gitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	root, _ := exec.CommandContext(gitCtx, "git", "-C", projectDir, "rev-parse", "--show-toplevel").Output()
+	gitCancel()
+	repoDir := strings.TrimSpace(string(root))
+	if repoDir != "" {
+		if evalRepo, evalErr := filepath.EvalSymlinks(repoDir); evalErr == nil {
+			repoDir = evalRepo
+		}
+	}
+	return reporting.SARIFPaths{
+		ProjectDir:    projectDir,
+		RepositoryDir: repoDir,
+		WorkspaceDirs: workspaceDirs,
+	}
+}
 
 func writeStructuredReport(out io.Writer, format string, report campaign.Report) error {
 	switch format {

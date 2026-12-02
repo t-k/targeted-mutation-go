@@ -52,7 +52,7 @@ func gitScope(ctx context.Context, dir, revision string, undo bool) (target.Scop
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		patch, err := git(ctx, root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=0", commit, "--", ":(literal)"+name)
+		patch, err := git(ctx, root, "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=0", commit, "--", ":(literal)"+name)
 		if err != nil {
 			return nil, nil, err
 		}

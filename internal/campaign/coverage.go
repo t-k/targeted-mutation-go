@@ -371,12 +371,15 @@ func fileHasSubprocessTest(file *ast.File, isMainPkg bool) bool {
 		}
 		switch node := n.(type) {
 		case *ast.IndexExpr:
-			// Match os.Args[0]
-			if sel, ok := node.X.(*ast.SelectorExpr); ok {
-				if id, ok := sel.X.(*ast.Ident); ok && osNames[id.Name] && sel.Sel.Name == "Args" {
-					if lit, ok := node.Index.(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {
-						found = true
-						return false
+			// Match os.Args[0] only when os/exec is also imported (re-exec pattern),
+			// avoiding false positives from tests that only inspect program name.
+			if hasExecImport {
+				if sel, ok := node.X.(*ast.SelectorExpr); ok {
+					if id, ok := sel.X.(*ast.Ident); ok && osNames[id.Name] && sel.Sel.Name == "Args" {
+						if lit, ok := node.Index.(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {
+							found = true
+							return false
+						}
 					}
 				}
 			}

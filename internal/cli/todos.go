@@ -17,6 +17,18 @@ import (
 	"github.com/t-k/targeted-mutation-go/internal/reporting"
 )
 
+func validateEmitTodosPath(path string) error {
+	if !strings.HasSuffix(path, "_test.go") {
+		return fmt.Errorf("--emit-todos path %q must end with _test.go", path)
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("refusing to overwrite existing path %q", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect --emit-todos path %q: %w", path, err)
+	}
+	return nil
+}
+
 // emitTodosFile writes a Go test skeleton with t.Skip("TODO: ...") stubs for each
 // unsuppressed gap. When there are 0 gaps, it skips creating the file and returns (0, nil).
 // It refuses to overwrite any existing file, directory, or symlink.

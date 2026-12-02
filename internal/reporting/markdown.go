@@ -194,6 +194,12 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 	} else if report.Incomplete > 0 {
 		fmt.Fprintf(&b, "> **Warning:** Campaign incomplete (%d incomplete).\n\n", report.Incomplete)
 	}
+	switch report.Evaluation {
+	case "no-tests":
+		b.WriteString("> **Note:** No tests executed for the target scope (`no-tests`).\n\n")
+	case "no-sites":
+		b.WriteString("> **Note:** No mutation candidates matched the target scope (`no-sites`).\n\n")
+	}
 
 	if likelyEquiv > 0 {
 		fmt.Fprintf(&b, "**Summary:** %d gaps (%d suppressed, %d likely-equivalent), %d killed, %d unreached, %d sites, %d incomplete\n\n",
@@ -253,9 +259,17 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 			}
 			if f.Witness != nil {
 				if f.Witness.Call != "" {
-					fmt.Fprintf(&b, "- **Witness:** %s (mutant: %s)\n",
+					verifiedSuffix := ""
+					if f.Witness.Verified {
+						verifiedSuffix = " `[verified]`"
+					}
+					fmt.Fprintf(&b, "- **Witness:** %s (mutant: %s)%s\n",
 						mdCode(fmt.Sprintf("%s == %t", f.Witness.Call, f.Witness.Original)),
-						mdCode(fmt.Sprintf("%t", f.Witness.Mutant)))
+						mdCode(fmt.Sprintf("%t", f.Witness.Mutant)),
+						verifiedSuffix)
+					if f.Witness.Verified && f.Witness.Code != "" {
+						fmt.Fprintf(&b, "\n<details>\n<summary>Verified test snippet</summary>\n\n```go\n%s\n```\n\n</details>\n", strings.TrimSpace(f.Witness.Code))
+					}
 				} else if f.Witness.Operand != "" {
 					input := f.Witness.Input
 					if f.Witness.DisplayInput != "" {
@@ -270,6 +284,9 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 			if f.SourceWitness != nil && f.SourceWitness.Call != "" {
 				fmt.Fprintf(&b, "- **Verified witness:** %s (original %s, mutant %s)\n",
 					mdCode(f.SourceWitness.Call), mdCode(f.SourceWitness.Original), mdCode(f.SourceWitness.Mutated))
+				if f.SourceWitness.Verified && f.SourceWitness.Code != "" {
+					fmt.Fprintf(&b, "\n<details>\n<summary>Verified test snippet</summary>\n\n```go\n%s\n```\n\n</details>\n", strings.TrimSpace(f.SourceWitness.Code))
+				}
 			}
 			if len(f.Tests) > 0 {
 				fmt.Fprintf(&b, "- **Tests:** %s\n", mdCode(strings.Join(f.Tests, ", ")))

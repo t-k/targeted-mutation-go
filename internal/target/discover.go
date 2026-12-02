@@ -42,6 +42,7 @@ func (scope Scope) Contains(file string, start, end int) bool {
 
 type Package struct {
 	Path, Dir, Name, Prefix string
+	ProbeSkippedGoVersion   string
 	Files                   []*File
 	Paths                   []string
 }
@@ -401,8 +402,12 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 		}
 		_, probeOrderOK := syntheticProbeFileName(p.Prefix, p.Paths)
 		testDecls := samePackageTestDecls(pkg.Dir, pkg.Name)
+		oldGoVersion := pkg.Module != nil && pkg.Module.GoVersion != "" && !versionSupportsProbes(pkg.Module.GoVersion)
+		if !options.SourceOnly && oldGoVersion {
+			p.ProbeSkippedGoVersion = pkg.Module.GoVersion
+		}
 		portable := !options.SourceOnly && !cgoWithoutTypes && probeOrderOK &&
-			(pkg.Module == nil || pkg.Module.GoVersion == "" || versionSupportsProbes(pkg.Module.GoVersion)) &&
+			!oldGoVersion &&
 			runtimeNamesAvailable(pkg.Types.Scope(), testDecls)
 		slices.SortFunc(pkg.Syntax, func(a, b *ast.File) int {
 			return strings.Compare(pkg.Fset.PositionFor(a.Pos(), false).Filename, pkg.Fset.PositionFor(b.Pos(), false).Filename)

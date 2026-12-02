@@ -135,13 +135,38 @@ func WriteSARIF(w io.Writer, report campaign.Report, id func(campaign.Finding) s
 		descriptors = append(descriptors, rule)
 	}
 	slices.SortFunc(descriptors, func(a, b sarifRule) int { return strings.Compare(a.ID, b.ID) })
+	invocation := map[string]any{
+		"executionSuccessful": report.Incomplete == 0 && report.Evaluation != "baseline-failed",
+	}
+	if report.Evaluation == "baseline-failed" && report.BaselineFailure != nil {
+		bf := report.BaselineFailure
+		msg := bf.Message
+		if msg == "" {
+			msg = fmt.Sprintf("baseline failed (%s)", bf.Kind)
+		}
+		notifications := []map[string]any{{
+			"level":   "error",
+			"message": sarifMessage{Text: msg},
+		}}
+		for _, pkg := range bf.Packages {
+			detail := fmt.Sprintf("%s (%s)", pkg.Package, pkg.Status)
+			if pkg.Detail != "" {
+				detail += ": " + pkg.Detail
+			}
+			notifications = append(notifications, map[string]any{
+				"level":   "error",
+				"message": sarifMessage{Text: detail},
+			})
+		}
+		invocation["toolExecutionNotifications"] = notifications
+	}
 	run := map[string]any{
 		"tool": map[string]any{"driver": map[string]any{
 			"name": "targeted-mutation-go", "rules": descriptors,
 		}},
 		"columnKind":  "utf16CodeUnits",
 		"results":     results,
-		"invocations": []map[string]bool{{"executionSuccessful": report.Incomplete == 0}},
+		"invocations": []map[string]any{invocation},
 		"properties":  map[string]any{"report": reportSummary{Report: report}},
 	}
 	if effectiveBase != "" {

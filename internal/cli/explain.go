@@ -100,13 +100,27 @@ func parseReportFindings(data []byte) ([]campaign.Finding, error) {
 	if len(trimmed) == 0 {
 		return nil, fmt.Errorf("empty report input")
 	}
-	// Try full JSON Report first.
-	var report campaign.Report
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	if err := dec.Decode(&report); err == nil {
+	// Inspect single-object JSONL records ("type": "finding" / "summary") before
+	// treating the input as a full campaign.Report, since JSONL records also carry "schema": 1.
+	var probe struct {
+		Type string `json:"type"`
+	}
+	isSingleJSONLRecord := false
+	if probeDec := json.NewDecoder(bytes.NewReader(trimmed)); probeDec.Decode(&probe) == nil {
 		var trailing any
-		if dec.Decode(&trailing) == io.EOF && (report.Schema > 0 || report.Findings != nil) {
-			return report.Findings, nil
+		if probeDec.Decode(&trailing) == io.EOF && (probe.Type == "finding" || probe.Type == "summary") {
+			isSingleJSONLRecord = true
+		}
+	}
+	if !isSingleJSONLRecord {
+		// Try full JSON Report first.
+		var report campaign.Report
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&report); err == nil {
+			var trailing any
+			if dec.Decode(&trailing) == io.EOF && (report.Schema > 0 || report.Findings != nil) {
+				return report.Findings, nil
+			}
 		}
 	}
 	// Fallback: JSONL records emitted by --format jsonl.
