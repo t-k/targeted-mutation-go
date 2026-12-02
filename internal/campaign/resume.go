@@ -108,6 +108,7 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 		"exclude_rules":     strings.Join(cfg.ExcludeRules, ","),
 		"exclude_files":     strings.Join(cfg.ExcludeFiles, ","),
 		"go_version":        s.env.GOVERSION,
+		"tool_version":      toolVersion(),
 		"env_hash":          stableHash(env),
 	}
 	if cfg.Since != "" {
@@ -522,7 +523,12 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 	key := stableHash(f.ID, s.baselineKey, trace)
 	if saved, ok := s.journal.Get(key); ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout" {
 		saved.LegacyID = f.LegacyID
+		saved.IdentityFile = f.IdentityFile
 		saved.RuleCategory = f.RuleCategory
+		saved.StartLine = f.StartLine
+		if saved.EndLine == 0 {
+			saved.EndLine = f.EndLine
+		}
 		return sourceResult{jobResult: jobResult{finding: saved}, resumed: true}
 	}
 	result := run()

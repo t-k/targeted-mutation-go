@@ -41,8 +41,17 @@ type BaselineFailure struct {
 	Packages []BaselinePackageStatus `json:"packages,omitempty"`
 }
 
+type Capabilities struct {
+	ToolVersion        string `json:"tool_version"`
+	Runner             string `json:"runner"`
+	OperandRecording   bool   `json:"operand_recording"`
+	ThresholdSynthesis bool   `json:"threshold_synthesis"`
+	Reachability       bool   `json:"reachability"`
+}
+
 type Report struct {
 	Schema            int                   `json:"schema"`
+	Capabilities      *Capabilities         `json:"capabilities,omitempty"`
 	Evaluation        string                `json:"evaluation,omitempty"`
 	BaselineFailure   *BaselineFailure      `json:"baseline_failure,omitempty"`
 	Shard             *ShardInfo            `json:"shard,omitempty"`
@@ -107,13 +116,14 @@ func isGapStatus(status string) bool {
 type Finding struct {
 	ID               string            `json:"id,omitempty"`
 	LegacyID         string            `json:"-"`
+	IdentityFile     string            `json:"-"`
 	Status           string            `json:"status"`
 	Evidence         string            `json:"evidence,omitempty"`
 	File             string            `json:"file"`
 	Line             int               `json:"line"`
 	Column           int               `json:"column"`
 	StartLine        int               `json:"-"`
-	EndLine          int               `json:"-"`
+	EndLine          int               `json:"end_line,omitempty"`
 	Expression       string            `json:"expression,omitempty"`
 	Mutation         string            `json:"mutation,omitempty"`
 	Rule             string            `json:"rule,omitempty"`

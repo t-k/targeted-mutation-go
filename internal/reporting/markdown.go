@@ -9,6 +9,74 @@ import (
 	"github.com/t-k/targeted-mutation-go/internal/campaign"
 )
 
+// FormatLocation formats file:line:col when col > 0, or file:line when column is unavailable.
+func FormatLocation(file string, line, col int) string {
+	if col > 0 {
+		return fmt.Sprintf("%s:%d:%d", file, line, col)
+	}
+	return fmt.Sprintf("%s:%d", file, line)
+}
+
+// GroupSubHunkReverts associates sub-hunk untested-change revert findings with
+// an enclosing whole-hunk revert finding in the same file for compact rendering.
+// The returned maps are keyed by slice index into findings.
+func GroupSubHunkReverts(findings []campaign.Finding) (map[int][]campaign.Finding, map[int]bool) {
+	type wholeRange struct {
+		idx        int
+		file       string
+		start, end int
+	}
+	var wholes []wholeRange
+	for i, f := range findings {
+		if f.Status == "untested-change" && f.Rule == "revert" && f.Mutation == "restore previous Git hunk" {
+			if f.EndLine <= 0 {
+				continue
+			}
+			start := f.StartLine
+			if start <= 0 {
+				start = f.Line
+			}
+			end := f.EndLine
+			if end < start {
+				continue
+			}
+			wholes = append(wholes, wholeRange{idx: i, file: f.File, start: start, end: end})
+		}
+	}
+	if len(wholes) == 0 {
+		return nil, nil
+	}
+	byWhole := make(map[int][]campaign.Finding)
+	absorbed := make(map[int]bool)
+	for i, f := range findings {
+		if f.Status != "untested-change" || f.Rule != "revert" || f.Mutation == "restore previous Git hunk" {
+			continue
+		}
+		if f.EndLine <= 0 {
+			continue
+		}
+		subStart := f.StartLine
+		if subStart <= 0 {
+			subStart = f.Line
+		}
+		subEnd := f.EndLine
+		if subEnd < subStart {
+			continue
+		}
+		for _, w := range wholes {
+			if w.file == f.File && subStart >= w.start && subEnd <= w.end {
+				byWhole[w.idx] = append(byWhole[w.idx], f)
+				absorbed[i] = true
+				break
+			}
+		}
+	}
+	if len(absorbed) == 0 {
+		return nil, nil
+	}
+	return byWhole, absorbed
+}
+
 // FileGapSummary holds per-file gap counts derived from the rendered gap findings.
 type FileGapSummary struct {
 	File          string
@@ -96,7 +164,7 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 			b.WriteString("| Location | Rule | Expression | Mutation |\n")
 			b.WriteString("| --- | --- | --- | --- |\n")
 			for _, f := range report.Findings {
-				loc := fmt.Sprintf("%s:%d:%d", f.File, f.Line, f.Column)
+				loc := FormatLocation(f.File, f.Line, f.Column)
 				fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
 					mdCellCode(loc), mdCellCode(f.Rule), mdCellCode(f.Expression), mdCellCode(f.Mutation))
 			}
@@ -155,9 +223,13 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 		} else {
 			b.WriteString("## Findings\n\n")
 		}
-		for _, f := range gaps {
+		subHunks, absorbed := GroupSubHunkReverts(gaps)
+		for i, f := range gaps {
+			if absorbed[i] {
+				continue
+			}
 			label := strings.ToUpper(strings.ReplaceAll(f.Status, "-", " "))
-			loc := fmt.Sprintf("%s:%d:%d", f.File, f.Line, f.Column)
+			loc := FormatLocation(f.File, f.Line, f.Column)
 			fmt.Fprintf(&b, "### %s %s\n\n", mdText(label), mdCode(loc))
 			if f.Rule != "" {
 				fmt.Fprintf(&b, "- **Rule:** %s\n", mdCode(f.Rule))
@@ -215,6 +287,17 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 			if f.ID != "" {
 				fmt.Fprintf(&b, "- **ID:** %s\n", mdCode(f.ID))
 			}
+			if subs := subHunks[i]; len(subs) > 0 {
+				b.WriteString("- **Contained sub-hunks:**\n")
+				for _, sub := range subs {
+					subLoc := FormatLocation(sub.File, sub.Line, sub.Column)
+					if sub.ID != "" {
+						fmt.Fprintf(&b, "  - %s: %s (ID: %s)\n", mdCode(subLoc), mdCode(sub.Mutation), mdCode(sub.ID))
+					} else {
+						fmt.Fprintf(&b, "  - %s: %s\n", mdCode(subLoc), mdCode(sub.Mutation))
+					}
+				}
+			}
 			b.WriteByte('\n')
 		}
 		if opts.Summary {
@@ -227,7 +310,7 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 		b.WriteString("| Status | Location | Rule | Detail |\n")
 		b.WriteString("| --- | --- | --- | --- |\n")
 		for _, f := range others {
-			loc := fmt.Sprintf("%s:%d:%d", f.File, f.Line, f.Column)
+			loc := FormatLocation(f.File, f.Line, f.Column)
 			detail := f.Detail
 			if detail == "" {
 				detail = f.Expression

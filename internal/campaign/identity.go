@@ -117,6 +117,7 @@ func (s *session) identify(f *Finding) {
 		anchor.occurrence = f.Line
 	}
 	idPath := s.identityPath(f.File)
+	f.IdentityFile = idPath
 	f.ID = computeFindingID(idPath, *f, anchor)
 	if idPath != f.File {
 		f.LegacyID = computeFindingID(f.File, *f, anchor)
@@ -164,6 +165,11 @@ var knownRules = []string{
 
 var knownRuleCategories = map[string][]string{
 	"string-literal": {"messages"},
+}
+
+// IsIgnoreableRule reports whether rule can be suppressed via // tmt:ignore[rule].
+func IsIgnoreableRule(rule string) bool {
+	return rule != "" && (slices.Contains(knownRules, rule) || rule == "unreached")
 }
 
 func validateExcludeRules(rules []string) error {

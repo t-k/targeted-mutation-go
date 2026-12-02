@@ -864,7 +864,7 @@ func TestEmitTodosSafetyAndGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(content), "package calc") || !strings.Contains(string(content), `t.Skip("TODO: cover input-gap at calc.go:10:5 (boundary)")`) {
+	if !strings.Contains(string(content), "package calc") || !strings.Contains(string(content), `t.Skip("TODO: cover input-gap at calc.go:10:5 (boundary) [g1]")`) {
 		t.Fatalf("unexpected todo test content:\n%s", content)
 	}
 

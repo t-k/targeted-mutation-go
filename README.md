@@ -228,6 +228,18 @@ Operator coverage and verdicts were validated against **Gremlins 0.6.0**, **gomu
 
 ## Pull requests & CI workflows
 
+### Minimal CI setup
+
+Adopt `targeted-mutation-go` incrementally in two steps: record existing gaps once, then block only newly introduced gaps in pull requests with a collapsible Markdown summary and `--require-reached` to guard against misconfigured scopes:
+
+```sh
+# 1. Record existing gaps once and commit .tmt-baseline.json:
+targeted-mutation-go baseline --out .tmt-baseline.json --full ./...
+
+# 2. In CI (e.g. GitHub Actions), gate pull requests with a collapsible Markdown summary:
+targeted-mutation-go analyze --full --require-reached --baseline .tmt-baseline.json --format markdown --markdown-summary ./... > tmt-summary.md
+```
+
 ### Common recipes
 
 ```sh

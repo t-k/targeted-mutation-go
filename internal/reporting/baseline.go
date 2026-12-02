@@ -51,20 +51,159 @@ type WriteBaselineResult struct {
 	Removed   int
 }
 
-// Suppresses reports whether a known gap may be hidden without hiding errors.
-func (b Baseline) Suppresses(finding campaign.Finding, id func(campaign.Finding) string) bool {
+// BaselineMatch describes the outcome of checking a finding against a Baseline.
+type BaselineMatch struct {
+	Suppressed bool
+	Mismatched bool
+	MatchedID  string
+	Reason     string
+	Detail     string
+}
+
+// Check evaluates whether a finding matches an entry in the baseline.
+// When an entry matches by ID, any recorded metadata (file, rule, expression,
+// mutation) must also agree with the finding; otherwise the finding is NOT
+// suppressed and Mismatched is set to true so callers can warn.
+func (b Baseline) Check(finding campaign.Finding, id func(campaign.Finding) string) BaselineMatch {
 	if !IsGap(finding.Status) {
-		return false
+		return BaselineMatch{}
 	}
-	if _, known := b.ids[findingID(finding, id)]; known {
-		return true
+	if primaryID := findingID(finding, id); primaryID != "" {
+		if entry, known := b.entries[primaryID]; known {
+			if ok, detail := matchBaselineEntry(entry, finding); ok {
+				return BaselineMatch{Suppressed: true, MatchedID: primaryID, Reason: entry.Reason}
+			} else {
+				return BaselineMatch{Mismatched: true, MatchedID: primaryID, Detail: detail}
+			}
+		}
 	}
 	if finding.LegacyID != "" {
-		if _, known := b.ids[finding.LegacyID]; known {
+		if entry, known := b.entries[finding.LegacyID]; known {
+			if ok, detail := matchBaselineEntry(entry, finding); ok {
+				return BaselineMatch{Suppressed: true, MatchedID: finding.LegacyID, Reason: entry.Reason}
+			} else {
+				return BaselineMatch{Mismatched: true, MatchedID: finding.LegacyID, Detail: detail}
+			}
+		}
+	}
+	return BaselineMatch{}
+}
+
+// Suppresses reports whether a known gap may be hidden without hiding errors.
+func (b Baseline) Suppresses(finding campaign.Finding, id func(campaign.Finding) string) bool {
+	return b.Check(finding, id).Suppressed
+}
+
+func matchBaselineEntry(entry BaselineEntry, finding campaign.Finding) (bool, string) {
+	if !matchBaselineFile(entry.File, finding.File, finding.IdentityFile) {
+		return false, fmt.Sprintf("file mismatch (baseline %q != finding %q)", entry.File, finding.File)
+	}
+	if entry.Rule != "" && entry.Rule != finding.Rule {
+		return false, fmt.Sprintf("rule mismatch (baseline %q != finding %q)", entry.Rule, finding.Rule)
+	}
+	if entry.Expression != "" && normalizeCodeWhitespace(entry.Expression) != normalizeCodeWhitespace(finding.Expression) {
+		return false, fmt.Sprintf("expression mismatch (baseline %q != finding %q)", entry.Expression, finding.Expression)
+	}
+	if entry.Mutation != "" && normalizeCodeWhitespace(entry.Mutation) != normalizeCodeWhitespace(finding.Mutation) {
+		return false, fmt.Sprintf("mutation mismatch (baseline %q != finding %q)", entry.Mutation, finding.Mutation)
+	}
+	return true, ""
+}
+
+func matchBaselineFile(entryFile, findingFile, identityFile string) bool {
+	if entryFile == "" {
+		return true
+	}
+	entryPath := filepath.Clean(filepath.ToSlash(entryFile))
+	findingPath := filepath.Clean(filepath.ToSlash(findingFile))
+	if entryPath == findingPath {
+		return true
+	}
+	idPath := findingPath
+	if identityFile != "" {
+		idPath = filepath.Clean(filepath.ToSlash(identityFile))
+		if entryPath == idPath {
 			return true
 		}
 	}
+	normEntry := stripLeadingParentDirs(entryPath)
+	normFinding := stripLeadingParentDirs(findingPath)
+	if isPathBoundarySuffix(idPath, normEntry) && isPathBoundarySuffix(idPath, normFinding) {
+		return true
+	}
 	return false
+}
+
+func stripLeadingParentDirs(p string) string {
+	for strings.HasPrefix(p, "../") {
+		p = strings.TrimPrefix(p, "../")
+	}
+	return p
+}
+
+func isPathBoundarySuffix(full, suffix string) bool {
+	if full == suffix {
+		return true
+	}
+	return suffix != "" && strings.HasSuffix(full, "/"+suffix)
+}
+
+// normalizeCodeWhitespace collapses runs of ASCII whitespace outside Go string
+// and rune literals to a single space while preserving whitespace inside quotes.
+func normalizeCodeWhitespace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := false
+	wrote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '"', '\'':
+			if inSpace && wrote {
+				b.WriteByte(' ')
+			}
+			inSpace = false
+			quote := c
+			b.WriteByte(c)
+			wrote = true
+			for i++; i < len(s); i++ {
+				ch := s[i]
+				b.WriteByte(ch)
+				if ch == '\\' && i+1 < len(s) {
+					i++
+					b.WriteByte(s[i])
+					continue
+				}
+				if ch == quote {
+					break
+				}
+			}
+		case '`':
+			if inSpace && wrote {
+				b.WriteByte(' ')
+			}
+			inSpace = false
+			b.WriteByte(c)
+			wrote = true
+			for i++; i < len(s); i++ {
+				ch := s[i]
+				b.WriteByte(ch)
+				if ch == '`' {
+					break
+				}
+			}
+		case ' ', '\t', '\n', '\r':
+			inSpace = true
+		default:
+			if inSpace && wrote {
+				b.WriteByte(' ')
+			}
+			inSpace = false
+			b.WriteByte(c)
+			wrote = true
+		}
+	}
+	return b.String()
 }
 
 // Reason returns the recorded reason for a baseline ID, if any.
@@ -193,13 +332,26 @@ func WriteBaselineWithOptions(path string, report campaign.Report, id func(campa
 		if _, exists := byID[stableID]; exists {
 			continue
 		}
-		reason := prev.reasons[stableID]
+		var reason string
+		if prevEntry, ok := prev.entries[stableID]; ok {
+			if matched, _ := matchBaselineEntry(prevEntry, finding); matched {
+				reason = prevEntry.Reason
+			}
+		}
 		if reason == "" && finding.LegacyID != "" {
-			reason = prev.reasons[finding.LegacyID]
+			if prevEntry, ok := prev.entries[finding.LegacyID]; ok {
+				if matched, _ := matchBaselineEntry(prevEntry, finding); matched {
+					reason = prevEntry.Reason
+				}
+			}
+		}
+		entryFile := finding.File
+		if finding.IdentityFile != "" {
+			entryFile = finding.IdentityFile
 		}
 		byID[stableID] = BaselineEntry{
 			ID:         stableID,
-			File:       finding.File,
+			File:       entryFile,
 			Line:       finding.Line,
 			Rule:       finding.Rule,
 			Expression: finding.Expression,

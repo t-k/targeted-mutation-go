@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/t-k/targeted-mutation-go/internal/campaign"
+	"github.com/t-k/targeted-mutation-go/internal/reporting"
 	"github.com/t-k/targeted-mutation-go/internal/target"
 )
 
@@ -199,8 +200,8 @@ func resolveExplainQuery(findings []campaign.Finding, query string) ([]campaign.
 			if label == "" {
 				label = f.Status
 			}
-			sample = append(sample, fmt.Sprintf("%s (%s at %s:%d:%d)",
-				SanitizeInline(f.ID), SanitizeInline(label), SanitizeInline(f.File), f.Line, f.Column))
+			sample = append(sample, fmt.Sprintf("%s (%s at %s)",
+				SanitizeInline(f.ID), SanitizeInline(label), reporting.FormatLocation(SanitizeInline(f.File), f.Line, f.Column)))
 		}
 		return nil, fmt.Errorf("ambiguous ID prefix %q matched %d findings: %s",
 			query, len(prefixMatches), strings.Join(sample, ", "))
@@ -210,7 +211,7 @@ func resolveExplainQuery(findings []campaign.Finding, query string) ([]campaign.
 
 func formatExplainFinding(b *strings.Builder, f campaign.Finding) {
 	label := strings.ToUpper(strings.ReplaceAll(SanitizeInline(f.Status), "-", " "))
-	fmt.Fprintf(b, "%s %s:%d:%d\n", label, SanitizeInline(f.File), f.Line, f.Column)
+	fmt.Fprintf(b, "%s %s\n", label, reporting.FormatLocation(SanitizeInline(f.File), f.Line, f.Column))
 	if f.ID != "" {
 		fmt.Fprintf(b, "  id: %s\n", SanitizeInline(f.ID))
 	}
@@ -270,7 +271,7 @@ func formatExplainFinding(b *strings.Builder, f campaign.Finding) {
 			fmt.Fprintf(b, "  counterexample: %s\n", SanitizeInline(f.LikelyEquivalent.Counterexample))
 		}
 		fmt.Fprintf(b, "  suppress: %s\n", SanitizeInline(f.LikelyEquivalent.IgnoreHint))
-	} else if f.Rule != "" {
+	} else if campaign.IsIgnoreableRule(f.Rule) && (reporting.IsGap(f.Status) || f.Status == "unreached") {
 		sel := target.FormatIgnoreSelector(f.Rule, f.Column, f.Mutation)
 		fmt.Fprintf(b, "  suppress: // tmt:ignore[%s] <reason>\n", SanitizeInline(sel))
 	}

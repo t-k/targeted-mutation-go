@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -164,14 +165,32 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	return w.dst.Write(p)
 }
 
+func toolVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
+func buildCapabilities(cfg Config) *Capabilities {
+	return &Capabilities{
+		ToolVersion:        toolVersion(),
+		Runner:             "go test",
+		OperandRecording:   !cfg.SourceOnly,
+		ThresholdSynthesis: !cfg.SourceOnly && !cfg.Conventional,
+		Reachability:       true,
+	}
+}
+
 func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Warn != nil {
 		if _, alreadyLocked := cfg.Warn.(*lockedWriter); !alreadyLocked {
 			cfg.Warn = &lockedWriter{dst: cfg.Warn}
 		}
 	}
-	report := Report{Schema: 1, Findings: make([]Finding, 0)}
+	report := Report{Schema: 1, Capabilities: buildCapabilities(cfg), Findings: make([]Finding, 0)}
 	if cfg.ReportOnly {
+		report.Capabilities = nil
 		if cfg.Checkpoint == "" {
 			return report, fmt.Errorf("--report-only requires --checkpoint")
 		}
@@ -181,17 +200,52 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		if cfg.CheckpointReset {
 			return report, fmt.Errorf("--report-only is incompatible with --checkpoint-reset-on-mismatch")
 		}
-		saved, err := checkpoint.ReadAll[Finding](cfg.Checkpoint)
+		saved, meta, err := checkpoint.ReadAllWithMetadata[Finding](cfg.Checkpoint)
 		if err != nil {
 			return report, err
+		}
+		if srcRaw, okSrc := meta["source_only"]; okSrc {
+			if convRaw, okConv := meta["conventional"]; okConv {
+				if srcOnly, err1 := strconv.ParseBool(srcRaw); err1 == nil {
+					if conventional, err2 := strconv.ParseBool(convRaw); err2 == nil {
+						caps := buildCapabilities(Config{SourceOnly: srcOnly, Conventional: conventional})
+						if recordedVer := meta["tool_version"]; recordedVer != "" {
+							caps.ToolVersion = recordedVer
+						} else {
+							caps.ToolVersion = "unknown"
+						}
+						report.Capabilities = caps
+					}
+				}
+			}
 		}
 		if cfg.Warn != nil {
 			fmt.Fprintln(cfg.Warn, "note: --report-only renders cached checkpoint verdicts only and does not verify whether all candidates were evaluated")
 		}
-		roSession := session{cfg: cfg, ignored: loadIgnoreDirectivesForFindings(cfg.Dir, saved)}
+		roDir := cfg.Dir
+		if recordedDir := meta["dir"]; recordedDir != "" {
+			if info, statErr := os.Stat(recordedDir); statErr == nil && info.IsDir() {
+				roDir = recordedDir
+			}
+		}
+		if absDir, absErr := filepath.Abs(roDir); absErr == nil {
+			roDir = absDir
+		}
+		if evalDir, evalErr := filepath.EvalSymlinks(roDir); evalErr == nil {
+			roDir = evalDir
+		}
+		roCfg := cfg
+		roCfg.Dir = roDir
+		roEnv, _ := environment(ctx, roDir)
+		roSession := session{
+			cfg:     roCfg,
+			idRoot:  resolveIdentityRoot(ctx, roDir, roEnv),
+			ignored: loadIgnoreDirectivesForFindings(roDir, saved),
+		}
 		report.Evaluation = "checkpoint-report"
 		report.Resumed = len(saved)
 		for _, f := range saved {
+			f.IdentityFile = roSession.identityPath(f.File)
 			roSession.recordFinding(&report, f, f.Detail == "killed by timeout")
 		}
 		roSession.warnKilledIgnored()
@@ -2929,6 +2983,16 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 				continue
 			}
 			if job.predicted && !s.cfg.VerifySurvivors && !s.cfg.Conventional {
+				if len(reached) > 0 {
+					pkgs := make([]string, 0, len(reached))
+					for _, bin := range reached {
+						if bin.pkg != "" {
+							pkgs = append(pkgs, bin.pkg)
+						}
+					}
+					slices.Sort(pkgs)
+					job.finding.Packages = slices.Compact(pkgs)
+				}
 				report.Skipped += len(reached)
 				if allObserved != nil {
 					*allObserved = append(*allObserved, job.finding)

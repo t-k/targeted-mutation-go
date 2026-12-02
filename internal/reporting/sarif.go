@@ -2,6 +2,7 @@ package reporting
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -160,8 +161,49 @@ func sarifText(title string, finding campaign.Finding) string {
 	if finding.Expression != "" || finding.Mutation != "" {
 		parts = append(parts, "Original expression\n"+finding.Expression+"\nMutation\n"+finding.Mutation)
 	}
+	if len(finding.Interval) == 2 {
+		lo, hi := finding.Interval[0], finding.Interval[1]
+		if len(finding.DisplayInterval) == 2 {
+			lo, hi = finding.DisplayInterval[0], finding.DisplayInterval[1]
+		}
+		parts = append(parts, "Observed-equivalent thresholds: "+lo+".."+hi)
+	}
+	if w := finding.Witness; w != nil {
+		if w.Call != "" {
+			line := fmt.Sprintf("Suggested check: %s == %t (mutant: %t)", w.Call, w.Original, w.Mutant)
+			if w.Verified {
+				line += " [verified]"
+			}
+			parts = append(parts, line)
+		} else if w.Operand != "" {
+			input := w.Input
+			if w.DisplayInput != "" {
+				input = w.DisplayInput
+			}
+			parts = append(parts, fmt.Sprintf("Distinguishing input: %s = %s (original: %t, mutant: %t)", w.Operand, input, w.Original, w.Mutant))
+		}
+	}
+	if sw := finding.SourceWitness; sw != nil && sw.Call != "" {
+		parts = append(parts, fmt.Sprintf("Verified witness: %s (original %s, mutant %s)", sw.Call, sw.Original, sw.Mutated))
+	}
+	if len(finding.Packages) > 0 {
+		parts = append(parts, "Test packages: "+strings.Join(finding.Packages, ", "))
+	}
+	if len(finding.Tests) > 0 {
+		label := "Tests"
+		switch finding.Status {
+		case "assertion-gap":
+			label = "Tests that observed the change"
+		case "input-gap":
+			label = "Tests that reached the site"
+		}
+		parts = append(parts, label+": "+strings.Join(finding.Tests, ", "))
+	}
 	if finding.Detail != "" {
 		parts = append(parts, finding.Detail)
+	}
+	if finding.LikelyEquivalent != nil && finding.LikelyEquivalent.Reason != "" {
+		parts = append(parts, "Likely equivalent: "+finding.LikelyEquivalent.Reason)
 	}
 	return strings.Join(parts, "\n")
 }

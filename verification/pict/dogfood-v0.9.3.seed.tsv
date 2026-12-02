@@ -1,0 +1,14 @@
+IDMatch	EntryFormat	FindingStatus
+primary	rich_matching	input_gap
+primary	rich_whitespace_only	input_gap
+primary	rich_literal_space_diff	assertion_gap
+primary	rich_rule_mismatch	input_gap
+primary	rich_mutation_mismatch	assertion_gap
+primary	rich_file_mismatch	input_gap
+primary	string_only	input_gap
+legacy	rich_matching	input_gap
+legacy	rich_file_mismatch	input_gap
+legacy	rich_mutation_mismatch	assertion_gap
+primary	rich_matching	killed
+primary	rich_matching	error
+none	string_only	input_gap

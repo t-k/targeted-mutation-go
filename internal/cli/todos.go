@@ -47,19 +47,37 @@ func emitTodosFile(path string, report campaign.Report) (int, error) {
 	buf.WriteString("import \"testing\"\n\n")
 	for i, g := range gaps {
 		fnName := fmt.Sprintf("TestTMTGap_%03d_%s_L%d", i+1, sanitizeGoIdent(filepath.Base(g.File)), g.Line)
-		fmt.Fprintf(&buf, "// %s at %s:%d:%d\n", strings.ToUpper(strings.ReplaceAll(g.Status, "-", " ")), SanitizeInline(g.File), g.Line, g.Column)
+		loc := reporting.FormatLocation(SanitizeInline(g.File), g.Line, g.Column)
+		fmt.Fprintf(&buf, "// %s at %s\n", strings.ToUpper(strings.ReplaceAll(g.Status, "-", " ")), loc)
 		if g.Expression != "" {
 			fmt.Fprintf(&buf, "// expression: %s\n", SanitizeInline(g.Expression))
 		}
 		if g.Mutation != "" {
 			fmt.Fprintf(&buf, "// mutation: %s\n", SanitizeInline(g.Mutation))
 		}
+		if len(g.Packages) > 0 {
+			pkgs := make([]string, len(g.Packages))
+			for idx, pName := range g.Packages {
+				pkgs[idx] = SanitizeInline(pName)
+			}
+			fmt.Fprintf(&buf, "// test packages: %s\n", strings.Join(pkgs, ", "))
+		}
+		if len(g.Tests) > 0 {
+			tests := make([]string, len(g.Tests))
+			for idx, tName := range g.Tests {
+				tests[idx] = SanitizeInline(tName)
+			}
+			fmt.Fprintf(&buf, "// source tests: %s\n", strings.Join(tests, ", "))
+		}
 		if g.ID != "" {
 			fmt.Fprintf(&buf, "// id: %s\n", SanitizeInline(g.ID))
 		}
-		msg := fmt.Sprintf("TODO: cover %s at %s:%d:%d", g.Status, SanitizeInline(g.File), g.Line, g.Column)
+		msg := fmt.Sprintf("TODO: cover %s at %s", g.Status, loc)
 		if g.Rule != "" {
 			msg += fmt.Sprintf(" (%s)", SanitizeInline(g.Rule))
+		}
+		if g.ID != "" {
+			msg += fmt.Sprintf(" [%s]", SanitizeInline(g.ID))
 		}
 		fmt.Fprintf(&buf, "func %s(t *testing.T) {\n", fnName)
 		fmt.Fprintf(&buf, "\tt.Skip(%q)\n", msg)

@@ -194,64 +194,71 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 // without modifying or locking it. An incomplete trailing line without a
 // terminating newline is ignored, matching Open's crash-recovery semantics.
 func ReadAll[T any](path string) ([]T, error) {
+	out, _, err := ReadAllWithMetadata[T](path)
+	return out, err
+}
+
+// ReadAllWithMetadata behaves like ReadAll and also returns the header metadata
+// recorded when the checkpoint journal was created.
+func ReadAllWithMetadata[T any](path string) ([]T, map[string]string, error) {
 	file, err := openReadOnly(path)
 	if err != nil {
-		return nil, fmt.Errorf("checkpoint %s: %w", path, err)
+		return nil, nil, fmt.Errorf("checkpoint %s: %w", path, err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("checkpoint %s: %w", path, err)
+		return nil, nil, fmt.Errorf("checkpoint %s: %w", path, err)
 	}
 	if info.Size() == 0 {
-		return nil, fmt.Errorf("checkpoint %s: %w: empty file", path, ErrCorrupt)
+		return nil, nil, fmt.Errorf("checkpoint %s: %w: empty file", path, ErrCorrupt)
 	}
 	if info.Size() > maxFileSize {
-		return nil, fmt.Errorf("checkpoint %s: %w: file exceeds %d bytes", path, ErrCorrupt, maxFileSize)
+		return nil, nil, fmt.Errorf("checkpoint %s: %w: file exceeds %d bytes", path, ErrCorrupt, maxFileSize)
 	}
 	reader := bufio.NewReaderSize(file, maxLineSize+1)
 	first, err := reader.ReadSlice('\n')
 	if err != nil || len(first) > maxLineSize {
-		return nil, fmt.Errorf("checkpoint %s: %w: incomplete or oversized header", path, ErrCorrupt)
+		return nil, nil, fmt.Errorf("checkpoint %s: %w: incomplete or oversized header", path, ErrCorrupt)
 	}
 	var h header
 	if err := decode(first, &h); err != nil || h.Version != version || !validText(h.Fingerprint) {
-		return nil, fmt.Errorf("checkpoint %s: %w: malformed or unsupported header", path, ErrCorrupt)
+		return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed or unsupported header", path, ErrCorrupt)
 	}
 	seen := make(map[string]json.RawMessage)
 	var out []T
 	for lineNumber := 2; ; lineNumber++ {
 		line, err := reader.ReadSlice('\n')
 		if len(line) > maxLineSize || errors.Is(err, bufio.ErrBufferFull) {
-			return nil, fmt.Errorf("checkpoint %s: %w: line %d exceeds %d bytes", path, ErrCorrupt, lineNumber, maxLineSize)
+			return nil, nil, fmt.Errorf("checkpoint %s: %w: line %d exceeds %d bytes", path, ErrCorrupt, lineNumber, maxLineSize)
 		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("checkpoint %s: %w", path, err)
+			return nil, nil, fmt.Errorf("checkpoint %s: %w", path, err)
 		}
 		var r record
 		if err := decode(line, &r); err != nil || !validText(r.Key) || len(r.Result) == 0 {
-			return nil, fmt.Errorf("checkpoint %s: %w: malformed record on line %d", path, ErrCorrupt, lineNumber)
+			return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed record on line %d", path, ErrCorrupt, lineNumber)
 		}
 		val, err := decodeResult[T](r.Result)
 		if err != nil {
-			return nil, fmt.Errorf("checkpoint %s: %w: result type on line %d: %v", path, ErrCorrupt, lineNumber, err)
+			return nil, nil, fmt.Errorf("checkpoint %s: %w: result type on line %d: %v", path, ErrCorrupt, lineNumber, err)
 		}
 		if previous, exists := seen[r.Key]; exists {
 			if !bytes.Equal(previous, r.Result) {
-				return nil, fmt.Errorf("checkpoint %s: %w: conflicting result for %q on line %d", path, ErrCorrupt, r.Key, lineNumber)
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: conflicting result for %q on line %d", path, ErrCorrupt, r.Key, lineNumber)
 			}
 			continue
 		}
 		if len(seen) == maxResults {
-			return nil, fmt.Errorf("checkpoint %s: %w: more than %d results", path, ErrCorrupt, maxResults)
+			return nil, nil, fmt.Errorf("checkpoint %s: %w: more than %d results", path, ErrCorrupt, maxResults)
 		}
 		seen[r.Key] = r.Result
 		out = append(out, val)
 	}
-	return out, nil
+	return out, h.Metadata, nil
 }
 
 func validText(value string) bool {

@@ -342,9 +342,16 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	if *baselinePath != "" {
 		filtered := report.Findings[:0]
 		for _, finding := range report.Findings {
-			if baseline.Suppresses(finding, findingID) {
+			match := baseline.Check(finding, findingID)
+			if match.Suppressed {
 				report.Suppressed++
 			} else {
+				if match.Mismatched {
+					fmt.Fprintf(safeErr, "warning: baseline entry %s at %s did not match finding metadata (%s); not suppressing\n",
+						SanitizeInline(match.MatchedID),
+						reporting.FormatLocation(SanitizeInline(finding.File), finding.Line, finding.Column),
+						SanitizeInline(match.Detail))
+				}
 				filtered = append(filtered, finding)
 			}
 		}
@@ -482,7 +489,7 @@ func verifiedCheckKey(f campaign.Finding) (string, bool) {
 
 func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix string, includeWitness bool, mergedFiles map[string]bool) {
 	label := strings.ToUpper(strings.ReplaceAll(SanitizeInline(finding.Status), "-", " "))
-	fmt.Fprintf(text, "%s%s %s:%d:%d\n", prefix, label, SanitizeInline(finding.File), finding.Line, finding.Column)
+	fmt.Fprintf(text, "%s%s %s\n", prefix, label, reporting.FormatLocation(SanitizeInline(finding.File), finding.Line, finding.Column))
 	if finding.Expression != "" {
 		fmt.Fprintf(text, "  expression: %s\n", SanitizeInline(finding.Expression))
 	}
@@ -537,8 +544,11 @@ func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix st
 	}
 	if len(finding.Tests) != 0 {
 		label := "failing tests"
-		if finding.Status == "assertion-gap" {
+		switch finding.Status {
+		case "assertion-gap":
 			label = "tests that observed the change"
+		case "input-gap":
+			label = "tests that reached the site"
 		}
 		tests := make([]string, len(finding.Tests))
 		for i, name := range finding.Tests {
@@ -614,15 +624,27 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 			mergedFiles[file] = true
 		}
 	}
+	subHunks, absorbedSubHunks := reporting.GroupSubHunkReverts(visible)
 	emitted := make([]bool, len(visible))
 	for i, finding := range visible {
-		if emitted[i] {
+		if emitted[i] || absorbedSubHunks[i] {
 			continue
 		}
 		key, ok := verifiedCheckKey(finding)
 		if !ok || len(groups[key]) < 2 {
 			emitted[i] = true
 			writeFindingBody(&text, finding, "", true, mergedFiles)
+			if subs := subHunks[i]; len(subs) > 0 {
+				text.WriteString("  contained sub-hunks:\n")
+				for _, sub := range subs {
+					subLoc := reporting.FormatLocation(SanitizeInline(sub.File), sub.Line, sub.Column)
+					if sub.ID != "" {
+						fmt.Fprintf(&text, "    - %s: %s (id: %s)\n", subLoc, SanitizeInline(sub.Mutation), SanitizeInline(sub.ID))
+					} else {
+						fmt.Fprintf(&text, "    - %s: %s\n", subLoc, SanitizeInline(sub.Mutation))
+					}
+				}
+			}
 			text.WriteByte('\n')
 			continue
 		}

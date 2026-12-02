@@ -1,0 +1,5 @@
+IDMatch: primary, legacy, none
+EntryFormat: string_only, rich_matching, rich_whitespace_only, rich_literal_space_diff, rich_rule_mismatch, rich_mutation_mismatch, rich_file_mismatch
+FindingStatus: input_gap, assertion_gap, killed, error
+
+IF [IDMatch] = "none" THEN [EntryFormat] = "string_only";
