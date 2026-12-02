@@ -16,7 +16,8 @@ func TestBaselineMetadataGuardPICT(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read PICT table: %v", err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lines := strings.Split(strings.TrimSpace(normalized), "\n")
 	if len(lines) < 2 {
 		t.Fatalf("empty PICT table")
 	}

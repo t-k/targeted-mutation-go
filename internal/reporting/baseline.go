@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -110,18 +111,22 @@ func matchBaselineEntry(entry BaselineEntry, finding campaign.Finding) (bool, st
 	return true, ""
 }
 
+func normalizeBaselinePath(p string) string {
+	return path.Clean(strings.ReplaceAll(p, "\\", "/"))
+}
+
 func matchBaselineFile(entryFile, findingFile, identityFile string) bool {
 	if entryFile == "" {
 		return true
 	}
-	entryPath := filepath.Clean(filepath.ToSlash(entryFile))
-	findingPath := filepath.Clean(filepath.ToSlash(findingFile))
+	entryPath := normalizeBaselinePath(entryFile)
+	findingPath := normalizeBaselinePath(findingFile)
 	if entryPath == findingPath {
 		return true
 	}
 	idPath := findingPath
 	if identityFile != "" {
-		idPath = filepath.Clean(filepath.ToSlash(identityFile))
+		idPath = normalizeBaselinePath(identityFile)
 		if entryPath == idPath {
 			return true
 		}
