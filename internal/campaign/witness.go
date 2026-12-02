@@ -32,7 +32,7 @@ func (s *session) verifySourceWitnesses(ctx context.Context, report *Report) {
 	}
 	var candidates []int
 	for i, f := range report.Findings {
-		if _, present := jobs[f.ID]; present && f.Status == "source-survivor" {
+		if job, present := jobs[f.ID]; present && f.Status == "source-survivor" && len(sourceWitnessCalls(job)) > 0 {
 			candidates = append(candidates, i)
 		}
 	}
@@ -299,6 +299,31 @@ func (s *session) externalWitnessTarget(sourceFile string) (target.Package, bool
 		return target.Package{}, false
 	}
 	if len(s.consumers) == 0 {
+		// In --source-only mode there are no probe consumers; infer from resolved test packages.
+		var candidates []string
+		if deps := s.testPkgsForTarget[srcPkg.Path]; len(deps) > 0 {
+			candidates = deps
+		} else {
+			for _, pkg := range s.testPackages {
+				if pkg.Path != "" {
+					candidates = append(candidates, pkg.Path)
+				}
+			}
+		}
+		if len(candidates) == 0 {
+			return target.Package{}, false
+		}
+		for _, p := range candidates {
+			if p == srcPkg.Path {
+				return target.Package{}, false
+			}
+		}
+		firstExternal := candidates[0]
+		for _, pkg := range s.testPackages {
+			if pkg.Path == firstExternal {
+				return pkg, pkg.Path != srcPkg.Path
+			}
+		}
 		return target.Package{}, false
 	}
 	for _, bin := range s.consumers {

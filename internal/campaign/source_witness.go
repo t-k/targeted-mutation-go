@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/format"
 	"go/parser"
 	"go/token"
@@ -36,6 +37,7 @@ const sourceWitnessEnvironment = "TMT_GO_SOURCE_WITNESS_OUTPUT"
 
 type sourceWitnessTrial struct {
 	test, file, marker string
+	buildConstraint    string
 	pkg                target.Package
 	idents             shadowedIdents
 }
@@ -56,6 +58,7 @@ func (s *session) sourceWitness(ctx context.Context, job sourceJob) (*SourceWitn
 		return nil, nil
 	}
 	trial.idents = packageShadowedIdents(trial.pkg.Dir, job.source)
+	trial.buildConstraint = sourceBuildConstraint(job.edit.File, job.source)
 	dir, err := os.MkdirTemp(s.scratch, "source-witness-")
 	if err != nil {
 		return nil, err
@@ -128,6 +131,9 @@ func (s *session) formatSourceWitnessForTarget(witness *SourceWitness, trial sou
 		gotVar = "tmtGot"
 	}
 	var body strings.Builder
+	if trial.buildConstraint != "" {
+		body.WriteString(trial.buildConstraint)
+	}
 	pkgImport := fmt.Sprintf("\t%q\n", trial.pkg.Path)
 	if path.Base(trial.pkg.Path) != trial.pkg.Name {
 		pkgImport = fmt.Sprintf("\t%s %q\n", trial.pkg.Name, trial.pkg.Path)
@@ -284,6 +290,9 @@ if tmtErr := tmtWitnessOS.WriteFile(tmtWitnessOS.Getenv(%q), tmtData, 0600); tmt
 
 func (trial sourceWitnessTrial) assertion(witness SourceWitness, proof bool) string {
 	var body strings.Builder
+	if !proof && trial.buildConstraint != "" {
+		body.WriteString(trial.buildConstraint)
+	}
 	fmt.Fprintf(&body, "package %s\n", trial.pkg.Name)
 	expected := trial.expectedExpr(witness.Original)
 	if proof {
@@ -430,6 +439,7 @@ func mergeGoWitnessSnippets(baseFile string, entries []*SourceWitness) []Witness
 	}
 	type importKey struct{ alias, path string }
 	type fileBucket struct {
+		buildTag    string
 		pkgName     string
 		seenImports map[importKey]bool
 		localNames  map[string]string // localName -> quotedPath
@@ -439,6 +449,7 @@ func mergeGoWitnessSnippets(baseFile string, entries []*SourceWitness) []Witness
 	}
 	var buckets []*fileBucket
 	for _, w := range unique {
+		buildTag := extractGoBuildHeader(w.Code)
 		fset := token.NewFileSet()
 		parsed, err := parser.ParseFile(fset, "", w.Code, 0)
 		if err != nil {
@@ -446,7 +457,7 @@ func mergeGoWitnessSnippets(baseFile string, entries []*SourceWitness) []Witness
 		}
 		var target *fileBucket
 		for _, b := range buckets {
-			if b.pkgName != parsed.Name.Name {
+			if b.pkgName != parsed.Name.Name || b.buildTag != buildTag {
 				continue
 			}
 			conflict := false
@@ -468,6 +479,7 @@ func mergeGoWitnessSnippets(baseFile string, entries []*SourceWitness) []Witness
 		}
 		if target == nil {
 			target = &fileBucket{
+				buildTag:    buildTag,
 				pkgName:     parsed.Name.Name,
 				seenImports: make(map[importKey]bool),
 				localNames:  make(map[string]string),
@@ -521,6 +533,9 @@ func mergeGoWitnessSnippets(baseFile string, entries []*SourceWitness) []Witness
 			return strings.Compare(a.alias, b.alias)
 		})
 		var b strings.Builder
+		if target.buildTag != "" {
+			b.WriteString(target.buildTag)
+		}
 		fmt.Fprintf(&b, "package %s\n\n", target.pkgName)
 		if len(target.imports) == 1 {
 			if target.imports[0].alias != "" {
@@ -557,4 +572,82 @@ func mergeGoWitnessSnippets(baseFile string, entries []*SourceWitness) []Witness
 		out = append(out, WitnessFile{File: dest, Code: code})
 	}
 	return out
+}
+
+var knownGOOS = map[string]bool{
+	"aix": true, "android": true, "darwin": true, "dragonfly": true, "freebsd": true,
+	"hurd": true, "illumos": true, "ios": true, "js": true, "linux": true,
+	"nacl": true, "netbsd": true, "openbsd": true, "plan9": true, "solaris": true,
+	"wasip1": true, "windows": true, "zos": true,
+}
+
+var knownGOARCH = map[string]bool{
+	"386": true, "amd64": true, "amd64p32": true, "arm": true, "arm64": true,
+	"arm64be": true, "armbe": true, "loong64": true, "mips": true, "mips64": true,
+	"mips64le": true, "mips64p32": true, "mips64p32le": true, "mipsle": true,
+	"ppc": true, "ppc64": true, "ppc64le": true, "riscv": true, "riscv64": true,
+	"s390": true, "s390x": true, "sparc": true, "sparc64": true, "wasm": true,
+}
+
+func sourceBuildConstraint(sourceFile string, source []byte) string {
+	var expr constraint.Expr
+	var plusExpr constraint.Expr
+	for line := range strings.SplitSeq(string(source), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "package ") {
+			break
+		}
+		if constraint.IsGoBuild(trimmed) {
+			if parsed, err := constraint.Parse(trimmed); err == nil {
+				expr = parsed
+			}
+			break
+		}
+		if constraint.IsPlusBuild(trimmed) {
+			if parsed, err := constraint.Parse(trimmed); err == nil {
+				if plusExpr == nil {
+					plusExpr = parsed
+				} else {
+					plusExpr = &constraint.AndExpr{X: plusExpr, Y: parsed}
+				}
+			}
+		}
+	}
+	if expr == nil {
+		expr = plusExpr
+	}
+	stem := strings.TrimSuffix(filepath.Base(sourceFile), ".go")
+	stem = strings.TrimSuffix(stem, "_test")
+	parts := strings.Split(stem, "_")
+	var fileTags []string
+	if len(parts) >= 3 && knownGOOS[parts[len(parts)-2]] && knownGOARCH[parts[len(parts)-1]] {
+		fileTags = append(fileTags, parts[len(parts)-2], parts[len(parts)-1])
+	} else if len(parts) >= 2 && (knownGOOS[parts[len(parts)-1]] || knownGOARCH[parts[len(parts)-1]]) {
+		fileTags = append(fileTags, parts[len(parts)-1])
+	}
+	for _, tag := range fileTags {
+		tagExpr := &constraint.TagExpr{Tag: tag}
+		if expr == nil {
+			expr = tagExpr
+		} else {
+			expr = &constraint.AndExpr{X: expr, Y: tagExpr}
+		}
+	}
+	if expr == nil {
+		return ""
+	}
+	return "//go:build " + expr.String() + "\n\n"
+}
+
+func extractGoBuildHeader(code string) string {
+	for line := range strings.SplitSeq(code, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "package ") {
+			break
+		}
+		if constraint.IsGoBuild(trimmed) {
+			return trimmed + "\n\n"
+		}
+	}
+	return ""
 }

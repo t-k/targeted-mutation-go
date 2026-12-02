@@ -87,7 +87,7 @@ func (s *session) findingInScope(changed target.Scope, f Finding) bool {
 }
 
 func (s *session) comparePrevious(ctx context.Context, report *Report, changed target.Scope, files []target.Replacement, reached [][]*consumer, allObserved []Finding, noCurrentTests bool) error {
-	candidates := s.previousCandidates(allObserved, changed, reached, noCurrentTests)
+	candidates := s.previousCandidates(ctx, allObserved, changed, reached, noCurrentTests)
 	s.resetReportToScope(report, changed, reached, allObserved)
 	if len(candidates) == 0 {
 		return nil
@@ -454,9 +454,11 @@ func (s *session) uncheckedPrevious(report *Report, file, detail string) {
 	s.recordFinding(report, f, false)
 }
 
-func (s *session) previousCandidates(allObserved []Finding, changed target.Scope, reached [][]*consumer, noCurrentTests bool) []previousCandidate {
+func (s *session) previousCandidates(ctx context.Context, allObserved []Finding, changed target.Scope, reached [][]*consumer, noCurrentTests bool) []previousCandidate {
 	survivors := make(map[string]Finding)
+	evaluated := make(map[string]bool, len(allObserved))
 	for _, f := range allObserved {
+		evaluated[f.ID] = true
 		switch f.Status {
 		case "input-gap", "assertion-gap", "source-survivor":
 			if !s.findingInScope(changed, f) && !s.isIgnored(f) {
@@ -465,6 +467,7 @@ func (s *session) previousCandidates(allObserved []Finding, changed target.Scope
 		}
 	}
 	var result []previousCandidate
+	var deferred []probeJob
 	for _, site := range s.sites {
 		if site.String || site.IsSchemata() || changed.Contains(site.File, site.StartLine, site.EndLine) {
 			continue
@@ -480,12 +483,39 @@ func (s *session) previousCandidates(allObserved []Finding, changed target.Scope
 			}
 			f, recorded := survivors[job.finding.ID]
 			if !recorded {
-				if len(reached[site.ID]) != 0 || !s.enabled(job.finding) {
+				if !s.enabled(job.finding) {
+					continue
+				}
+				if len(reached[site.ID]) != 0 {
+					// Threshold/margin candidates whose distinguishing value was observed in current tests
+					// are skipped by default PlanSite; when tests changed (--since), replay them against
+					// current tests so weakened assertions (e.g. calling Free(49) without asserting) are caught.
+					if !evaluated[job.finding.ID] && (candidate.Kind == "threshold" || candidate.Kind == "margin") {
+						for _, bin := range reached[site.ID] {
+							if candidate.Infects(site.Op, bin.seen[site.ID]) {
+								job.consumers = append(job.consumers, bin)
+							}
+						}
+						if len(job.consumers) > 0 {
+							deferred = append(deferred, job)
+						}
+					}
 					continue
 				}
 				f = job.finding
 			}
 			result = append(result, previousCandidate{finding: f, probe: &job})
+		}
+	}
+	if len(deferred) > 0 {
+		checked := parallel(ctx, s.cfg.Jobs, len(deferred), func(i int) jobResult {
+			return s.replay(ctx, deferred[i])
+		})
+		for i, res := range checked {
+			if res.err == nil && res.finding.Status == "assertion-gap" {
+				job := deferred[i]
+				result = append(result, previousCandidate{finding: res.finding, probe: &job})
+			}
 		}
 	}
 	seenSource := make(map[string]bool)

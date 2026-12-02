@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"go/types"
 	"math"
+	mathbits "math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1915,6 +1916,75 @@ func computeAttainable(domain *analysis.Domain, expr ast.Expr, info *types.Info,
 					bounds.Conservative = true
 				}
 				return bounds, innerBitwise, true
+			}
+			bounds.Conservative = true
+			return bounds, false, true
+		case token.MUL:
+			value := info.Types[e.Y].Value
+			varExpr := e.X
+			if value == nil {
+				value = info.Types[e.X].Value
+				varExpr = e.Y
+			}
+			if value == nil || value.Kind() != constant.Int {
+				return analysis.Attainable{}, false, false
+			}
+			var absFactor uint64
+			if constant.Sign(value) < 0 {
+				neg := constant.UnaryOp(token.SUB, value, 0)
+				v, ok := constant.Uint64Val(neg)
+				if !ok {
+					return analysis.Attainable{}, false, false
+				}
+				absFactor = v
+			} else {
+				v, ok := constant.Uint64Val(value)
+				if !ok {
+					return analysis.Attainable{}, false, false
+				}
+				absFactor = v
+			}
+			if absFactor == 0 {
+				zero := uint64(0)
+				if domain.Signed {
+					zero = analysis.RankSigned(0)
+				}
+				return analysis.Attainable{Low: zero, High: zero, ExactRanks: []uint64{zero}}, true, true
+			}
+			shift := int64(mathbits.TrailingZeros64(absFactor))
+			if shift >= bits {
+				zero := uint64(0)
+				if domain.Signed {
+					zero = analysis.RankSigned(0)
+				}
+				return analysis.Attainable{Low: zero, High: zero, ExactRanks: []uint64{zero}}, true, true
+			}
+			if shift == 0 {
+				if isUnconstrainedValueExpr(varExpr, info) {
+					return analysis.Attainable{}, false, false
+				}
+				return analysis.Attainable{}, false, false
+			}
+			zeroBits := (uint64(1) << shift) - 1
+			var bounds analysis.Attainable
+			if domain.Signed {
+				maxPos := (domain.WidthMask >> 1) & ^zeroBits
+				bounds = analysis.Attainable{Low: domain.Low, High: analysis.RankSigned(int64(maxPos)), ZeroBits: zeroBits}
+			} else {
+				bounds = analysis.Attainable{Low: 0, High: domain.WidthMask & ^zeroBits, ZeroBits: zeroBits}
+			}
+			if isUnconstrainedValueExpr(varExpr, info) {
+				// Over fixed-width two's complement arithmetic mod 2^W, multiplying by any odd factor
+				// is a bijection, so the image of v * (odd * 2^shift) equals the image of v << shift.
+				return bounds, true, true
+			}
+			if inner, innerBitwise, innerOK := computeAttainable(domain, varExpr, info, bits); innerOK {
+				bounds.ZeroBits |= inner.ZeroBits << shift
+				tightenBitwiseHigh(domain, &bounds)
+				if !innerBitwise || (absFactor>>shift) != 1 || constant.Sign(value) < 0 {
+					bounds.Conservative = true
+				}
+				return bounds, innerBitwise && (absFactor>>shift) == 1 && constant.Sign(value) > 0, true
 			}
 			bounds.Conservative = true
 			return bounds, false, true

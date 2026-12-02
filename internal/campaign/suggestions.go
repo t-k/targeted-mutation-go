@@ -133,7 +133,11 @@ func (s *session) recordSuggestedAssertion(ctx context.Context, f *Finding, bin 
 			}
 		}
 		if job.site.Callable == "" {
-			lines = append(lines, fmt.Sprintf("assertion code not synthesized: expression is not a direct top-level function return; check the call in %s", name))
+			if job.site.Domain == nil {
+				lines = append(lines, fmt.Sprintf("assertion code not synthesized: comparison between non-constant operands cannot synthesize a single-argument call; check the call in %s", name))
+			} else {
+				lines = append(lines, fmt.Sprintf("assertion code not synthesized: expression is not a direct top-level function return; check the call in %s", name))
+			}
 		}
 		if len(lines) > 0 {
 			f.Detail = strings.Join(lines, "\n")

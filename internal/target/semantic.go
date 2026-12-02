@@ -528,6 +528,17 @@ func (e *sourceEdits) immutableLocalInit(target *types.Var, fn ast.Node) (ast.Ex
 					return false
 				}
 			}
+		case *ast.SelectorExpr:
+			if id, ok := ast.Unparen(n.X).(*ast.Ident); ok && info.Uses[id] == target {
+				if sel, ok := info.Selections[n]; ok && sel.Kind() == types.MethodVal {
+					if sig, ok := sel.Obj().Type().(*types.Signature); ok && sig.Recv() != nil {
+						if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+							mutated = true
+							return false
+						}
+					}
+				}
+			}
 		}
 		return true
 	})
