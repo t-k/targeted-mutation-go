@@ -19,7 +19,8 @@ import (
 func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fromPath := fs.String("from", "", "path to a JSON or JSONL report file (defaults to stdin)")
+	fromPath := fs.String("from", "", "path to a JSON or JSONL report file (defaults to stdin, then cached last report)")
+	dir := fs.String("dir", ".", "project directory used when loading the cached last report")
 	reordered, reorderErr := reorderAnalyzeArgs(fs, args)
 	if reorderErr != nil {
 		fmt.Fprintln(errOut, reorderErr)
@@ -35,7 +36,7 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 1
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(errOut, "Usage: targeted-mutation-go explain <id|file:line[:col]> [--from FILE]")
+		fmt.Fprintln(errOut, "Usage: targeted-mutation-go explain <id|file:line[:col]> [--from FILE] [--dir DIR]")
 		return 1
 	}
 	query := strings.TrimSpace(fs.Arg(0))
@@ -46,6 +47,7 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 
 	var data []byte
 	var err error
+	var cachePath string
 	if *fromPath != "" {
 		data, err = os.ReadFile(*fromPath)
 		if err != nil {
@@ -53,26 +55,35 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 1
 		}
 	} else {
-		if in == nil {
-			fmt.Fprintln(errOut, "no input provided; pass --from <FILE> or pipe a JSON/JSONL report to stdin")
+		stdinData, hasStdin, stdinErr := readExplainStdin(in)
+		if stdinErr != nil {
+			fmt.Fprintf(errOut, "read stdin: %v\n", stdinErr)
 			return 1
 		}
-		if f, ok := in.(*os.File); ok {
-			if info, statErr := f.Stat(); statErr == nil && info.Mode()&os.ModeCharDevice != 0 {
-				fmt.Fprintln(errOut, "stdin is a terminal; pass --from <FILE> or pipe a JSON/JSONL report to stdin")
+		if hasStdin {
+			data = stdinData
+		} else {
+			var found bool
+			cachePath, found = findCachedReportPath(*dir)
+			if !found {
+				fmt.Fprintln(errOut, "no report on stdin and no cached report for this project; pass --from <FILE>, pipe a JSON/JSONL report to stdin, or run analyze first")
 				return 1
 			}
-		}
-		data, err = io.ReadAll(in)
-		if err != nil {
-			fmt.Fprintf(errOut, "read stdin: %v\n", err)
-			return 1
+			data, err = readCachedReport(cachePath)
+			if err != nil {
+				fmt.Fprintf(errOut, "read cached report %q: %v (pass --from <FILE> or re-run analyze)\n", cachePath, err)
+				return 1
+			}
 		}
 	}
 
 	findings, err := parseReportFindings(data)
 	if err != nil {
-		fmt.Fprintf(errOut, "parse report: %v\n", err)
+		if cachePath != "" {
+			fmt.Fprintf(errOut, "parse cached report %q: %v (pass --from <FILE> or re-run analyze)\n", cachePath, err)
+		} else {
+			fmt.Fprintf(errOut, "parse report: %v\n", err)
+		}
 		return 1
 	}
 	matches, err := resolveExplainQuery(findings, query)
@@ -93,6 +104,27 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func readExplainStdin(in io.Reader) ([]byte, bool, error) {
+	if in == nil {
+		return nil, false, nil
+	}
+	if f, ok := in.(*os.File); ok {
+		if info, statErr := f.Stat(); statErr == nil && info.Mode()&os.ModeCharDevice != 0 {
+			// Character devices include interactive terminals and /dev/null;
+			// do not block waiting for interactive input.
+			return nil, false, nil
+		}
+	}
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, false, nil
+	}
+	return data, true, nil
 }
 
 func parseReportFindings(data []byte) ([]campaign.Finding, error) {

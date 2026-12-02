@@ -294,6 +294,11 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		}
 		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, *emitTodosPath)
 	}
+	if !cfg.List && !cfg.ReportOnly {
+		if cachePath, cacheErr := cachedReportPath(cfg.Dir); cacheErr == nil {
+			cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, filepath.Dir(cachePath))
+		}
+	}
 	report, err := campaign.Run(ctx, cfg)
 	if err != nil {
 		fmt.Fprintln(safeErr, err)
@@ -381,6 +386,9 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		} else {
 			fmt.Fprintf(safeErr, "wrote %d TODO test stub(s) to %s\n", written, *emitTodosPath)
 		}
+	}
+	if !cfg.List && !cfg.ReportOnly {
+		_ = writeLastReportCache(cfg.Dir, report)
 	}
 	switch *format {
 	case "json", "jsonl":
@@ -478,7 +486,7 @@ func writeStructuredReport(out io.Writer, format string, report campaign.Report)
 func usage(out io.Writer) {
 	fmt.Fprintln(out, "Usage: targeted-mutation-go analyze [flags] [packages...]")
 	fmt.Fprintln(out, "       targeted-mutation-go baseline --out <FILE> [flags] [packages...]")
-	fmt.Fprintln(out, "       targeted-mutation-go explain <id|file:line[:col]> [--from FILE]")
+	fmt.Fprintln(out, "       targeted-mutation-go explain <id|file:line[:col]> [--from FILE] [--dir DIR]")
 	fmt.Fprintln(out, "       targeted-mutation-go version")
 	fmt.Fprintln(out, "Package patterns default to ./...; pass analyze --help for all options.")
 }

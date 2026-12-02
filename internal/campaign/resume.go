@@ -45,6 +45,31 @@ func (s *session) openCheckpoint(ctx context.Context) error {
 	return err
 }
 
+func isExcludedCheckpointPath(path string, excluded map[string]bool) bool {
+	if len(excluded) == 0 {
+		return false
+	}
+	check := func(candidate string) bool {
+		if excluded[candidate] {
+			return true
+		}
+		for excl := range excluded {
+			if strings.HasPrefix(candidate, excl+string(filepath.Separator)) {
+				return true
+			}
+		}
+		return false
+	}
+	clean := filepath.Clean(path)
+	if check(clean) {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return check(filepath.Clean(resolved))
+	}
+	return false
+}
+
 func canonicalCheckpointPath(raw string) string {
 	if raw == "" {
 		return ""
@@ -53,10 +78,27 @@ func canonicalCheckpointPath(raw string) string {
 	if err != nil {
 		return ""
 	}
-	if parent, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-		path = filepath.Join(parent, filepath.Base(path))
+	path = filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved)
 	}
-	return filepath.Clean(path)
+	var suffix []string
+	cur := path
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved)
+		}
+	}
+	return path
 }
 
 func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (string, map[string]string, error) {
@@ -155,11 +197,7 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 		return hashFile(filesState, path, realWorkspace, addTree)
 	}
 	addFixtureFile = func(path string) error {
-		clean := filepath.Clean(path)
-		if excludedFixtures[clean] {
-			return nil
-		}
-		if resolved, err := filepath.EvalSymlinks(clean); err == nil && excludedFixtures[filepath.Clean(resolved)] {
+		if isExcludedCheckpointPath(path, excludedFixtures) {
 			return nil
 		}
 		return addFile(path)
@@ -367,11 +405,7 @@ func (s *session) fingerprintDependencies(ctx context.Context, journalClean stri
 		return nil
 	}
 	collectFixtureFile := func(path string) error {
-		clean := filepath.Clean(path)
-		if excludedFixtures[clean] {
-			return nil
-		}
-		if resolved, err := filepath.EvalSymlinks(clean); err == nil && excludedFixtures[filepath.Clean(resolved)] {
+		if isExcludedCheckpointPath(path, excludedFixtures) {
 			return nil
 		}
 		return collectFile(path)
