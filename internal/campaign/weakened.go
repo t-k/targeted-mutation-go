@@ -87,11 +87,14 @@ func (s *session) findingInScope(changed target.Scope, f Finding) bool {
 }
 
 func (s *session) comparePrevious(ctx context.Context, report *Report, changed target.Scope, files []target.Replacement, reached [][]*consumer, allObserved []Finding, noCurrentTests bool) error {
-	candidates, err := s.previousCandidates(ctx, report, allObserved, changed, reached, noCurrentTests)
+	candidates, unsettled, err := s.previousCandidates(ctx, report, allObserved, changed, reached, noCurrentTests)
 	if err != nil {
 		return err
 	}
 	s.resetReportToScope(report, changed, reached, allObserved)
+	for _, f := range unsettled {
+		s.recordFinding(report, f, false)
+	}
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -457,7 +460,7 @@ func (s *session) uncheckedPrevious(report *Report, file, detail string) {
 	s.recordFinding(report, f, false)
 }
 
-func (s *session) previousCandidates(ctx context.Context, report *Report, allObserved []Finding, changed target.Scope, reached [][]*consumer, noCurrentTests bool) ([]previousCandidate, error) {
+func (s *session) previousCandidates(ctx context.Context, report *Report, allObserved []Finding, changed target.Scope, reached [][]*consumer, noCurrentTests bool) ([]previousCandidate, []Finding, error) {
 	survivors := make(map[string]Finding)
 	evaluated := make(map[string]bool, len(allObserved))
 	for _, f := range allObserved {
@@ -510,6 +513,7 @@ func (s *session) previousCandidates(ctx context.Context, report *Report, allObs
 			result = append(result, previousCandidate{finding: f, probe: &job})
 		}
 	}
+	var unsettled []Finding
 	if len(deferred) > 0 {
 		checked := parallel(ctx, s.cfg.Jobs, len(deferred), func(i int) jobResult {
 			return s.replay(ctx, deferred[i])
@@ -517,7 +521,7 @@ func (s *session) previousCandidates(ctx context.Context, report *Report, allObs
 		for i, res := range checked {
 			report.Replays += res.runs
 			if res.err != nil {
-				return nil, res.err
+				return nil, nil, res.err
 			}
 			switch res.finding.Status {
 			case "assertion-gap":
@@ -528,8 +532,8 @@ func (s *session) previousCandidates(ctx context.Context, report *Report, allObs
 			case "killed", "":
 				// Killed by current tests; not weakened.
 			default:
-				// Preserve timeout/unstable/error outcomes so they are not silently dropped.
-				s.recordFinding(report, res.finding, false)
+				// Preserve timeout/unstable/error outcomes after resetReportToScope.
+				unsettled = append(unsettled, res.finding)
 			}
 		}
 	}
@@ -557,5 +561,5 @@ func (s *session) previousCandidates(ctx context.Context, report *Report, allObs
 			result = append(result, previousCandidate{finding: job.finding, source: job})
 		}
 	}
-	return result, nil
+	return result, unsettled, nil
 }

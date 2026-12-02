@@ -45,6 +45,7 @@ type Package struct {
 	ProbeSkippedGoVersion   string
 	Files                   []*File
 	Paths                   []string
+	ScannedFiles            []string
 }
 
 // AutoSuppressedEdit records a mutation automatically skipped as statically equivalent.
@@ -423,6 +424,7 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 			if !options.IncludeGenerated && ast.IsGenerated(syntax) {
 				continue
 			}
+			p.ScannedFiles = append(p.ScannedFiles, path)
 			snapshot, ok := contents.Load(path)
 			if !ok {
 				return nil, fmt.Errorf("missing parsed source for %s", path)

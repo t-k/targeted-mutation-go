@@ -570,7 +570,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		report.Evaluation = "no-sites"
 		report.Reconcile()
 		if s.journal != nil {
-			_ = s.journal.MarkGeneration()
+			if err := s.journal.MarkGeneration(); err != nil {
+				return report, err
+			}
 		}
 		if s.cfg.RequireReached {
 			if s.excludedFileCount > 0 {
@@ -628,11 +630,18 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				if len(report.Findings) == 0 && report.Incomplete == 0 {
 					report.Evaluation = "no-tests"
 				}
+				if s.journal != nil {
+					if err := s.publishFinalCheckpoint(report.Findings); err != nil {
+						return report, err
+					}
+				}
 				return report, ctx.Err()
 			}
 			report.Evaluation = "no-tests"
 			if s.journal != nil {
-				_ = s.journal.MarkGeneration()
+				if err := s.journal.MarkGeneration(); err != nil {
+					return report, err
+				}
 			}
 			slices.SortStableFunc(report.Findings, compareFindings)
 			report.Reconcile()
@@ -919,11 +928,28 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	s.warnUnmatchedIgnores()
 	report.Reconcile()
 	if s.journal != nil && !report.Interrupted {
-		_ = s.journal.MarkGeneration()
+		if len(previous) > 0 {
+			if err := s.publishFinalCheckpoint(report.Findings); err != nil {
+				return report, err
+			}
+		} else {
+			if err := s.journal.MarkGeneration(); err != nil {
+				return report, err
+			}
+		}
 	}
 	if len(s.packages) > 0 {
 		evalFiles := make(map[string]bool)
 		for _, pkg := range s.packages {
+			for _, path := range pkg.ScannedFiles {
+				rel := s.rel(path)
+				if !s.isExcludedFile(rel) {
+					evalFiles[rel] = true
+					if idFile := s.identityPath(rel); idFile != "" {
+						evalFiles[idFile] = true
+					}
+				}
+			}
 			for _, file := range pkg.Files {
 				rel := s.rel(file.Path)
 				if !s.isExcludedFile(rel) {
@@ -1782,6 +1808,27 @@ func (s *session) collectWorkspaceDirs() []string {
 	}
 	slices.Sort(dirs)
 	return slices.Compact(dirs)
+}
+
+func (s *session) publishFinalCheckpoint(findings []Finding) error {
+	if s.journal == nil {
+		return nil
+	}
+	items := make([]struct {
+		Key    string
+		Result Finding
+	}, 0, len(findings))
+	for i, f := range findings {
+		key := f.ID
+		if key == "" {
+			key = fmt.Sprintf("finding-%d", i)
+		}
+		items = append(items, struct {
+			Key    string
+			Result Finding
+		}{Key: key, Result: f})
+	}
+	return s.journal.PublishFinal(items)
 }
 
 func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*consumer, result Finding) error {

@@ -146,9 +146,21 @@ func (c coverageIndex) isCovered(pkgPath, filePath string, startLine, startCol, 
 		return false
 	}
 	for _, b := range blocks {
-		if b.count > 0 && b.startLine <= endLine && startLine <= b.endLine {
-			return true
+		if b.count <= 0 {
+			continue
 		}
+		if startLine < b.startLine || startLine > b.endLine {
+			continue
+		}
+		if startCol > 0 {
+			if startLine == b.startLine && startCol < b.startCol {
+				continue
+			}
+			if startLine == b.endLine && b.endCol > 0 && startCol > b.endCol {
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }

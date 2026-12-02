@@ -187,6 +187,16 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 			if r.Gen > maxGen {
 				maxGen = r.Gen
 			}
+		case "report":
+			if !validText(r.Key) || len(r.Result) == 0 || r.Gen <= 0 {
+				return fmt.Errorf("%w: malformed report record on line %d", ErrCorrupt, lineNumber)
+			}
+			if _, err := decodeResult[T](r.Result); err != nil {
+				return fmt.Errorf("%w: result type on line %d: %v", ErrCorrupt, lineNumber, err)
+			}
+			if r.Gen > maxGen {
+				maxGen = r.Gen
+			}
 		case "ref":
 			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 {
 				return fmt.Errorf("%w: malformed ref record on line %d", ErrCorrupt, lineNumber)
@@ -279,6 +289,12 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 	seen := make(map[string]json.RawMessage)
 	latestGen := make(map[string]int)
 	var keyOrder []string
+	type reportEntry struct {
+		key  string
+		data json.RawMessage
+		gen  int
+	}
+	var reportEntries []reportEntry
 	maxGen := 0
 	for lineNumber := 2; ; lineNumber++ {
 		line, err := reader.ReadSlice('\n')
@@ -303,6 +319,17 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 			if r.Gen > maxGen {
 				maxGen = r.Gen
 			}
+		case "report":
+			if !validText(r.Key) || len(r.Result) == 0 || r.Gen <= 0 {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed report record on line %d", path, ErrCorrupt, lineNumber)
+			}
+			if _, err := decodeResult[T](r.Result); err != nil {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: result type on line %d: %v", path, ErrCorrupt, lineNumber, err)
+			}
+			if r.Gen > maxGen {
+				maxGen = r.Gen
+			}
+			reportEntries = append(reportEntries, reportEntry{key: r.Key, data: r.Result, gen: r.Gen})
 		case "ref":
 			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed ref record on line %d", path, ErrCorrupt, lineNumber)
@@ -345,6 +372,23 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 		}
 	}
 	var out []T
+	if latestOnly {
+		seenReport := make(map[string]bool)
+		for _, re := range reportEntries {
+			if re.gen != maxGen || seenReport[re.key] {
+				continue
+			}
+			seenReport[re.key] = true
+			val, err := decodeResult[T](re.data)
+			if err != nil {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: %v", path, ErrCorrupt, err)
+			}
+			out = append(out, val)
+		}
+		if len(out) > 0 {
+			return out, h.Metadata, nil
+		}
+	}
 	for _, key := range keyOrder {
 		if latestOnly && latestGen[key] != maxGen {
 			continue
@@ -556,6 +600,61 @@ func (j *Journal[T]) MarkGeneration() error {
 		j.failure = fmt.Errorf("persist checkpoint generation: %w", err)
 		return j.failure
 	}
+	return nil
+}
+
+// PublishFinal advances to a new final-report generation and persists the exact
+// set of findings for --report-only without modifying the resume cache map.
+func (j *Journal[T]) PublishFinal(items []struct {
+	Key    string
+	Result T
+}) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.file == nil {
+		return os.ErrClosed
+	}
+	if j.failure != nil {
+		return j.failure
+	}
+	finalGen := j.gen + 1
+	var lines [][]byte
+	genLine, err := json.Marshal(record{Kind: "gen", Gen: finalGen})
+	if err != nil {
+		return fmt.Errorf("encode checkpoint final generation: %w", err)
+	}
+	genLine = append(genLine, '\n')
+	totalSize := int64(len(genLine))
+	lines = append(lines, genLine)
+	for _, item := range items {
+		if !validText(item.Key) {
+			return errors.New("checkpoint key must be nonempty UTF-8 of at most 4096 bytes")
+		}
+		data, err := json.Marshal(item.Result)
+		if err != nil {
+			return fmt.Errorf("encode checkpoint report item: %w", err)
+		}
+		line, err := json.Marshal(record{Kind: "report", Key: item.Key, Result: data, Gen: finalGen})
+		if err != nil {
+			return fmt.Errorf("encode checkpoint report record: %w", err)
+		}
+		line = append(line, '\n')
+		if len(line) > maxLineSize {
+			return fmt.Errorf("checkpoint record exceeds %d bytes", maxLineSize)
+		}
+		totalSize += int64(len(line))
+		lines = append(lines, line)
+	}
+	if j.size+totalSize > maxFileSize {
+		return errors.New("checkpoint capacity exceeded")
+	}
+	for _, line := range lines {
+		if err := j.persist(line); err != nil {
+			j.failure = fmt.Errorf("persist checkpoint final report: %w", err)
+			return j.failure
+		}
+	}
+	j.gen = finalGen
 	return nil
 }
 
