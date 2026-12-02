@@ -87,7 +87,10 @@ func (s *session) findingInScope(changed target.Scope, f Finding) bool {
 }
 
 func (s *session) comparePrevious(ctx context.Context, report *Report, changed target.Scope, files []target.Replacement, reached [][]*consumer, allObserved []Finding, noCurrentTests bool) error {
-	candidates := s.previousCandidates(ctx, allObserved, changed, reached, noCurrentTests)
+	candidates, err := s.previousCandidates(ctx, report, allObserved, changed, reached, noCurrentTests)
+	if err != nil {
+		return err
+	}
 	s.resetReportToScope(report, changed, reached, allObserved)
 	if len(candidates) == 0 {
 		return nil
@@ -454,7 +457,7 @@ func (s *session) uncheckedPrevious(report *Report, file, detail string) {
 	s.recordFinding(report, f, false)
 }
 
-func (s *session) previousCandidates(ctx context.Context, allObserved []Finding, changed target.Scope, reached [][]*consumer, noCurrentTests bool) []previousCandidate {
+func (s *session) previousCandidates(ctx context.Context, report *Report, allObserved []Finding, changed target.Scope, reached [][]*consumer, noCurrentTests bool) ([]previousCandidate, error) {
 	survivors := make(map[string]Finding)
 	evaluated := make(map[string]bool, len(allObserved))
 	for _, f := range allObserved {
@@ -512,9 +515,21 @@ func (s *session) previousCandidates(ctx context.Context, allObserved []Finding,
 			return s.replay(ctx, deferred[i])
 		})
 		for i, res := range checked {
-			if res.err == nil && res.finding.Status == "assertion-gap" {
+			report.Replays += res.runs
+			if res.err != nil {
+				return nil, res.err
+			}
+			switch res.finding.Status {
+			case "assertion-gap":
 				job := deferred[i]
+				// Clear current-suite consumers so comparePrevious runs only prior-suite binaries.
+				job.consumers = nil
 				result = append(result, previousCandidate{finding: res.finding, probe: &job})
+			case "killed", "":
+				// Killed by current tests; not weakened.
+			default:
+				// Preserve timeout/unstable/error outcomes so they are not silently dropped.
+				s.recordFinding(report, res.finding, false)
 			}
 		}
 	}
@@ -542,5 +557,5 @@ func (s *session) previousCandidates(ctx context.Context, allObserved []Finding,
 			result = append(result, previousCandidate{finding: job.finding, source: job})
 		}
 	}
-	return result
+	return result, nil
 }

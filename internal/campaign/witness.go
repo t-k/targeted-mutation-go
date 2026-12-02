@@ -30,30 +30,44 @@ func (s *session) verifySourceWitnesses(ctx context.Context, report *Report) {
 			jobs[job.finding.ID] = job
 		}
 	}
-	var candidates []int
+	var allCandidates []int
 	for i, f := range report.Findings {
-		if job, present := jobs[f.ID]; present && f.Status == "source-survivor" && len(sourceWitnessCalls(job)) > 0 {
-			candidates = append(candidates, i)
+		if _, present := jobs[f.ID]; present && f.Status == "source-survivor" {
+			allCandidates = append(allCandidates, i)
 		}
 	}
-	slices.SortStableFunc(candidates, func(a, b int) int {
+	slices.SortStableFunc(allCandidates, func(a, b int) int {
 		aRule, bRule := report.Findings[a].Rule, report.Findings[b].Rule
 		if order := sourceWitnessPriority(aRule) - sourceWitnessPriority(bRule); order != 0 {
 			return order
 		}
 		return compareFindings(report.Findings[a], report.Findings[b])
 	})
-	candidates = candidates[:min(8, len(candidates))]
+	type eligibleCandidate struct {
+		index int
+		calls []string
+	}
+	var candidates []eligibleCandidate
+	for _, idx := range allCandidates {
+		if len(candidates) >= 8 {
+			break
+		}
+		calls := sourceWitnessCalls(jobs[report.Findings[idx].ID])
+		if len(calls) > 0 {
+			candidates = append(candidates, eligibleCandidate{index: idx, calls: calls})
+		}
+	}
 	type result struct {
 		witness *SourceWitness
 		err     error
 	}
 	results := parallel(ctx, min(2, s.cfg.Jobs), len(candidates), func(i int) result {
-		witness, err := s.sourceWitness(ctx, jobs[report.Findings[candidates[i]].ID])
+		cand := candidates[i]
+		witness, err := s.sourceWitnessWithCalls(ctx, jobs[report.Findings[cand.index].ID], cand.calls)
 		return result{witness, err}
 	})
 	for i, tested := range results {
-		f := &report.Findings[candidates[i]]
+		f := &report.Findings[candidates[i].index]
 		if tested.err != nil {
 			f.Detail = "source witness verification: " + tested.err.Error()
 			report.Incomplete++

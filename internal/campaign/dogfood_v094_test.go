@@ -292,6 +292,43 @@ func TestQuantizedAll256(t *testing.T) {
 	if rep.Survived != 0 {
 		t.Fatalf("expected 0 false input-gaps for exhaustively tested uint8 v*2 >= 5, got %+v", rep.Findings)
 	}
+
+	// Counterexample check: (v & 1) * 6 on uint8 can reach 6 (when v=1).
+	// Testing only v=0 must still report the real input-gap on >= 6.
+	dir2 := t.TempDir()
+	fixture(t, dir2, "go.mod", "module example.org/quant6\n\ngo 1.26.0\n")
+	fixture(t, dir2, "q6.go", "package quant6\n\nfunc Scaled(v uint8) bool { return (v&1)*6 >= 6 }\n")
+	fixture(t, dir2, "q6_test.go", "package quant6\n\nimport \"testing\"\n\nfunc TestScaled(t *testing.T) { if Scaled(0) { t.Fatal() } }\n")
+	rep2, err := Run(context.Background(), Config{
+		Dir:      dir2,
+		Patterns: []string{"."},
+		Jobs:     1,
+	})
+	if err != nil {
+		t.Fatalf("scaled run: %v", err)
+	}
+	if rep2.Survived == 0 {
+		t.Fatalf("expected real input-gap for (v&1)*6 >= 6 when only v=0 is tested, got survived=0")
+	}
+}
+
+func TestDogfoodV094BlockCommentIgnoredInBuildConstraintAndSplitSubprocess(t *testing.T) {
+	// 1. Block comment containing //go:build must NOT be treated as a real build constraint.
+	src := []byte("/*\nExample header:\n//go:build fake\n*/\npackage p\n")
+	if got := sourceBuildConstraint("a.go", src); got != "" {
+		t.Fatalf("expected empty build constraint for block-commented directive, got %q", got)
+	}
+
+	// 2. Split-file subprocess helper: a_test.go uses os.Args[0], b_test.go imports os/exec.
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a_test.go")
+	bPath := filepath.Join(dir, "b_test.go")
+	fixture(t, dir, "a_test.go", "package p\n\nimport \"os\"\n\nfunc helper() string { return os.Args[0] }\n")
+	fixture(t, dir, "b_test.go", "package p\n\nimport \"os/exec\"\n\nfunc spawn(bin string) *exec.Cmd { return exec.Command(bin) }\n")
+	matches := filterSubprocessTestFiles([]string{aPath, bPath}, false)
+	if len(matches) == 0 {
+		t.Fatal("expected split-file os.Args[0] + os/exec helper to be detected as subprocess test")
+	}
 }
 
 func TestDogfoodV094PointerReceiverMethodNotEquivalent(t *testing.T) {

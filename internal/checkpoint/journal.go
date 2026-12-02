@@ -38,8 +38,9 @@ type header struct {
 }
 
 type record struct {
-	Key    string          `json:"key"`
-	Result json.RawMessage `json:"result"`
+	Kind   string          `json:"kind,omitempty"`
+	Key    string          `json:"key,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
 	Gen    int             `json:"gen,omitempty"`
 }
 
@@ -175,27 +176,55 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 			return err
 		}
 		var r record
-		if err := decode(line, &r); err != nil || !validText(r.Key) || len(r.Result) == 0 || r.Gen < 0 {
+		if err := decode(line, &r); err != nil || r.Gen < 0 {
 			return fmt.Errorf("%w: malformed record on line %d", ErrCorrupt, lineNumber)
 		}
-		if _, err := decodeResult[T](r.Result); err != nil {
-			return fmt.Errorf("%w: result type on line %d: %v", ErrCorrupt, lineNumber, err)
-		}
-		if previous, exists := j.results[r.Key]; exists {
-			if !bytes.Equal(previous, r.Result) {
-				return fmt.Errorf("%w: conflicting result for %q on line %d", ErrCorrupt, r.Key, lineNumber)
+		switch r.Kind {
+		case "gen":
+			if r.Gen <= 0 || r.Key != "" || len(r.Result) != 0 {
+				return fmt.Errorf("%w: malformed gen record on line %d", ErrCorrupt, lineNumber)
 			}
-		} else {
-			if len(j.results) == maxResults {
-				return fmt.Errorf("%w: more than %d results", ErrCorrupt, maxResults)
+			if r.Gen > maxGen {
+				maxGen = r.Gen
 			}
-			j.results[r.Key] = r.Result
-		}
-		if r.Gen > j.recordGen[r.Key] {
-			j.recordGen[r.Key] = r.Gen
-		}
-		if r.Gen > maxGen {
-			maxGen = r.Gen
+		case "ref":
+			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 {
+				return fmt.Errorf("%w: malformed ref record on line %d", ErrCorrupt, lineNumber)
+			}
+			if _, exists := j.results[r.Key]; !exists {
+				return fmt.Errorf("%w: ref for unknown key %q on line %d", ErrCorrupt, r.Key, lineNumber)
+			}
+			if r.Gen > j.recordGen[r.Key] {
+				j.recordGen[r.Key] = r.Gen
+			}
+			if r.Gen > maxGen {
+				maxGen = r.Gen
+			}
+		case "":
+			if !validText(r.Key) || len(r.Result) == 0 {
+				return fmt.Errorf("%w: malformed record on line %d", ErrCorrupt, lineNumber)
+			}
+			if _, err := decodeResult[T](r.Result); err != nil {
+				return fmt.Errorf("%w: result type on line %d: %v", ErrCorrupt, lineNumber, err)
+			}
+			if previous, exists := j.results[r.Key]; exists {
+				if !bytes.Equal(previous, r.Result) {
+					return fmt.Errorf("%w: conflicting result for %q on line %d", ErrCorrupt, r.Key, lineNumber)
+				}
+			} else {
+				if len(j.results) == maxResults {
+					return fmt.Errorf("%w: more than %d results", ErrCorrupt, maxResults)
+				}
+				j.results[r.Key] = r.Result
+			}
+			if r.Gen > j.recordGen[r.Key] {
+				j.recordGen[r.Key] = r.Gen
+			}
+			if r.Gen > maxGen {
+				maxGen = r.Gen
+			}
+		default:
+			return fmt.Errorf("%w: unknown record kind %q on line %d", ErrCorrupt, r.Kind, lineNumber)
 		}
 		j.size += int64(len(line))
 	}
@@ -247,14 +276,10 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 	if err := decode(first, &h); err != nil || h.Version != version || !validText(h.Fingerprint) {
 		return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed or unsupported header", path, ErrCorrupt)
 	}
-	type entry struct {
-		key string
-		val T
-		gen int
-	}
 	seen := make(map[string]json.RawMessage)
+	latestGen := make(map[string]int)
+	var keyOrder []string
 	maxGen := 0
-	var entries []entry
 	for lineNumber := 2; ; lineNumber++ {
 		line, err := reader.ReadSlice('\n')
 		if len(line) > maxLineSize || errors.Is(err, bufio.ErrBufferFull) {
@@ -267,39 +292,68 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 			return nil, nil, fmt.Errorf("checkpoint %s: %w", path, err)
 		}
 		var r record
-		if err := decode(line, &r); err != nil || !validText(r.Key) || len(r.Result) == 0 || r.Gen < 0 {
+		if err := decode(line, &r); err != nil || r.Gen < 0 {
 			return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed record on line %d", path, ErrCorrupt, lineNumber)
 		}
-		val, err := decodeResult[T](r.Result)
-		if err != nil {
-			return nil, nil, fmt.Errorf("checkpoint %s: %w: result type on line %d: %v", path, ErrCorrupt, lineNumber, err)
-		}
-		if previous, exists := seen[r.Key]; exists {
-			if !bytes.Equal(previous, r.Result) {
-				return nil, nil, fmt.Errorf("checkpoint %s: %w: conflicting result for %q on line %d", path, ErrCorrupt, r.Key, lineNumber)
+		switch r.Kind {
+		case "gen":
+			if r.Gen <= 0 || r.Key != "" || len(r.Result) != 0 {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed gen record on line %d", path, ErrCorrupt, lineNumber)
 			}
-		} else {
-			if len(seen) == maxResults {
-				return nil, nil, fmt.Errorf("checkpoint %s: %w: more than %d results", path, ErrCorrupt, maxResults)
+			if r.Gen > maxGen {
+				maxGen = r.Gen
 			}
-			seen[r.Key] = r.Result
+		case "ref":
+			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed ref record on line %d", path, ErrCorrupt, lineNumber)
+			}
+			if _, exists := seen[r.Key]; !exists {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: ref for unknown key %q on line %d", path, ErrCorrupt, r.Key, lineNumber)
+			}
+			if r.Gen > latestGen[r.Key] {
+				latestGen[r.Key] = r.Gen
+			}
+			if r.Gen > maxGen {
+				maxGen = r.Gen
+			}
+		case "":
+			if !validText(r.Key) || len(r.Result) == 0 {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed record on line %d", path, ErrCorrupt, lineNumber)
+			}
+			if _, err := decodeResult[T](r.Result); err != nil {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: result type on line %d: %v", path, ErrCorrupt, lineNumber, err)
+			}
+			if previous, exists := seen[r.Key]; exists {
+				if !bytes.Equal(previous, r.Result) {
+					return nil, nil, fmt.Errorf("checkpoint %s: %w: conflicting result for %q on line %d", path, ErrCorrupt, r.Key, lineNumber)
+				}
+			} else {
+				if len(seen) == maxResults {
+					return nil, nil, fmt.Errorf("checkpoint %s: %w: more than %d results", path, ErrCorrupt, maxResults)
+				}
+				seen[r.Key] = r.Result
+				keyOrder = append(keyOrder, r.Key)
+			}
+			if r.Gen > latestGen[r.Key] {
+				latestGen[r.Key] = r.Gen
+			}
+			if r.Gen > maxGen {
+				maxGen = r.Gen
+			}
+		default:
+			return nil, nil, fmt.Errorf("checkpoint %s: %w: unknown record kind %q on line %d", path, ErrCorrupt, r.Kind, lineNumber)
 		}
-		if r.Gen > maxGen {
-			maxGen = r.Gen
-		}
-		entries = append(entries, entry{key: r.Key, val: val, gen: r.Gen})
 	}
 	var out []T
-	emitted := make(map[string]bool, len(seen))
-	for _, e := range entries {
-		if latestOnly && e.gen != maxGen {
+	for _, key := range keyOrder {
+		if latestOnly && latestGen[key] != maxGen {
 			continue
 		}
-		if emitted[e.key] {
-			continue
+		val, err := decodeResult[T](seen[key])
+		if err != nil {
+			return nil, nil, fmt.Errorf("checkpoint %s: %w: %v", path, ErrCorrupt, err)
 		}
-		emitted[e.key] = true
-		out = append(out, e.val)
+		out = append(out, val)
 	}
 	return out, h.Metadata, nil
 }
@@ -421,11 +475,16 @@ func (j *Journal[T]) Put(key string, result T) error {
 		if j.recordGen[key] >= j.gen {
 			return nil
 		}
-		if j.size+int64(len(line)) > maxFileSize {
+		refLine, err := json.Marshal(record{Kind: "ref", Key: key, Gen: j.gen})
+		if err != nil {
+			return fmt.Errorf("encode checkpoint ref: %w", err)
+		}
+		refLine = append(refLine, '\n')
+		if len(refLine) > maxLineSize || j.size+int64(len(refLine)) > maxFileSize {
 			return errors.New("checkpoint capacity exceeded")
 		}
-		if err := j.persist(line); err != nil {
-			j.failure = fmt.Errorf("persist checkpoint result: %w", err)
+		if err := j.persist(refLine); err != nil {
+			j.failure = fmt.Errorf("persist checkpoint ref: %w", err)
 			return j.failure
 		}
 		j.recordGen[key] = j.gen
@@ -444,7 +503,8 @@ func (j *Journal[T]) Put(key string, result T) error {
 	return nil
 }
 
-// Touch records that an already-cached key belongs to the current run generation.
+// Touch records a compact reference that an already-cached key belongs to the
+// current run generation without duplicating the result payload.
 func (j *Journal[T]) Touch(key string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -454,23 +514,48 @@ func (j *Journal[T]) Touch(key string) error {
 	if j.failure != nil {
 		return j.failure
 	}
-	previous, exists := j.results[key]
-	if !exists || j.recordGen[key] >= j.gen {
+	if _, exists := j.results[key]; !exists || j.recordGen[key] >= j.gen {
 		return nil
 	}
-	line, err := json.Marshal(record{Key: key, Result: previous, Gen: j.gen})
+	line, err := json.Marshal(record{Kind: "ref", Key: key, Gen: j.gen})
 	if err != nil {
-		return fmt.Errorf("encode checkpoint record: %w", err)
+		return fmt.Errorf("encode checkpoint ref: %w", err)
 	}
 	line = append(line, '\n')
 	if len(line) > maxLineSize || j.size+int64(len(line)) > maxFileSize {
 		return errors.New("checkpoint capacity exceeded")
 	}
 	if err := j.persist(line); err != nil {
-		j.failure = fmt.Errorf("persist checkpoint result: %w", err)
+		j.failure = fmt.Errorf("persist checkpoint ref: %w", err)
 		return j.failure
 	}
 	j.recordGen[key] = j.gen
+	return nil
+}
+
+// MarkGeneration persists a generation marker so even a run with 0 findings
+// (e.g., no-tests or no-sites) becomes the latest generation for --report-only.
+func (j *Journal[T]) MarkGeneration() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.file == nil {
+		return os.ErrClosed
+	}
+	if j.failure != nil {
+		return j.failure
+	}
+	line, err := json.Marshal(record{Kind: "gen", Gen: j.gen})
+	if err != nil {
+		return fmt.Errorf("encode checkpoint generation: %w", err)
+	}
+	line = append(line, '\n')
+	if len(line) > maxLineSize || j.size+int64(len(line)) > maxFileSize {
+		return errors.New("checkpoint capacity exceeded")
+	}
+	if err := j.persist(line); err != nil {
+		j.failure = fmt.Errorf("persist checkpoint generation: %w", err)
+		return j.failure
+	}
 	return nil
 }
 

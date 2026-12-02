@@ -44,6 +44,7 @@ type baselineDocument struct {
 type WriteBaselineOptions struct {
 	Scoped         bool
 	ComparisonOnly bool
+	Dir            string
 }
 
 // WriteBaselineResult summarizes the baseline snapshot written to disk.
@@ -324,7 +325,16 @@ func WriteBaselineWithOptions(path string, report campaign.Report, id func(campa
 			if report.EvaluatedIDs[prevID] {
 				continue
 			}
-			if opts.Scoped || (opts.ComparisonOnly && entry.Rule != "" && !isComparisonRule(entry.Rule)) {
+			preserve := opts.Scoped
+			if !preserve && opts.ComparisonOnly && (entry.Rule == "" || !isComparisonRule(entry.Rule)) {
+				preserve = true
+			}
+			if !preserve && entry.File != "" && opts.Dir != "" && len(report.EvaluatedFiles) > 0 && !report.EvaluatedFiles[entry.File] {
+				if _, statErr := os.Lstat(filepath.Join(opts.Dir, filepath.FromSlash(entry.File))); statErr == nil {
+					preserve = true
+				}
+			}
+			if preserve {
 				byID[prevID] = entry
 				preserved++
 			}

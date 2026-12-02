@@ -43,7 +43,10 @@ type sourceWitnessTrial struct {
 }
 
 func (s *session) sourceWitness(ctx context.Context, job sourceJob) (*SourceWitness, error) {
-	calls := sourceWitnessCalls(job)
+	return s.sourceWitnessWithCalls(ctx, job, sourceWitnessCalls(job))
+}
+
+func (s *session) sourceWitnessWithCalls(ctx context.Context, job sourceJob, calls []string) (*SourceWitness, error) {
 	if len(calls) == 0 {
 		return nil, ctx.Err()
 	}
@@ -592,24 +595,36 @@ var knownGOARCH = map[string]bool{
 func sourceBuildConstraint(sourceFile string, source []byte) string {
 	var expr constraint.Expr
 	var plusExpr constraint.Expr
-	for line := range strings.SplitSeq(string(source), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "package ") {
-			break
-		}
-		if constraint.IsGoBuild(trimmed) {
-			if parsed, err := constraint.Parse(trimmed); err == nil {
-				expr = parsed
+	fset := token.NewFileSet()
+	if parsed, err := parser.ParseFile(fset, sourceFile, source, parser.ParseComments|parser.PackageClauseOnly); err == nil {
+		for _, cg := range parsed.Comments {
+			if cg.Pos() >= parsed.Package {
+				break
 			}
-			break
-		}
-		if constraint.IsPlusBuild(trimmed) {
-			if parsed, err := constraint.Parse(trimmed); err == nil {
-				if plusExpr == nil {
-					plusExpr = parsed
-				} else {
-					plusExpr = &constraint.AndExpr{X: plusExpr, Y: parsed}
+			for _, c := range cg.List {
+				// Only single-line // comments are valid Go build constraints; ignore /* ... */ block comments.
+				if !strings.HasPrefix(c.Text, "//") {
+					continue
 				}
+				trimmed := strings.TrimSpace(c.Text)
+				if constraint.IsGoBuild(trimmed) {
+					if p, err := constraint.Parse(trimmed); err == nil {
+						expr = p
+					}
+					break
+				}
+				if constraint.IsPlusBuild(trimmed) {
+					if p, err := constraint.Parse(trimmed); err == nil {
+						if plusExpr == nil {
+							plusExpr = p
+						} else {
+							plusExpr = &constraint.AndExpr{X: plusExpr, Y: p}
+						}
+					}
+				}
+			}
+			if expr != nil {
+				break
 			}
 		}
 	}

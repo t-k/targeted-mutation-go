@@ -569,6 +569,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.warnNoSites(ctx, scope)
 		report.Evaluation = "no-sites"
 		report.Reconcile()
+		if s.journal != nil {
+			_ = s.journal.MarkGeneration()
+		}
 		if s.cfg.RequireReached {
 			if s.excludedFileCount > 0 {
 				return report, fmt.Errorf("0 mutation candidates selected (%d file(s) excluded by --exclude-file)", s.excludedFileCount)
@@ -628,6 +631,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				return report, ctx.Err()
 			}
 			report.Evaluation = "no-tests"
+			if s.journal != nil {
+				_ = s.journal.MarkGeneration()
+			}
 			slices.SortStableFunc(report.Findings, compareFindings)
 			report.Reconcile()
 			return report, ctx.Err()
@@ -652,7 +658,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	reached := s.reachedConsumers()
 	var allObserved []Finding
-	probeJobs, planErr := s.plan(&report, reached, &allObserved)
+	probeJobs, planErr := s.plan(&report, reached, &allObserved, func(f Finding) bool {
+		return len(previous) == 0 || s.findingInScope(productionScope, f)
+	})
 	if planErr != nil {
 		return report, planErr
 	}
@@ -910,6 +918,24 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	s.warnKilledIgnored()
 	s.warnUnmatchedIgnores()
 	report.Reconcile()
+	if s.journal != nil && !report.Interrupted {
+		_ = s.journal.MarkGeneration()
+	}
+	if len(s.packages) > 0 {
+		evalFiles := make(map[string]bool)
+		for _, pkg := range s.packages {
+			for _, file := range pkg.Files {
+				rel := s.rel(file.Path)
+				if !s.isExcludedFile(rel) {
+					evalFiles[rel] = true
+					if idFile := s.identityPath(rel); idFile != "" {
+						evalFiles[idFile] = true
+					}
+				}
+			}
+		}
+		report.EvaluatedFiles = evalFiles
+	}
 	if s.cfg.RequireReached {
 		if len(probeJobs)+len(s.sources) == 0 && report.Unreached == 0 {
 			return report, fmt.Errorf("0 mutation candidates selected in the target scope")
@@ -1391,10 +1417,11 @@ func (s *session) reachedCandidateCount(probeJobs []probeJob, reached [][]*consu
 			continue
 		}
 		if item.finding.Status != "killed" {
-			if s.coverage.isUncovered(job.pkgPath, job.finding.File, job.finding.StartLine, job.finding.Column, job.finding.EndLine) {
-				continue
-			}
-			if s.cfg.RequireReached && len(s.coverage.blocks) == 0 && !s.subprocessTestedPkgs[job.pkgPath] {
+			if s.cfg.RequireReached {
+				if !s.subprocessTestedPkgs[job.pkgPath] && !s.coverage.isCovered(job.pkgPath, job.finding.File, job.finding.StartLine, job.finding.Column, job.finding.EndLine) {
+					continue
+				}
+			} else if s.coverage.isUncovered(job.pkgPath, job.finding.File, job.finding.StartLine, job.finding.Column, job.finding.EndLine) {
 				continue
 			}
 		}
@@ -2922,6 +2949,10 @@ func gitStatusSnapshot(ctx context.Context, dir string, ignorePaths []string) ma
 
 func hashFileStreaming(path string) ([32]byte, error) {
 	var zero [32]byte
+	linfo, err := os.Lstat(path)
+	if err != nil || !linfo.Mode().IsRegular() {
+		return zero, fmt.Errorf("not a regular file")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return zero, err
@@ -3038,7 +3069,7 @@ func (s *session) reachedConsumers() [][]*consumer {
 	return consumers
 }
 
-func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]Finding) ([]probeJob, error) {
+func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]Finding, persistObserved func(Finding) bool) ([]probeJob, error) {
 	var jobs []probeJob
 	for _, site := range s.sites {
 		if site.IsSchemata() {
@@ -3090,8 +3121,10 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 					*allObserved = append(*allObserved, job.finding)
 				}
 				s.annotateFindingLikelyEquivalent(&job.finding)
-				if err := s.storeCachedFinding(job.finding, job.site, reached, job.finding); err != nil {
-					return nil, err
+				if persistObserved == nil || persistObserved(job.finding) {
+					if err := s.storeCachedFinding(job.finding, job.site, reached, job.finding); err != nil {
+						return nil, err
+					}
 				}
 				s.recordFinding(report, job.finding, false)
 				jobs = append(jobs, job)

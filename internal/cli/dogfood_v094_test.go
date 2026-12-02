@@ -77,6 +77,26 @@ func TestFree(t *testing.T) {
 	if secondCount != firstCount {
 		t.Fatalf("narrowed baseline deleted out-of-scope entries: before=%d after=%d stderr=%s", firstCount, secondCount, errOut.String())
 	}
+
+	// Updating a baseline containing a tagged file without --tags must preserve the tagged file's entry.
+	writeV094File(t, dir, "tagged.go", "//go:build extra\n\npackage basescope\n\nfunc Extra(x int) bool { return x >= 10 }\n")
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"baseline", "--dir", dir, "--full", "--tags", "extra", "--jobs=1", "--out", basePath, "."}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("baseline --full --tags extra failed (%d): %s", code, errOut.String())
+	}
+	taggedCount := baselineIDCount(t, basePath)
+	out.Reset()
+	errOut.Reset()
+	code = Execute(context.Background(), []string{"baseline", "--dir", dir, "--full", "--jobs=1", "--out", basePath, "."}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("baseline --full without --tags failed (%d): %s", code, errOut.String())
+	}
+	afterUntagged := baselineIDCount(t, basePath)
+	if afterUntagged != taggedCount {
+		t.Fatalf("untagged baseline update wiped tagged file entries: before=%d after=%d", taggedCount, afterUntagged)
+	}
 }
 
 func TestCLIV094MarkdownNoTestsNoSitesAndVerifiedWitness(t *testing.T) {

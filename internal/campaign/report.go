@@ -83,6 +83,7 @@ type Report struct {
 	WorkspaceDirs     []string              `json:"-"`
 	Scoped            bool                  `json:"-"`
 	EvaluatedIDs      map[string]bool       `json:"-"`
+	EvaluatedFiles    map[string]bool       `json:"-"`
 }
 
 func (r *Report) Reconcile() {

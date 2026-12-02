@@ -1984,12 +1984,15 @@ func computeAttainable(domain *analysis.Domain, expr ast.Expr, info *types.Info,
 				return bounds, true, true
 			}
 			if inner, innerBitwise, innerOK := computeAttainable(domain, varExpr, info, bits); innerOK {
-				bounds.ZeroBits |= inner.ZeroBits << shift
-				tightenBitwiseHigh(domain, &bounds)
-				if !innerBitwise || (absFactor>>shift) != 1 || constant.Sign(value) < 0 {
+				isPurePowerOfTwo := (absFactor>>shift) == 1 && constant.Sign(value) > 0
+				if isPurePowerOfTwo {
+					bounds.ZeroBits |= inner.ZeroBits << shift
+					tightenBitwiseHigh(domain, &bounds)
+				}
+				if !innerBitwise || !isPurePowerOfTwo {
 					bounds.Conservative = true
 				}
-				return bounds, innerBitwise && (absFactor>>shift) == 1 && constant.Sign(value) > 0, true
+				return bounds, innerBitwise && isPurePowerOfTwo, true
 			}
 			bounds.Conservative = true
 			return bounds, false, true

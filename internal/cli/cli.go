@@ -329,7 +329,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			explicitNarrowPatterns := len(cfg.Patterns) > 0 && !slices.Equal(cfg.Patterns, []string{"./..."})
 			narrowComparison := cfg.Comparison != "" && cfg.Comparison != "all"
 			scoped := report.Scoped || explicitNarrowPatterns || len(cfg.Lines) > 0 || cfg.Since != "" || cfg.Shard != "" || len(cfg.ExcludeFiles) > 0 || len(cfg.ExcludeRules) > 0 || cfg.TestRun != "" || narrowComparison || cfg.Tags != "" || cfg.SourceOnly || cfg.IncludeGenerated || cfg.Conventional
-			res, err := reporting.WriteBaselineWithOptions(*writeBaselinePath, report, findingID, reporting.WriteBaselineOptions{Scoped: scoped, ComparisonOnly: !cfg.Full && !cfg.SourceOnly})
+			res, err := reporting.WriteBaselineWithOptions(*writeBaselinePath, report, findingID, reporting.WriteBaselineOptions{Scoped: scoped, ComparisonOnly: !cfg.Full && !cfg.SourceOnly, Dir: cfg.Dir})
 			if err != nil {
 				fmt.Fprintln(safeErr, err)
 				return 1

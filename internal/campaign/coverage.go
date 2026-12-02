@@ -129,6 +129,30 @@ func (c coverageIndex) isUncovered(pkgPath, filePath string, startLine, startCol
 	return enclosed
 }
 
+// isCovered reports true only when an overlapping coverprofile block for the
+// edit's location was actually executed (count > 0). Unlike isUncovered (which
+// is conservative for pruning), isCovered requires positive execution evidence
+// for --require-reached.
+func (c coverageIndex) isCovered(pkgPath, filePath string, startLine, startCol, endLine int) bool {
+	if len(c.blocks) == 0 || pkgPath == "" || filePath == "" || startLine <= 0 {
+		return false
+	}
+	if endLine < startLine {
+		endLine = startLine
+	}
+	key := pkgPath + "/" + filepath.Base(filePath)
+	blocks := c.blocks[key]
+	if len(blocks) == 0 {
+		return false
+	}
+	for _, b := range blocks {
+		if b.count > 0 && b.startLine <= endLine && startLine <= b.endLine {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveTestPackageDeps maps each target package path to the set of test packages
 // whose transitive test dependencies include that target package, plus the union of all tested deps
 // and the active (build-tag-matched) test files per test package.
@@ -296,14 +320,31 @@ func filterSubprocessTestFiles(paths []string, isMainPkg bool) []string {
 		return nil
 	}
 	fset := token.NewFileSet()
-	var matches []string
+	type parsedFile struct {
+		path string
+		file *ast.File
+	}
+	parsed := make([]parsedFile, 0, len(paths))
+	pkgHasExecImport := false
 	for _, fullPath := range paths {
 		file, err := parser.ParseFile(fset, fullPath, nil, parser.SkipObjectResolution)
 		if err != nil {
 			continue
 		}
-		if fileHasSubprocessTest(file, isMainPkg) {
-			matches = append(matches, fullPath)
+		parsed = append(parsed, parsedFile{path: fullPath, file: file})
+		if !pkgHasExecImport {
+			for _, imp := range file.Imports {
+				if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "os/exec" {
+					pkgHasExecImport = true
+					break
+				}
+			}
+		}
+	}
+	var matches []string
+	for _, pf := range parsed {
+		if fileHasSubprocessTest(pf.file, isMainPkg, pkgHasExecImport) {
+			matches = append(matches, pf.path)
 		}
 	}
 	return matches
@@ -331,7 +372,7 @@ func dirSubprocessTestFiles(dir string, isMainPkg bool, tags string) []string {
 	return filterSubprocessTestFiles(paths, isMainPkg)
 }
 
-func fileHasSubprocessTest(file *ast.File, isMainPkg bool) bool {
+func fileHasSubprocessTest(file *ast.File, isMainPkg, pkgHasExecImport bool) bool {
 	hasExecImport := false
 	execNames := make(map[string]bool)
 	osNames := make(map[string]bool)
@@ -371,9 +412,9 @@ func fileHasSubprocessTest(file *ast.File, isMainPkg bool) bool {
 		}
 		switch node := n.(type) {
 		case *ast.IndexExpr:
-			// Match os.Args[0] only when os/exec is also imported (re-exec pattern),
-			// avoiding false positives from tests that only inspect program name.
-			if hasExecImport {
+			// Match os.Args[0] when os/exec is imported anywhere in the test package
+			// (catching split-file helpers while avoiding false positives from program-name reads).
+			if pkgHasExecImport {
 				if sel, ok := node.X.(*ast.SelectorExpr); ok {
 					if id, ok := sel.X.(*ast.Ident); ok && osNames[id.Name] && sel.Sel.Name == "Args" {
 						if lit, ok := node.Index.(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {

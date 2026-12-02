@@ -476,6 +476,29 @@ func TestGenerationReadLatest(t *testing.T) {
 		t.Fatalf("ReadLatestWithMetadata = %v, want [v1 v3]", latest)
 	}
 
+	// Third generation with 0 findings (MarkGeneration) supersedes gen 2 for --report-only,
+	// while keeping older cache records intact for Get.
+	j3, err := Open[string](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j3.MarkGeneration(); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := j3.Get("k1"); !ok || got != "v1" {
+		t.Fatalf("Get(k1) after empty gen = %q, %t; want v1, true", got, ok)
+	}
+	if err := j3.Close(); err != nil {
+		t.Fatal(err)
+	}
+	emptyLatest, _, err := ReadLatestWithMetadata[string](path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyLatest) != 0 {
+		t.Fatalf("ReadLatestWithMetadata after empty gen = %v, want []", emptyLatest)
+	}
+
 	// Legacy journal without gen field returns all records.
 	legacyPath := filepath.Join(t.TempDir(), "legacy.jsonl")
 	legacyData := "{\"version\":1,\"fingerprint\":\"fp\"}\n{\"key\":\"a\",\"result\":\"va\"}\n{\"key\":\"b\",\"result\":\"vb\"}\n"
