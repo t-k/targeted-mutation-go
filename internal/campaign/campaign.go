@@ -429,7 +429,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err != nil {
 		return report, annotateDiscoverError(ctx, cfg.Dir, cfg.Patterns, env, err)
 	}
-	if err := validateExplicitScopeMatches(cfg, selected, packages); err != nil {
+	if err := validateExplicitScopeMatches(cfg, selected, packages, reversions); err != nil {
 		return report, err
 	}
 	rawScratch, err := os.MkdirTemp("", "targeted-mutation-go-")
@@ -801,7 +801,45 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	if s.cfg.Warn != nil {
-		if line := formatEvaluationETA(scopedProbeReplays+weakenedProbeReplays, len(s.sources), s.cfg.Jobs, baselineTestElapsed, base.elapsed, base.elapsed); line != "" {
+		fallbackProbe := baselineTestElapsed
+		if fallbackProbe <= 0 {
+			fallbackProbe = base.elapsed
+		}
+		var probeCosts []time.Duration
+		for _, job := range probeJobs {
+			if len(job.consumers) == 0 || s.hasCachedEdit(job.finding, job.site, job.consumers) {
+				continue
+			}
+			var cost time.Duration
+			for _, c := range job.consumers {
+				if d := base.pkgElapsed[c.pkg]; d > 0 {
+					cost += d
+				} else {
+					cost += fallbackProbe
+				}
+			}
+			probeCosts = append(probeCosts, cost)
+		}
+		remainingSources := 0
+		for _, job := range s.sources {
+			var site *target.Site
+			var siteReached []*consumer
+			if job.edit != nil && job.edit.Site != nil {
+				site = job.edit.Site
+				siteReached = reached[site.ID]
+			}
+			if s.hasCachedEdit(job.finding, site, siteReached) {
+				continue
+			}
+			remainingSources++
+		}
+		sourcePerJob := base.elapsed
+		if sourcePerJob <= 0 {
+			sourcePerJob = baselineTestElapsed
+		}
+		est := estimateVariablePhaseDuration(probeCosts, s.cfg.Jobs) +
+			estimatePhaseDuration(remainingSources, s.cfg.Jobs, sourcePerJob)
+		if line := formatEvaluationETALine(len(probeCosts), remainingSources, s.cfg.Jobs, est, base.elapsed, len(previous) != 0); line != "" {
 			fmt.Fprintln(s.cfg.Warn, line)
 		}
 	}

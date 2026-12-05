@@ -20,6 +20,44 @@ func estimatePhaseDuration(count, jobs int, perJob time.Duration) time.Duration 
 	return time.Duration(waves) * perJob
 }
 
+func estimateVariablePhaseDuration(costs []time.Duration, jobs int) time.Duration {
+	if len(costs) == 0 {
+		return 0
+	}
+	if jobs <= 0 {
+		jobs = 1
+	}
+	if jobs == 1 || len(costs) == 1 {
+		var total time.Duration
+		for _, c := range costs {
+			if c > 0 {
+				total += c
+			}
+		}
+		return total
+	}
+	workers := make([]time.Duration, min(jobs, len(costs)))
+	for _, c := range costs {
+		if c <= 0 {
+			continue
+		}
+		minIdx := 0
+		for i := 1; i < len(workers); i++ {
+			if workers[i] < workers[minIdx] {
+				minIdx = i
+			}
+		}
+		workers[minIdx] += c
+	}
+	var makespan time.Duration
+	for _, w := range workers {
+		if w > makespan {
+			makespan = w
+		}
+	}
+	return makespan
+}
+
 func formatETA(d time.Duration) string {
 	if d < time.Second {
 		return "<1s"
@@ -46,13 +84,6 @@ func formatETA(d time.Duration) string {
 }
 
 func formatEvaluationETA(probeCount, sourceCount, jobs int, probePerJob, sourcePerJob, baselineElapsed time.Duration) string {
-	total := probeCount + sourceCount
-	if total <= 0 {
-		return ""
-	}
-	if jobs <= 0 {
-		jobs = 1
-	}
 	if probePerJob <= 0 {
 		probePerJob = baselineElapsed
 	}
@@ -61,6 +92,17 @@ func formatEvaluationETA(probeCount, sourceCount, jobs int, probePerJob, sourceP
 	}
 	est := estimatePhaseDuration(probeCount, jobs, probePerJob) +
 		estimatePhaseDuration(sourceCount, jobs, sourcePerJob)
+	return formatEvaluationETALine(probeCount, sourceCount, jobs, est, baselineElapsed, false)
+}
+
+func formatEvaluationETALine(probeCount, sourceCount, jobs int, est, baselineElapsed time.Duration, weakenedFollows bool) string {
+	total := probeCount + sourceCount
+	if total <= 0 {
+		return ""
+	}
+	if jobs <= 0 {
+		jobs = 1
+	}
 	var breakdown string
 	switch {
 	case probeCount > 0 && sourceCount > 0:
@@ -74,8 +116,12 @@ func formatEvaluationETA(probeCount, sourceCount, jobs int, probePerJob, sourceP
 	if baseLabel <= 0 && baselineElapsed > 0 {
 		baseLabel = time.Millisecond
 	}
-	return fmt.Sprintf("tmt: estimating ~%s for %d candidate(s) (%s, %d job(s), baseline %s)",
-		formatETA(est), total, breakdown, jobs, baseLabel)
+	suffix := ""
+	if weakenedFollows {
+		suffix = "; weakened-test comparison follows"
+	}
+	return fmt.Sprintf("tmt: estimating ~%s for %d candidate(s) (%s, %d job(s), baseline %s%s)",
+		formatETA(est), total, breakdown, jobs, baseLabel, suffix)
 }
 
 type progressCounters struct {

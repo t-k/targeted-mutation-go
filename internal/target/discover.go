@@ -37,6 +37,13 @@ func (scope Scope) Contains(file string, start, end int) bool {
 			return true
 		}
 	}
+	if resolved, err := filepath.EvalSymlinks(file); err == nil && resolved != file {
+		for _, span := range scope[resolved] {
+			if span.Start <= end && start <= span.End {
+				return true
+			}
+		}
+	}
 	return false
 }
 

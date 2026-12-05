@@ -374,18 +374,26 @@ func isGeneratedGoFile(filePath string) bool {
 	return ast.IsGenerated(syntax)
 }
 
-func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []target.Package) error {
+func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []target.Package, reversions map[string][]target.Replacement) error {
 	if len(selected) == 0 {
 		return nil
 	}
-	pkgGoFiles := make(map[string]bool)
+	pkgGoFiles := make(map[string]string)
 	pkgDirs := make(map[string]bool)
 	for _, pkg := range pkgs {
 		if pkg.Dir != "" {
 			pkgDirs[canonicalScopePath(pkg.Dir)] = true
 		}
 		for _, p := range pkg.Paths {
-			pkgGoFiles[canonicalScopePath(p)] = true
+			pkgGoFiles[canonicalScopePath(p)] = p
+		}
+	}
+	revertFiles := make(map[string]bool)
+	for _, entries := range reversions {
+		for _, entry := range entries {
+			if entry.Path != "" {
+				revertFiles[canonicalScopePath(entry.Path)] = true
+			}
 		}
 	}
 	files := make([]string, 0, len(selected))
@@ -396,17 +404,22 @@ func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []targ
 	for _, filePath := range files {
 		display := relScopePath(cfg.Dir, filePath)
 		canon := canonicalScopePath(filePath)
-		if pkgGoFiles[canon] {
-			if !cfg.IncludeGenerated && isGeneratedGoFile(filePath) {
+		if discoveredPath, ok := pkgGoFiles[canon]; ok {
+			if !cfg.IncludeGenerated && !revertFiles[canon] && isGeneratedGoFile(filePath) {
 				return fmt.Errorf("--lines %q: generated file is skipped by default (pass --include-generated to include it)", display)
 			}
-			if matchesExcludeFiles(cfg.ExcludeFiles, display) {
-				return fmt.Errorf("--lines %q: file is excluded by --exclude-file", display)
+			discoveredRel := relScopePath(cfg.Dir, discoveredPath)
+			if matchesExcludeFiles(cfg.ExcludeFiles, discoveredRel) {
+				return fmt.Errorf("--lines %q: file is excluded by --exclude-file", discoveredRel)
 			}
 			continue
 		}
+		base := filepath.Base(filePath)
+		if strings.HasPrefix(base, "_") || strings.HasPrefix(base, ".") {
+			return fmt.Errorf("--lines %q: file is ignored by Go tooling (leading '_' or '.')", display)
+		}
 		if pkgDirs[canonicalScopePath(filepath.Dir(filePath))] {
-			return fmt.Errorf("--lines %q: file is excluded by current build constraints (check --tags or GOOS/GOARCH)", display)
+			return fmt.Errorf("--lines %q: file was not loaded in the current build (check --tags, GOOS/GOARCH, or build constraints)", display)
 		}
 		return fmt.Errorf("--lines %q: file does not match any target package (%s)", display, strings.Join(cfg.Patterns, " "))
 	}

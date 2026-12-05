@@ -77,7 +77,7 @@ func TestCLIUnmatchedLinesDiagnosticsExit1(t *testing.T) {
 			name:     "build_tag_excluded",
 			args:     []string{"analyze", "--dir", dir, "--lines", "pkga/tagged.go", "./pkga"},
 			wantCode: 1,
-			wantErr:  "excluded by current build constraints",
+			wantErr:  "was not loaded in the current build",
 		},
 		{
 			name:     "exclude_file_conflict",

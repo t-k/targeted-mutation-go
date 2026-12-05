@@ -541,10 +541,7 @@ func stableHash(values ...any) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, run func() sourceResult) sourceResult {
-	if s.journal == nil {
-		return run()
-	}
+func (s *session) cachedEditKey(f Finding, site *target.Site, reached []*consumer) string {
 	type observation struct {
 		Package string
 		Summary analysis.Summary
@@ -556,7 +553,23 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		}
 		slices.SortFunc(trace, func(a, b observation) int { return strings.Compare(a.Package, b.Package) })
 	}
-	key := stableHash(f.ID, s.baselineKey, trace)
+	return stableHash(f.ID, s.baselineKey, trace)
+}
+
+func (s *session) hasCachedEdit(f Finding, site *target.Site, reached []*consumer) bool {
+	if s.journal == nil {
+		return false
+	}
+	key := s.cachedEditKey(f, site, reached)
+	saved, ok := s.journal.Get(key)
+	return ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout"
+}
+
+func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, run func() sourceResult) sourceResult {
+	if s.journal == nil {
+		return run()
+	}
+	key := s.cachedEditKey(f, site, reached)
 	if saved, ok := s.journal.Get(key); ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout" {
 		if err := s.journal.Touch(key); err != nil {
 			return sourceResult{jobResult: jobResult{err: err}}
