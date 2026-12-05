@@ -306,9 +306,18 @@ func intersectScope(a, b target.Scope) target.Scope {
 	if a == nil {
 		return b
 	}
+	aByCanon := make(map[string][]target.Span, len(a))
+	for p, spans := range a {
+		canon := canonicalScopePath(p)
+		aByCanon[canon] = append(aByCanon[canon], spans...)
+	}
 	result := make(target.Scope)
 	for path, spans := range b {
-		for _, left := range a[path] {
+		leftSpans := a[path]
+		if len(leftSpans) == 0 {
+			leftSpans = aByCanon[canonicalScopePath(path)]
+		}
+		for _, left := range leftSpans {
 			for _, right := range spans {
 				from, to := max(left.Start, right.Start), min(left.End, right.End)
 				if from <= to {
@@ -378,14 +387,15 @@ func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []targ
 	if len(selected) == 0 {
 		return nil
 	}
-	pkgGoFiles := make(map[string]string)
+	pkgGoFiles := make(map[string][]string)
 	pkgDirs := make(map[string]bool)
 	for _, pkg := range pkgs {
 		if pkg.Dir != "" {
 			pkgDirs[canonicalScopePath(pkg.Dir)] = true
 		}
 		for _, p := range pkg.Paths {
-			pkgGoFiles[canonicalScopePath(p)] = p
+			canon := canonicalScopePath(p)
+			pkgGoFiles[canon] = append(pkgGoFiles[canon], p)
 		}
 	}
 	revertFiles := make(map[string]bool)
@@ -404,13 +414,24 @@ func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []targ
 	for _, filePath := range files {
 		display := relScopePath(cfg.Dir, filePath)
 		canon := canonicalScopePath(filePath)
-		if discoveredPath, ok := pkgGoFiles[canon]; ok {
+		if discoveredPaths, ok := pkgGoFiles[canon]; ok {
 			if !cfg.IncludeGenerated && !revertFiles[canon] && isGeneratedGoFile(filePath) {
 				return fmt.Errorf("--lines %q: generated file is skipped by default (pass --include-generated to include it)", display)
 			}
-			discoveredRel := relScopePath(cfg.Dir, discoveredPath)
-			if matchesExcludeFiles(cfg.ExcludeFiles, discoveredRel) {
-				return fmt.Errorf("--lines %q: file is excluded by --exclude-file", discoveredRel)
+			allExcluded := true
+			var excludedSample string
+			for _, dp := range discoveredPaths {
+				discoveredRel := relScopePath(cfg.Dir, dp)
+				if !matchesExcludeFiles(cfg.ExcludeFiles, discoveredRel) {
+					allExcluded = false
+					break
+				}
+				if excludedSample == "" {
+					excludedSample = discoveredRel
+				}
+			}
+			if allExcluded {
+				return fmt.Errorf("--lines %q: file is excluded by --exclude-file", excludedSample)
 			}
 			continue
 		}

@@ -37,13 +37,6 @@ func (scope Scope) Contains(file string, start, end int) bool {
 			return true
 		}
 	}
-	if resolved, err := filepath.EvalSymlinks(file); err == nil && resolved != file {
-		for _, span := range scope[resolved] {
-			if span.Start <= end && start <= span.End {
-				return true
-			}
-		}
-	}
 	return false
 }
 
@@ -383,6 +376,28 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 		return nil, fmt.Errorf("no Go packages match %s", strings.Join(patterns, " "))
 	}
 	slices.SortFunc(pkgs, func(a, b *packages.Package) int { return strings.Compare(a.PkgPath, b.PkgPath) })
+	if scope != nil {
+		var resolvedScope Scope
+		for _, pkg := range pkgs {
+			for _, p := range pkg.GoFiles {
+				if len(scope[p]) > 0 {
+					continue
+				}
+				if realPath, err := filepath.EvalSymlinks(p); err == nil && realPath != p && len(scope[realPath]) > 0 {
+					if resolvedScope == nil {
+						resolvedScope = make(Scope, len(scope)+1)
+						for k, v := range scope {
+							resolvedScope[k] = v
+						}
+					}
+					resolvedScope[p] = scope[realPath]
+				}
+			}
+		}
+		if resolvedScope != nil {
+			scope = resolvedScope
+		}
+	}
 	var results []Package
 	for _, pkg := range pkgs {
 		cgoWithoutTypes := false

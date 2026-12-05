@@ -541,4 +541,55 @@ func TestSymlinkedLinesFileMatchesScopeAndExclude(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "excluded by --exclude-file") {
 		t.Fatalf("expected --exclude-file diagnostic for symlink path, got %v", err)
 	}
+
+	// Two packages referencing the same target file: excluding only one link must keep the other valid.
+	fixture(t, dir, "pkgz/z_test.go", "package pkga\n\nimport \"testing\"\n\nfunc TestZ(t *testing.T) {}\n")
+	if err := os.Symlink(filepath.Join(dir, "external", "impl.go"), filepath.Join(dir, "pkgz", "zlink.go")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	report2, err := Run(context.Background(), Config{
+		Dir:          dir,
+		Patterns:     []string{"./pkga", "./pkgz"},
+		Lines:        []string{"pkga/link.go"},
+		ExcludeFiles: []string{"pkgz/zlink.go"},
+		List:         true,
+		Jobs:         1,
+	})
+	if err != nil {
+		t.Fatalf("expected non-excluded symlink package to remain valid, got %v", err)
+	}
+	if len(report2.Findings) == 0 {
+		t.Fatalf("expected findings from non-excluded pkga/link.go, got 0")
+	}
+
+	// Untracked symlink combined with --since HEAD --lines must preserve intersecting candidates.
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	gitRun("init")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test")
+	gitRun("config", "commit.gpgsign", "false")
+	gitRun("add", "go.mod", "external/impl.go", "pkga/a_test.go")
+	gitRun("commit", "-m", "initial")
+
+	reportSince, err := Run(context.Background(), Config{
+		Dir:      dir,
+		Patterns: []string{"./pkga"},
+		Since:    "HEAD",
+		Lines:    []string{"pkga/link.go:3"},
+		List:     true,
+		Jobs:     1,
+	})
+	if err != nil {
+		t.Fatalf("expected untracked symlink with --since --lines to succeed, got %v", err)
+	}
+	if len(reportSince.Findings) == 0 {
+		t.Fatalf("expected findings for untracked symlink with --since --lines, got 0")
+	}
 }
