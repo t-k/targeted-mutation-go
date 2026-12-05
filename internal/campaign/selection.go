@@ -313,11 +313,7 @@ func intersectScope(a, b target.Scope) target.Scope {
 	}
 	result := make(target.Scope)
 	for path, spans := range b {
-		leftSpans := a[path]
-		if len(leftSpans) == 0 {
-			leftSpans = aByCanon[canonicalScopePath(path)]
-		}
-		for _, left := range leftSpans {
+		for _, left := range aByCanon[canonicalScopePath(path)] {
 			for _, right := range spans {
 				from, to := max(left.Start, right.Start), min(left.End, right.End)
 				if from <= to {
@@ -327,6 +323,33 @@ func intersectScope(a, b target.Scope) target.Scope {
 		}
 	}
 	return result
+}
+
+func expandScopeForPackages(scope target.Scope, pkgs []target.Package) target.Scope {
+	if scope == nil {
+		return nil
+	}
+	var expanded target.Scope
+	for _, pkg := range pkgs {
+		for _, p := range pkg.Paths {
+			if len(scope[p]) > 0 {
+				continue
+			}
+			if canon := canonicalScopePath(p); canon != p && len(scope[canon]) > 0 {
+				if expanded == nil {
+					expanded = make(target.Scope, len(scope)+1)
+					for k, v := range scope {
+						expanded[k] = v
+					}
+				}
+				expanded[p] = scope[canon]
+			}
+		}
+	}
+	if expanded != nil {
+		return expanded
+	}
+	return scope
 }
 
 func validateExcludeFilePatterns(patterns []string) error {
@@ -399,9 +422,9 @@ func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []targ
 		}
 	}
 	revertFiles := make(map[string]bool)
-	for _, entries := range reversions {
-		for _, entry := range entries {
-			if entry.Path != "" {
+	for _, pkg := range pkgs {
+		for _, entry := range reversions[pkg.Dir] {
+			if entry.Path != "" && slices.Contains(pkg.Paths, entry.Path) {
 				revertFiles[canonicalScopePath(entry.Path)] = true
 			}
 		}

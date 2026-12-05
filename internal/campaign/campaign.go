@@ -403,7 +403,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		scope = intersectScope(scope, selected)
 		for dir, entries := range reversions {
 			reversions[dir] = slices.DeleteFunc(entries, func(entry target.Replacement) bool {
-				return !selected.Contains(entry.Path, entry.Line, entry.EndLine)
+				return !selected.Contains(entry.Path, entry.Line, entry.EndLine) &&
+					!selected.Contains(canonicalScopePath(entry.Path), entry.Line, entry.EndLine)
 			})
 		}
 	}
@@ -432,6 +433,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err := validateExplicitScopeMatches(cfg, selected, packages, reversions); err != nil {
 		return report, err
 	}
+	productionScope = expandScopeForPackages(productionScope, packages)
+	scope = expandScopeForPackages(scope, packages)
 	rawScratch, err := os.MkdirTemp("", "targeted-mutation-go-")
 	if err != nil {
 		return report, err

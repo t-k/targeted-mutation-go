@@ -561,8 +561,14 @@ func TestSymlinkedLinesFileMatchesScopeAndExclude(t *testing.T) {
 	if len(report2.Findings) == 0 {
 		t.Fatalf("expected findings from non-excluded pkga/link.go, got 0")
 	}
+	for _, f := range report2.Findings {
+		if f.File != "pkga/link.go" {
+			t.Fatalf("expected all findings from pkga/link.go, got %q", f.File)
+		}
+	}
 
-	// Untracked symlink combined with --since HEAD --lines must preserve intersecting candidates.
+	// Untracked symlink combined with --since HEAD --lines must preserve intersecting candidates
+	// even when the tracked target file also has a disjoint line change.
 	gitRun := func(args ...string) {
 		t.Helper()
 		cmd := exec.Command("git", args...)
@@ -578,11 +584,14 @@ func TestSymlinkedLinesFileMatchesScopeAndExclude(t *testing.T) {
 	gitRun("add", "go.mod", "external/impl.go", "pkga/a_test.go")
 	gitRun("commit", "-m", "initial")
 
+	// Modify line 1 comment of external/impl.go while keeping line 4 (function body) unchanged,
+	// and target line 4 via untracked symlink pkga/link.go.
+	fixture(t, dir, "external/impl.go", "// modified header\npackage pkga\n\nfunc F(x int) bool { return x > 10 }\n")
 	reportSince, err := Run(context.Background(), Config{
 		Dir:      dir,
 		Patterns: []string{"./pkga"},
 		Since:    "HEAD",
-		Lines:    []string{"pkga/link.go:3"},
+		Lines:    []string{"pkga/link.go:4"},
 		List:     true,
 		Jobs:     1,
 	})
