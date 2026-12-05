@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,9 +25,14 @@ type goEnvironment struct {
 }
 
 type killGraceOutcome struct {
-	cancelRan   bool
-	graceExited bool
-	forcedKill  bool
+	mu              sync.Mutex
+	cancelRan       bool
+	cleanupDone     bool
+	graceExited     bool
+	forcedKill      bool
+	leaderExitTime  time.Time
+	leaderCtxErr    error
+	leaderParentErr error
 }
 
 type commandResult struct {
@@ -68,9 +74,8 @@ type commandResult struct {
 func environment(ctx context.Context, dir string) (goEnvironment, error) {
 	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOROOT", "GOOS", "GOARCH", "GOFLAGS", "GOVERSION", "GOWORK", "GOMOD", "GOCACHE", "GOTMPDIR", "GOMODCACHE")
 	cmd.Dir = dir
-	configureProcess(cmd)
-	out, err := cmd.Output()
-	cleanupProcess(cmd)
+	outcome := configureProcess(cmd)
+	out, err := outputWithCleanup(ctx, cmd, 0, outcome)
 	var env goEnvironment
 	if err != nil {
 		return env, fmt.Errorf("go env: %w", err)
@@ -218,17 +223,20 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	var outcome killGraceOutcome
 	configureProcessGraceWithOutcome(cmd, grace, &outcome)
 	start := time.Now()
-	err := cmd.Run()
+	err := runCmdWithCleanup(ctx, parentCtx, cmd, grace, &outcome)
 	endTime := time.Now()
-	elapsed := endTime.Sub(start)
 	runCtxErr := ctx.Err()
 	parentCtxErr := parentCtx.Err()
-	if outcome.cancelRan {
-		// cmd.Cancel already sent SIGTERM and waited up to grace; reap any stragglers.
-		cleanupProcessGrace(cmd, 0)
-	} else {
-		cleanupProcessGraceWithOutcome(cmd, grace, &outcome)
+	outcome.mu.Lock()
+	if !outcome.leaderExitTime.IsZero() {
+		endTime = outcome.leaderExitTime
+		runCtxErr = outcome.leaderCtxErr
+		parentCtxErr = outcome.leaderParentErr
 	}
+	graceExited := outcome.graceExited
+	forcedKill := outcome.forcedKill
+	outcome.mu.Unlock()
+	elapsed := endTime.Sub(start)
 	if errors.Is(err, exec.ErrWaitDelay) && runCtxErr == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
 		err = nil
 	}
@@ -251,7 +259,12 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
 		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflight: inflight, inflightByPkg: inflightByPkg,
 		diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
-		graceExited: outcome.graceExited, forcedKill: outcome.forcedKill, exitCode: exitCode, signalKilled: output.signalKilled || exitCode < 0}
+		graceExited: graceExited, forcedKill: forcedKill, exitCode: exitCode, signalKilled: (output.signalKilled || exitCode < 0) && !output.crashed}
+	classifyCommandResult(&result, err, &output, deadlineExceeded, testTimedOut, runCtxErr, exitCode)
+	return result
+}
+
+func classifyCommandResult(result *commandResult, err error, output *commandOutput, deadlineExceeded, testTimedOut bool, runCtxErr error, exitCode int) {
 	switch {
 	case deadlineExceeded:
 		result.kind = "timeout"
@@ -267,7 +280,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && len(output.failed) != 0 {
 			result.kind = "failed"
-		} else if errors.As(err, &exit) && output.isCrashAfterTestStart() {
+		} else if errors.As(err, &exit) && !result.signalKilled && output.isCrashAfterTestStart() {
 			result.kind = "failed"
 			result.crashed = true
 			result.crashReason = output.failedCrashReason()
@@ -280,7 +293,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 			result.detail = err.Error()
 		}
 	}
-	testStarted := direct || len(output.startedPkgs) > 0 || len(output.startedTests) > 0
+	testStarted := output.direct || len(output.startedPkgs) > 0 || len(output.startedTests) > 0
 	if testStarted && result.kind != "passed" && result.kind != "build-error" {
 		switch {
 		case deadlineExceeded || testTimedOut:
@@ -289,18 +302,17 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 		case runCtxErr != nil:
 			result.abnormalExit = true
 			result.abnormalReason = "cancelled"
+		case result.signalKilled:
+			result.abnormalExit = true
+			result.abnormalReason = "signal"
 		case result.crashed || output.hasFailedPackageCrash():
 			result.abnormalExit = true
 			result.abnormalReason = "crash"
-		case exitCode < 0:
-			result.abnormalExit = true
-			result.abnormalReason = "signal"
 		case exitCode == 2:
 			result.abnormalExit = true
 			result.abnormalReason = "exit-2"
 		}
 	}
-	return result
 }
 
 func (o *commandOutput) isCrashAfterTestStart() bool {
@@ -338,12 +350,51 @@ func (o *commandOutput) hasPreTestPackageFailure() bool {
 	return false
 }
 
+var externalSignalLines = []string{
+	"signal: killed",
+	"signal: terminated",
+	"signal: interrupt",
+	"signal: hangup",
+	"signal: quit",
+	"signal: user defined signal 1",
+	"signal: user defined signal 2",
+	"signal: broken pipe",
+	"signal: alarm clock",
+	"signal: CPU time limit exceeded",
+	"signal: file size limit exceeded",
+}
+
+func isExternalSignalLine(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "SIGQUIT:") {
+		return trimmed, true
+	}
+	for _, sig := range externalSignalLines {
+		if trimmed == sig || strings.HasSuffix(trimmed, sig) {
+			return sig, true
+		}
+	}
+	return "", false
+}
+
 func isCrashLine(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" || strings.HasPrefix(trimmed, "panic: test timed out after ") {
 		return "", false
 	}
-	for _, prefix := range []string{"panic: ", "fatal error: ", "signal: ", "SIGQUIT:", "SIGSEGV:", "SIGABRT:", "SIGBUS:", "SIGFPE:"} {
+	switch trimmed {
+	case "signal: segmentation fault",
+		"signal: aborted",
+		"signal: bus error",
+		"signal: floating point exception",
+		"signal: illegal instruction",
+		"signal: trace/breakpoint trap":
+		return trimmed, true
+	}
+	for _, prefix := range []string{"panic: ", "fatal error: ", "SIGSEGV:", "SIGABRT:", "SIGBUS:", "SIGFPE:"} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return trimmed, true
 		}
@@ -487,10 +538,13 @@ func (o *commandOutput) markFinished(pkg, test string) {
 }
 
 func (o *commandOutput) noteCrash(pkg, text string) {
-	if reason, ok := isCrashLine(text); ok {
-		if strings.HasPrefix(reason, "signal: ") || strings.HasPrefix(reason, "SIGQUIT:") {
+	if reason, external := isExternalSignalLine(text); external {
+		if !o.direct || strings.HasPrefix(reason, "SIGQUIT:") {
 			o.signalKilled = true
+			return
 		}
+	}
+	if reason, ok := isCrashLine(text); ok {
 		if !o.crashed {
 			o.crashed = true
 			o.crashReason = reason

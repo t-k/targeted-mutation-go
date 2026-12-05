@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -10,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   go:
@@ -57,7 +58,7 @@ jobs:
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum --check
           java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc" verification/tla/Campaign.tla
           java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-source" verification/tla/SourceReplay.tla
-          for model in Checkpoint Suggestion SourceWitness Weakened; do
+          for model in Checkpoint ProcessCleanup Suggestion SourceWitness Weakened; do
             java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-$model" "verification/tla/$model.tla"
           done
           java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-baseline" -config internal/reporting/formal/BaselineSnapshot.cfg internal/reporting/formal/BaselineSnapshot.tla

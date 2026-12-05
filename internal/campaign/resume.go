@@ -213,7 +213,7 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 			return nil
 		}
 		rootSeen[canonical] = true
-		return hashTree(ctx, canonical, addFixtureFile)
+		return hashTree(ctx, canonical, realWorkspace, addFixtureFile)
 	}
 	tool, err := os.Executable()
 	if err != nil {
@@ -236,7 +236,7 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 			return "", nil, err
 		}
 	}
-	if err := s.fingerprintDependencies(ctx, journalClean, excludedFixtures, rootSeen, addFile); err != nil {
+	if err := s.fingerprintDependencies(ctx, realWorkspace, journalClean, excludedFixtures, rootSeen, addFile); err != nil {
 		return "", nil, err
 	}
 	filesSum := hex.EncodeToString(filesState.Sum(nil))
@@ -245,15 +245,26 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	return hex.EncodeToString(state.Sum(nil)), metadata, nil
 }
 
-func isIgnoredCheckpointDir(name string) bool {
-	switch name {
-	case ".git", ".worktree", ".worktrees", ".claude", "node_modules", "docs.local":
+func isIgnoredCheckpointDir(path, realWorkspace string) bool {
+	name := filepath.Base(path)
+	if name == ".git" {
 		return true
+	}
+	switch name {
+	case ".worktree", ".worktrees", ".claude", "node_modules", "docs.local":
+		if realWorkspace == "" {
+			return false
+		}
+		parent := filepath.Clean(filepath.Dir(path))
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			parent = resolved
+		}
+		return parent == realWorkspace
 	}
 	return false
 }
 
-func hashTree(ctx context.Context, root string, addFile func(string) error) error {
+func hashTree(ctx context.Context, root, realWorkspace string, addFile func(string) error) error {
 	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -262,7 +273,7 @@ func hashTree(ctx context.Context, root string, addFile func(string) error) erro
 			return err
 		}
 		name := entry.Name()
-		if entry.IsDir() && isIgnoredCheckpointDir(name) {
+		if path != root && entry.IsDir() && isIgnoredCheckpointDir(path, realWorkspace) {
 			return filepath.SkipDir
 		}
 		if name == ".git" {
@@ -275,7 +286,7 @@ func hashTree(ctx context.Context, root string, addFile func(string) error) erro
 	})
 }
 
-func hashPackageDirFixtures(ctx context.Context, pkgDir string, addFile, addTree func(string) error) error {
+func hashPackageDirFixtures(ctx context.Context, pkgDir, realWorkspace string, addFile, addTree func(string) error) error {
 	entries, err := os.ReadDir(pkgDir)
 	if err != nil {
 		return err
@@ -285,10 +296,10 @@ func hashPackageDirFixtures(ctx context.Context, pkgDir string, addFile, addTree
 			return err
 		}
 		name := entry.Name()
-		if isIgnoredCheckpointDir(name) {
+		full := filepath.Join(pkgDir, name)
+		if isIgnoredCheckpointDir(full, realWorkspace) {
 			continue
 		}
-		full := filepath.Join(pkgDir, name)
 		if entry.IsDir() {
 			if name == "testdata" {
 				if err := addTree(full); err != nil {
@@ -298,7 +309,7 @@ func hashPackageDirFixtures(ctx context.Context, pkgDir string, addFile, addTree
 			}
 			// Walk non-Go-package fixture subdirectories (e.g. fixtures/) while skipping
 			// unrelated nested Go packages and ignored trees.
-			if err := hashFixtureSubdir(ctx, full, addFile, addTree); err != nil {
+			if err := hashFixtureSubdir(ctx, full, realWorkspace, addFile, addTree); err != nil {
 				return err
 			}
 			continue
@@ -310,7 +321,7 @@ func hashPackageDirFixtures(ctx context.Context, pkgDir string, addFile, addTree
 	return nil
 }
 
-func hashFixtureSubdir(ctx context.Context, dir string, addFile, addTree func(string) error) error {
+func hashFixtureSubdir(ctx context.Context, dir, realWorkspace string, addFile, addTree func(string) error) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -326,10 +337,10 @@ func hashFixtureSubdir(ctx context.Context, dir string, addFile, addTree func(st
 			return err
 		}
 		name := entry.Name()
-		if isIgnoredCheckpointDir(name) {
+		full := filepath.Join(dir, name)
+		if isIgnoredCheckpointDir(full, realWorkspace) {
 			continue
 		}
-		full := filepath.Join(dir, name)
 		if entry.IsDir() {
 			if name == "testdata" {
 				if err := addTree(full); err != nil {
@@ -337,7 +348,7 @@ func hashFixtureSubdir(ctx context.Context, dir string, addFile, addTree func(st
 				}
 				continue
 			}
-			if err := hashFixtureSubdir(ctx, full, addFile, addTree); err != nil {
+			if err := hashFixtureSubdir(ctx, full, realWorkspace, addFile, addTree); err != nil {
 				return err
 			}
 			continue
@@ -349,14 +360,13 @@ func hashFixtureSubdir(ctx context.Context, dir string, addFile, addTree func(st
 	return nil
 }
 
-func (s *session) fingerprintDependencies(ctx context.Context, journalClean string, excludedFixtures, rootSeen map[string]bool, addFile func(string) error) error {
+func (s *session) fingerprintDependencies(ctx context.Context, realWorkspace, journalClean string, excludedFixtures, rootSeen map[string]bool, addFile func(string) error) error {
 	args := append([]string{"list", "-deps", "-test", "-json"}, s.buildFlags()...)
 	args = append(args, append(slices.Clone(s.cfg.Patterns), s.testPatterns()...)...)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Env, cmd.Dir = cleanEnv(), s.cfg.Dir
-	configureProcessGrace(cmd, s.killGrace())
-	out, err := cmd.Output()
-	cleanupProcessGrace(cmd, 0)
+	outcome := configureProcessGrace(cmd, s.killGrace())
+	out, err := outputWithCleanup(ctx, cmd, 0, outcome)
 	if err != nil {
 		return fmt.Errorf("go list dependency files: %w", err)
 	}
@@ -421,11 +431,11 @@ func (s *session) fingerprintDependencies(ctx context.Context, journalClean stri
 			return nil
 		}
 		rootSeen[canonical] = true
-		return hashTree(ctx, canonical, collectFixtureFile)
+		return hashTree(ctx, canonical, realWorkspace, collectFixtureFile)
 	}
 	slices.Sort(localPkgDirs)
 	for _, dir := range slices.Compact(localPkgDirs) {
-		if err := hashPackageDirFixtures(ctx, dir, collectFixtureFile, collectTree); err != nil {
+		if err := hashPackageDirFixtures(ctx, dir, realWorkspace, collectFixtureFile, collectTree); err != nil {
 			return err
 		}
 	}

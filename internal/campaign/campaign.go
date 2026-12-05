@@ -336,7 +336,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Network != "inherit" && cfg.Network != "none" {
 		return report, fmt.Errorf("network must be inherit or none")
 	}
-	if err := validateExcludeFilePatterns(cfg.ExcludeFiles); err != nil {
+	if absDir, err := filepath.Abs(cfg.Dir); err == nil {
+		if err := validateExcludeFilePatterns(absDir, cfg.ExcludeFiles); err != nil {
+			return report, err
+		}
+	} else if err := validateExcludeFilePatterns(cfg.Dir, cfg.ExcludeFiles); err != nil {
 		return report, err
 	}
 	if err := validateExcludeRules(cfg.ExcludeRules); err != nil {
@@ -1416,9 +1420,8 @@ func (s *session) runAfterAbnormalExitHook(reason string) {
 	cmd := newShellCommand(hookCtx, s.cfg.AfterAbnormalExit)
 	cmd.Dir = s.cfg.Dir
 	cmd.Env = cleanEnv("TMT_ABNORMAL_EXIT_REASON=" + reason)
-	configureProcessGrace(cmd, 2*time.Second)
-	out, err := cmd.CombinedOutput()
-	cleanupProcess(cmd)
+	outcome := configureProcessGrace(cmd, 2*time.Second)
+	out, err := combinedOutputWithCleanup(hookCtx, cmd, 0, outcome)
 	if err != nil && s.cfg.Warn != nil {
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 240 {
@@ -1747,7 +1750,7 @@ func (s *session) reachedCandidateCount(probeJobs []probeJob, reached [][]*consu
 		}
 		job := s.sources[i]
 		if job.edit != nil && job.edit.Site != nil {
-			if len(reached[job.edit.Site.ID]) > 0 {
+			if len(reached[job.edit.Site.ID]) > 0 || item.finding.Status == "killed" {
 				count++
 			}
 			continue
@@ -1760,7 +1763,7 @@ func (s *session) reachedCandidateCount(probeJobs []probeJob, reached [][]*consu
 		}
 		if item.finding.Status != "killed" {
 			if s.cfg.RequireReached {
-				if !s.subprocessTestedPkgs[job.pkgPath] && !s.coverage.isCovered(job.pkgPath, job.finding.File, job.finding.StartLine, job.finding.Column, job.finding.EndLine) {
+				if !s.coverage.isCovered(job.pkgPath, job.finding.File, job.finding.StartLine, job.finding.Column, job.finding.EndLine) {
 					continue
 				}
 			} else if s.coverage.isUncovered(job.pkgPath, job.finding.File, job.finding.StartLine, job.finding.Column, job.finding.EndLine) {

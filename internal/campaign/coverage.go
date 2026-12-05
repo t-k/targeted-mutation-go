@@ -173,9 +173,8 @@ func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, 
 	args = append(args, s.testPatterns()...)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Env, cmd.Dir = cleanEnv(), s.cfg.Dir
-	configureProcessGrace(cmd, s.killGrace())
-	out, err := cmd.Output()
-	cleanupProcessGrace(cmd, 0)
+	outcome := configureProcessGrace(cmd, s.killGrace())
+	out, err := outputWithCleanup(ctx, cmd, 0, outcome)
 	if err != nil {
 		return nil, nil, nil
 	}

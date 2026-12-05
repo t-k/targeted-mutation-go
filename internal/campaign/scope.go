@@ -194,8 +194,8 @@ func gitBase(ctx context.Context, dir, revision string) (root, commit string, er
 func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	configureProcess(cmd)
-	out, err := cmd.Output()
+	outcome := configureProcess(cmd)
+	out, err := outputWithCleanup(ctx, cmd, 0, outcome)
 	if err != nil {
 		if failure, ok := err.(*exec.ExitError); ok {
 			return nil, fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(string(failure.Stderr)))

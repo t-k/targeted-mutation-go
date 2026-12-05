@@ -37,9 +37,8 @@ func moduleSearchDirs(ctx context.Context, dir string) []string {
 	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-json")
 	cmd.Dir = dir
 	cmd.Env = cleanEnv()
-	configureProcess(cmd)
-	out, err := cmd.Output()
-	cleanupProcess(cmd)
+	outcome := configureProcess(cmd)
+	out, err := outputWithCleanup(ctx, cmd, 0, outcome)
 	if err != nil {
 		return []string{dir}
 	}
@@ -117,9 +116,8 @@ func resolveImporterTestPackages(ctx context.Context, cfg Config, targetPkgs []t
 		cmd := exec.CommandContext(ctx, "go", args...)
 		cmd.Dir = searchDir
 		cmd.Env = cleanEnv()
-		configureProcess(cmd)
-		out, err := cmd.Output()
-		cleanupProcess(cmd)
+		outcome := configureProcess(cmd)
+		out, err := outputWithCleanup(ctx, cmd, 0, outcome)
 		if err != nil {
 			return nil, fmt.Errorf("resolve importers in %s: %w", searchDir, err)
 		}
@@ -352,9 +350,65 @@ func expandScopeForPackages(scope target.Scope, pkgs []target.Package) target.Sc
 	return scope
 }
 
-func validateExcludeFilePatterns(patterns []string) error {
+func isLiteralExcludePattern(dir, rawPattern string) (string, bool) {
+	if dir == "" {
+		return "", false
+	}
+	slashed := filepath.ToSlash(rawPattern)
+	normalized := normalizeGlobPath(slashed)
+	if strings.TrimSpace(normalized) == "" {
+		return "", false
+	}
+	candidate := filepath.Join(dir, filepath.FromSlash(normalized))
+	info, err := os.Stat(candidate)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return normalized, true
+}
+
+func hasNestedLiteralFile(dir, baseName string) bool {
+	if dir == "" || baseName == "" {
+		return false
+	}
+	root := dir
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		root = resolved
+	}
+	found := false
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if p != root && (name == ".git" || name == "vendor" || name == "node_modules" || name == ".worktree" || name == ".worktrees") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == baseName {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func validateExcludeFilePatterns(dir string, patterns []string) error {
 	for _, raw := range patterns {
+		if strings.TrimSpace(raw) == "" {
+			return fmt.Errorf("invalid --exclude-file %q: pattern must not be empty", raw)
+		}
+		if _, ok := isLiteralExcludePattern(dir, raw); ok {
+			continue
+		}
 		if _, err := matchFileGlob(raw, "a.go"); err != nil {
+			slashed := filepath.ToSlash(raw)
+			if !strings.Contains(slashed, "/") && hasNestedLiteralFile(dir, normalizeGlobPath(slashed)) {
+				continue
+			}
 			return err
 		}
 	}
@@ -362,15 +416,41 @@ func validateExcludeFilePatterns(patterns []string) error {
 }
 
 func (s *session) isExcludedFile(relPath string) bool {
-	return matchesExcludeFiles(s.cfg.ExcludeFiles, relPath)
+	return matchesExcludeFiles(s.cfg.Dir, s.cfg.ExcludeFiles, relPath)
 }
 
-func matchesExcludeFiles(patterns []string, relPath string) bool {
+func matchesExcludeFiles(dir string, patterns []string, relPath string) bool {
 	if len(patterns) == 0 {
 		return false
 	}
 	normalized := normalizeGlobPath(relPath)
 	for _, pattern := range patterns {
+		slashed := filepath.ToSlash(pattern)
+		hasSlash := strings.Contains(slashed, "/")
+		if hasSlash {
+			if literal, ok := isLiteralExcludePattern(dir, pattern); ok {
+				if normalized == literal {
+					return true
+				}
+				continue
+			}
+		} else {
+			basePattern := normalizeGlobPath(slashed)
+			if path.Base(normalized) == basePattern {
+				return true
+			}
+			if _, ok := isLiteralExcludePattern(dir, pattern); ok {
+				continue
+			}
+			if dir != "" && basePattern != "" {
+				sibling := filepath.Join(dir, filepath.FromSlash(path.Dir(normalized)), basePattern)
+				if info, err := os.Stat(sibling); err == nil && !info.IsDir() {
+					// A literal file with this exact basename exists in the same directory;
+					// do not treat the pattern as a glob matching sibling files.
+					continue
+				}
+			}
+		}
 		if matched, err := matchFileGlob(pattern, normalized); err == nil && matched {
 			return true
 		}
@@ -424,7 +504,7 @@ func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []targ
 	revertFiles := make(map[string]bool)
 	for _, pkg := range pkgs {
 		for _, entry := range reversions[pkg.Dir] {
-			if entry.Path != "" && slices.Contains(pkg.Paths, entry.Path) && !matchesExcludeFiles(cfg.ExcludeFiles, relScopePath(cfg.Dir, entry.Path)) {
+			if entry.Path != "" && slices.Contains(pkg.Paths, entry.Path) && !matchesExcludeFiles(cfg.Dir, cfg.ExcludeFiles, relScopePath(cfg.Dir, entry.Path)) {
 				revertFiles[canonicalScopePath(entry.Path)] = true
 			}
 		}
@@ -445,7 +525,7 @@ func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []targ
 			var excludedSample string
 			for _, dp := range discoveredPaths {
 				discoveredRel := relScopePath(cfg.Dir, dp)
-				if !matchesExcludeFiles(cfg.ExcludeFiles, discoveredRel) {
+				if !matchesExcludeFiles(cfg.Dir, cfg.ExcludeFiles, discoveredRel) {
 					allExcluded = false
 					break
 				}
