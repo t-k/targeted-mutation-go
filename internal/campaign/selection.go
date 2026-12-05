@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -56,6 +58,12 @@ func moduleSearchDirs(ctx context.Context, dir string) []string {
 	return slices.Compact(dirs)
 }
 
+type testPackageResolutionError struct {
+	msg string
+}
+
+func (e *testPackageResolutionError) Error() string { return e.msg }
+
 func resolveImporterTestPackages(ctx context.Context, cfg Config, targetPkgs []target.Package, overlay ...string) ([]target.Package, error) {
 	if len(targetPkgs) == 0 && len(cfg.Patterns) != 0 {
 		options := &packages.Config{Context: ctx, Dir: cfg.Dir, Mode: packages.NeedName | packages.NeedFiles}
@@ -89,10 +97,13 @@ func resolveImporterTestPackages(ctx context.Context, cfg Config, targetPkgs []t
 		XTestImports []string
 		TestGoFiles  []string
 		XTestGoFiles []string
+		Error        *struct {
+			Err string
+		}
 	}
 	allPkgs := make(map[string]listedPkg)
 	for _, searchDir := range moduleSearchDirs(ctx, cfg.Dir) {
-		args := []string{"list", "-json"}
+		args := []string{"list", "-e", "-json"}
 		if cfg.Tags != "" {
 			args = append(args, "-tags="+cfg.Tags)
 		}
@@ -113,7 +124,13 @@ func resolveImporterTestPackages(ctx context.Context, cfg Config, targetPkgs []t
 		for {
 			var pkg listedPkg
 			if err := decoder.Decode(&pkg); err != nil {
+				if !errors.Is(err, io.EOF) {
+					return nil, fmt.Errorf("decode go list in %s: %w", searchDir, err)
+				}
 				break
+			}
+			if pkg.Error != nil && pkg.Error.Err != "" {
+				return nil, &testPackageResolutionError{msg: fmt.Sprintf("resolve importers in %s: %s", searchDir, pkg.Error.Err)}
 			}
 			if pkg.ImportPath != "" {
 				allPkgs[pkg.ImportPath] = pkg
@@ -188,11 +205,11 @@ func resolveTestPackages(ctx context.Context, cfg Config, targetPkgs []target.Pa
 			return nil, nil, fmt.Errorf("load test packages: %w", err)
 		}
 		if len(loaded) == 0 {
-			return nil, nil, fmt.Errorf("no test packages match %s", strings.Join(explicit, " "))
+			return nil, nil, &testPackageResolutionError{msg: fmt.Sprintf("no test packages match %s", strings.Join(explicit, " "))}
 		}
 		for _, pkg := range loaded {
 			if len(pkg.Errors) != 0 {
-				return nil, nil, fmt.Errorf("load test package %s: %s", pkg.PkgPath, pkg.Errors[0])
+				return nil, nil, &testPackageResolutionError{msg: fmt.Sprintf("load test package %s: %s", pkg.PkgPath, pkg.Errors[0])}
 			}
 			byPath[pkg.PkgPath] = target.Package{Path: pkg.PkgPath, Dir: pkg.Dir, Name: pkg.Name}
 		}
@@ -206,7 +223,7 @@ func resolveTestPackages(ctx context.Context, cfg Config, targetPkgs []target.Pa
 			}
 			return targetPkgs, patterns, nil
 		}
-		return nil, nil, fmt.Errorf("no test packages match %s", strings.Join(cfg.TestPatterns, " "))
+		return nil, nil, &testPackageResolutionError{msg: fmt.Sprintf("no test packages match %s", strings.Join(cfg.TestPatterns, " "))}
 	}
 	result := make([]target.Package, 0, len(byPath))
 	for _, pkg := range byPath {

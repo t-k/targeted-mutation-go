@@ -60,6 +60,7 @@ type commandResult struct {
 	graceExited        bool
 	forcedKill         bool
 	exitCode           int
+	signalKilled       bool
 	abnormalExit       bool
 	abnormalReason     string
 }
@@ -250,7 +251,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
 		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflight: inflight, inflightByPkg: inflightByPkg,
 		diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
-		graceExited: outcome.graceExited, forcedKill: outcome.forcedKill, exitCode: exitCode}
+		graceExited: outcome.graceExited, forcedKill: outcome.forcedKill, exitCode: exitCode, signalKilled: output.signalKilled || exitCode < 0}
 	switch {
 	case deadlineExceeded:
 		result.kind = "timeout"
@@ -342,7 +343,7 @@ func isCrashLine(line string) (string, bool) {
 	if trimmed == "" || strings.HasPrefix(trimmed, "panic: test timed out after ") {
 		return "", false
 	}
-	for _, prefix := range []string{"panic: ", "fatal error: ", "signal: ", "SIGSEGV:", "SIGABRT:", "SIGBUS:", "SIGFPE:"} {
+	for _, prefix := range []string{"panic: ", "fatal error: ", "signal: ", "SIGQUIT:", "SIGSEGV:", "SIGABRT:", "SIGBUS:", "SIGFPE:"} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return trimmed, true
 		}
@@ -366,6 +367,7 @@ type commandOutput struct {
 	buildFailed      bool
 	timedOut         bool
 	crashed          bool
+	signalKilled     bool
 	crashReason      string
 	crashedByPkg     map[string]bool
 	crashReasonByPkg map[string]string
@@ -486,6 +488,9 @@ func (o *commandOutput) markFinished(pkg, test string) {
 
 func (o *commandOutput) noteCrash(pkg, text string) {
 	if reason, ok := isCrashLine(text); ok {
+		if strings.HasPrefix(reason, "signal: ") || strings.HasPrefix(reason, "SIGQUIT:") {
+			o.signalKilled = true
+		}
 		if !o.crashed {
 			o.crashed = true
 			o.crashReason = reason

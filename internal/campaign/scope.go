@@ -145,6 +145,36 @@ func isGoSource(path string) bool {
 	return strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go")
 }
 
+func hasAnyProductionChanges(ctx context.Context, dir, revision string) (bool, error) {
+	if revision == "" {
+		return false, nil
+	}
+	root, commit, err := gitBase(ctx, dir, revision)
+	if err != nil {
+		return false, err
+	}
+	tracked, err := git(ctx, root, "diff", "--no-renames", "--name-only", "-z", commit, "--")
+	if err != nil {
+		return false, err
+	}
+	untracked, err := git(ctx, root, "ls-files", "--others", "--exclude-standard", "-z", "--")
+	if err != nil {
+		return false, err
+	}
+	for _, list := range [][]byte{tracked, untracked} {
+		for name := range strings.SplitSeq(string(list), "\x00") {
+			if !isGoSource(name) {
+				continue
+			}
+			if _, inTestdata := testdataOwnerDir(root, filepath.Join(root, filepath.FromSlash(name))); inTestdata {
+				continue
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func gitBase(ctx context.Context, dir, revision string) (root, commit string, err error) {
 	rootText, err := git(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {

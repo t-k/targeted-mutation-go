@@ -451,7 +451,7 @@ func TestPositive(t *testing.T) {
 
 func TestDogfoodV082StoreCachedFindingPropagatesError(t *testing.T) {
 	ckptPath := filepath.Join(t.TempDir(), "closed.ckpt.jsonl")
-	j, err := checkpoint.Open[Finding](ckptPath, "test-fp")
+	j, err := checkpoint.Open[checkpointFinding](ckptPath, "test-fp")
 	if err != nil {
 		t.Fatal(err)
 	}

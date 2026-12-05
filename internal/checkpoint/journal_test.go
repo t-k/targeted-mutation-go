@@ -514,6 +514,143 @@ func TestGenerationReadLatest(t *testing.T) {
 	}
 }
 
+func TestGenerationScopedMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.jsonl")
+	j1, err := OpenWithMetadata[string](path, "fp", map[string]string{"dir": "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j1.MarkGenerationWithMeta(map[string]string{"weakened_checks": `{"skipped_reason":"incompatible_previous_tests"}`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got1, meta1, err := ReadLatestWithMetadata[string](path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got1) != 0 || meta1["dir"] != "/repo" || meta1["weakened_checks"] != `{"skipped_reason":"incompatible_previous_tests"}` {
+		t.Fatalf("gen1 ReadLatestWithMetadata = %v, %v", got1, meta1)
+	}
+
+	// PublishFinalWithMeta advances generation and replaces generation-scoped metadata.
+	j2, err := OpenWithMetadata[string](path, "fp", map[string]string{"dir": "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j2.PublishFinalWithMeta([]struct {
+		Key    string
+		Result string
+	}{{Key: "f1", Result: "val1"}}, map[string]string{"weakened_checks": `{"evaluated":3,"weakened":1}`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got2, meta2, err := ReadLatestWithMetadata[string](path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got2) != 1 || got2[0] != "val1" || meta2["weakened_checks"] != `{"evaluated":3,"weakened":1}` {
+		t.Fatalf("gen2 ReadLatestWithMetadata = %v, %v", got2, meta2)
+	}
+
+	// Subsequent MarkGeneration without meta must NOT inherit stale generation meta from gen2.
+	j3, err := OpenWithMetadata[string](path, "fp", map[string]string{"dir": "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j3.MarkGeneration(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j3.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, meta3, err := ReadLatestWithMetadata[string](path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := meta3["weakened_checks"]; leaked {
+		t.Fatalf("stale weakened_checks leaked into gen3: %v", meta3)
+	}
+
+	// Uncommitted report records (crash before trailing gen commit line) must NOT supersede the last committed generation,
+	// and reopening after such a crash must advance j.gen past the orphaned report generation.
+	uncommittedPath := filepath.Join(t.TempDir(), "uncommitted.jsonl")
+	uj, err := OpenWithMetadata[string](uncommittedPath, "fp", map[string]string{"dir": "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := uj.PublishFinalWithMeta([]struct {
+		Key    string
+		Result string
+	}{{Key: "ok", Result: "committed"}}, map[string]string{"weakened_checks": `{"evaluated":2}`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := uj.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash mid-way through gen 3 PublishFinalWithMeta before its trailing "gen" commit line was written.
+	appendFile(t, uncommittedPath, "{\"kind\":\"report\",\"key\":\"partial\",\"result\":\"\\\"half\\\"\",\"gen\":3}\n")
+	gotCommitted, metaCommitted, err := ReadLatestWithMetadata[string](uncommittedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotCommitted) != 1 || gotCommitted[0] != "committed" || metaCommitted["weakened_checks"] != `{"evaluated":2}` {
+		t.Fatalf("uncommitted report generation leaked: got %v, meta=%v", gotCommitted, metaCommitted)
+	}
+	ujReopen, err := OpenWithMetadata[string](uncommittedPath, "fp", map[string]string{"dir": "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ujReopen.gen != 4 {
+		t.Fatalf("expected reopened gen=4 past orphaned gen 3, got %d", ujReopen.gen)
+	}
+	_ = ujReopen.Close()
+
+	// Corrupt gen meta record (empty key) is rejected by both Open and ReadLatestWithMetadata.
+	corruptPath := filepath.Join(t.TempDir(), "corrupt-meta.jsonl")
+	if err := os.WriteFile(corruptPath, []byte("{\"version\":1,\"fingerprint\":\"fp\"}\n{\"kind\":\"gen\",\"gen\":1,\"meta\":{\"\":\"bad\"}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadLatestWithMetadata[string](corruptPath); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt on empty meta key, got %v", err)
+	}
+	if _, err := Open[string](corruptPath, "fp"); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected Open ErrCorrupt on empty meta key, got %v", err)
+	}
+
+	// Exact maxLineSize and maxFileSize boundary checks for encodeGenLine and MarkGenerationWithMeta.
+	capPath := filepath.Join(t.TempDir(), "cap-meta.jsonl")
+	cj, err := Open[string](capPath, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cj.Close() })
+	// {"kind":"gen","gen":1,"meta":{"k":"..."}} + "\n" wraps raw string with 38 bytes of overhead.
+	const genMetaWrapper = len(`{"kind":"gen","gen":1,"meta":{"k":""}}` + "\n")
+	if _, err := encodeGenLine(1, map[string]string{"k": strings.Repeat("m", maxLineSize-genMetaWrapper)}); err != nil {
+		t.Fatalf("encodeGenLine exact maxLineSize rejected: %v", err)
+	}
+	if _, err := encodeGenLine(1, map[string]string{"k": strings.Repeat("m", maxLineSize-genMetaWrapper+1)}); err == nil {
+		t.Fatalf("encodeGenLine maxLineSize+1 accepted")
+	}
+	// MarkGenerationWithMeta exact maxFileSize vs maxFileSize+1.
+	const gen1LineLen = int64(len(`{"kind":"gen","gen":1}` + "\n"))
+	cj.size = maxFileSize - gen1LineLen + 1
+	if err := cj.MarkGenerationWithMeta(nil); err == nil {
+		t.Fatalf("MarkGenerationWithMeta exceeding maxFileSize by 1 accepted")
+	}
+	cj.size = maxFileSize - gen1LineLen
+	if err := cj.MarkGenerationWithMeta(nil); err != nil {
+		t.Fatalf("MarkGenerationWithMeta at exact maxFileSize rejected: %v", err)
+	}
+}
+
 func readFile(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)

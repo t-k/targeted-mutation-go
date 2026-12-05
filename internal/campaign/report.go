@@ -16,6 +16,15 @@ type WeakenedCheckPreview struct {
 	Note             string   `json:"note,omitempty"`
 }
 
+type WeakenedChecksSummary struct {
+	Evaluated         int    `json:"evaluated"`
+	Weakened          int    `json:"weakened"`
+	Incomplete        int    `json:"incomplete"`
+	PendingComparison int    `json:"pending_comparison,omitempty"`
+	Unevaluated       int    `json:"unevaluated,omitempty"`
+	SkippedReason     string `json:"skipped_reason,omitempty"`
+}
+
 type WitnessFile struct {
 	File string `json:"file"`
 	Code string `json:"code"`
@@ -55,29 +64,31 @@ type Report struct {
 	Evaluation        string                `json:"evaluation,omitempty"`
 	BaselineFailure   *BaselineFailure      `json:"baseline_failure,omitempty"`
 	Shard             *ShardInfo            `json:"shard,omitempty"`
-	MutantsRun        int                   `json:"mutants_run"`
-	Survived          int                   `json:"survived"`
-	LikelyEquivalent  int                   `json:"likely_equivalent,omitempty"`
-	TimedOut          int                   `json:"timed_out,omitempty"`
-	SurvivorBreakdown *SurvivorBreakdown    `json:"survivor_breakdown,omitempty"`
-	Suppressed        int                   `json:"suppressed,omitempty"`
-	Resumed           int                   `json:"resumed,omitempty"`
-	Audited           int                   `json:"audited,omitempty"`
-	PreviousRuns      int                   `json:"previous_test_runs,omitempty"`
-	Sites             int                   `json:"sites"`
-	Builds            int                   `json:"instrumented_builds"`
-	Replays           int                   `json:"mutation_replays"`
-	SourceRuns        int                   `json:"source_runs"`
-	Skipped           int                   `json:"replays_avoided"`
-	Killed            int                   `json:"killed"`
-	Unreached         int                   `json:"unreached"`
-	Rejected          int                   `json:"non_viable,omitempty"`
-	Incomplete        int                   `json:"incomplete"`
-	Interrupted       bool                  `json:"interrupted,omitempty"`
-	Unevaluated       int                   `json:"unevaluated,omitempty"`
-	KillGraceExited   int                   `json:"kill_grace_exited"`
-	KillGraceExpired  int                   `json:"kill_grace_expired"`
-	WeakenedCheck     *WeakenedCheckPreview `json:"weakened_check,omitempty"`
+	MutantsRun        int                    `json:"mutants_run"`
+	Survived          int                    `json:"survived"`
+	WeakenedTests     int                    `json:"weakened_tests,omitempty"`
+	LikelyEquivalent  int                    `json:"likely_equivalent,omitempty"`
+	TimedOut          int                    `json:"timed_out,omitempty"`
+	SurvivorBreakdown *SurvivorBreakdown     `json:"survivor_breakdown,omitempty"`
+	Suppressed        int                    `json:"suppressed,omitempty"`
+	Resumed           int                    `json:"resumed,omitempty"`
+	Audited           int                    `json:"audited,omitempty"`
+	PreviousRuns      int                    `json:"previous_test_runs,omitempty"`
+	Sites             int                    `json:"sites"`
+	Builds            int                    `json:"instrumented_builds"`
+	Replays           int                    `json:"mutation_replays"`
+	SourceRuns        int                    `json:"source_runs"`
+	Skipped           int                    `json:"replays_avoided"`
+	Killed            int                    `json:"killed"`
+	Unreached         int                    `json:"unreached"`
+	Rejected          int                    `json:"non_viable,omitempty"`
+	Incomplete        int                    `json:"incomplete"`
+	Interrupted       bool                   `json:"interrupted,omitempty"`
+	Unevaluated       int                    `json:"unevaluated,omitempty"`
+	KillGraceExited   int                    `json:"kill_grace_exited"`
+	KillGraceExpired  int                    `json:"kill_grace_expired"`
+	WeakenedCheck     *WeakenedCheckPreview  `json:"weakened_check,omitempty"`
+	WeakenedChecks    *WeakenedChecksSummary `json:"weakened_checks,omitempty"`
 	WitnessFiles      []WitnessFile         `json:"witness_files,omitempty"`
 	Findings          []Finding             `json:"findings"`
 	WorkspaceDirs     []string              `json:"-"`
@@ -88,15 +99,20 @@ type Report struct {
 
 func (r *Report) Reconcile() {
 	reported := 0
+	weakened := 0
 	likelyEquiv := 0
 	for _, f := range r.Findings {
 		if isGapStatus(f.Status) {
 			reported++
+			if f.Status == "weakened-test" {
+				weakened++
+			}
 			if f.LikelyEquivalent != nil {
 				likelyEquiv++
 			}
 		}
 	}
+	r.WeakenedTests = weakened
 	r.LikelyEquivalent = likelyEquiv
 	r.Survived = reported + r.Suppressed
 	r.MutantsRun = r.Killed + r.Survived

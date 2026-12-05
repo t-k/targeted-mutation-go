@@ -35,13 +35,13 @@ func (s *session) openCheckpoint(ctx context.Context) error {
 	}
 	if s.cfg.CheckpointReset {
 		var reset bool
-		s.journal, reset, err = checkpoint.OpenOrResetWithMetadata[Finding](path, fingerprint, metadata)
+		s.journal, reset, err = checkpoint.OpenOrResetWithMetadata[checkpointFinding](path, fingerprint, metadata)
 		if reset && s.cfg.Warn != nil {
 			fmt.Fprintf(s.cfg.Warn, "warning: checkpoint fingerprint mismatch for %s; resetting checkpoint\n", path)
 		}
 		return err
 	}
-	s.journal, err = checkpoint.OpenWithMetadata[Finding](path, fingerprint, metadata)
+	s.journal, err = checkpoint.OpenWithMetadata[checkpointFinding](path, fingerprint, metadata)
 	return err
 }
 
@@ -113,6 +113,7 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	cfg.KillGraceExplicit = false
 	cfg.AfterAbnormalExit = ""
 	cfg.Verbose = false
+	cfg.Quiet = false
 	cfg.InfraRetries = 0
 	cfg.Jobs = 0
 	cfg.KilledFindings = false
@@ -146,6 +147,7 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 		"conventional":      fmt.Sprintf("%t", cfg.Conventional),
 		"verify_survivors":  fmt.Sprintf("%t", cfg.VerifySurvivors),
 		"undo_changes":      fmt.Sprintf("%t", cfg.UndoChanges),
+		"no_weakened_tests": fmt.Sprintf("%t", cfg.NoWeakenedTests),
 		"shard":             fmt.Sprintf("%q", cfg.Shard),
 		"exclude_rules":     strings.Join(cfg.ExcludeRules, ","),
 		"exclude_files":     strings.Join(cfg.ExcludeFiles, ","),
@@ -559,19 +561,23 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		if err := s.journal.Touch(key); err != nil {
 			return sourceResult{jobResult: jobResult{err: err}}
 		}
-		saved.LegacyID = f.LegacyID
-		saved.IdentityFile = f.IdentityFile
-		saved.RuleCategory = f.RuleCategory
-		saved.StartLine = f.StartLine
-		if saved.EndLine == 0 {
-			saved.EndLine = f.EndLine
+		restored := saved.Finding
+		restored.LegacyID = f.LegacyID
+		restored.IdentityFile = f.IdentityFile
+		restored.RuleCategory = f.RuleCategory
+		restored.StartLine = f.StartLine
+		if restored.EndLine == 0 {
+			restored.EndLine = f.EndLine
 		}
-		return sourceResult{jobResult: jobResult{finding: saved}, resumed: true}
+		return sourceResult{jobResult: jobResult{finding: restored}, resumed: true}
 	}
 	result := run()
-	if result.err == nil && checkpointVerdict(result.finding.Status) && !result.timedOutKilled && result.finding.Detail != "killed by timeout" {
+	if result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled && !result.timedOutKilled && result.finding.Detail != "killed by timeout" {
 		s.annotateFindingLikelyEquivalent(&result.finding)
-		result.err = s.journal.Put(key, result.finding)
+		result.err = s.journal.Put(key, checkpointFinding{
+			Finding:              result.finding,
+			ProvisionalUnchanged: s.isProvisionalUnchanged(result.finding),
+		})
 	}
 	return result
 }

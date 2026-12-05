@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,10 +39,11 @@ type header struct {
 }
 
 type record struct {
-	Kind   string          `json:"kind,omitempty"`
-	Key    string          `json:"key,omitempty"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Gen    int             `json:"gen,omitempty"`
+	Kind   string            `json:"kind,omitempty"`
+	Key    string            `json:"key,omitempty"`
+	Result json.RawMessage   `json:"result,omitempty"`
+	Gen    int               `json:"gen,omitempty"`
+	Meta   map[string]string `json:"meta,omitempty"`
 }
 
 // Journal owns an exclusive file lock until Close. Values must support a JSON
@@ -181,24 +183,20 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 		}
 		switch r.Kind {
 		case "gen":
-			if r.Gen <= 0 || r.Key != "" || len(r.Result) != 0 {
+			if r.Gen <= 0 || r.Key != "" || len(r.Result) != 0 || !validMetaMap(r.Meta) {
 				return fmt.Errorf("%w: malformed gen record on line %d", ErrCorrupt, lineNumber)
 			}
-			if r.Gen > maxGen {
-				maxGen = r.Gen
-			}
+			maxGen = max(maxGen, r.Gen)
 		case "report":
-			if !validText(r.Key) || len(r.Result) == 0 || r.Gen <= 0 {
+			if !validText(r.Key) || len(r.Result) == 0 || r.Gen <= 0 || len(r.Meta) != 0 {
 				return fmt.Errorf("%w: malformed report record on line %d", ErrCorrupt, lineNumber)
 			}
 			if _, err := decodeResult[T](r.Result); err != nil {
 				return fmt.Errorf("%w: result type on line %d: %v", ErrCorrupt, lineNumber, err)
 			}
-			if r.Gen > maxGen {
-				maxGen = r.Gen
-			}
+			maxGen = max(maxGen, r.Gen)
 		case "ref":
-			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 {
+			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 || len(r.Meta) != 0 {
 				return fmt.Errorf("%w: malformed ref record on line %d", ErrCorrupt, lineNumber)
 			}
 			if _, exists := j.results[r.Key]; !exists {
@@ -207,11 +205,9 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 			if r.Gen > j.recordGen[r.Key] {
 				j.recordGen[r.Key] = r.Gen
 			}
-			if r.Gen > maxGen {
-				maxGen = r.Gen
-			}
+			maxGen = max(maxGen, r.Gen)
 		case "":
-			if !validText(r.Key) || len(r.Result) == 0 {
+			if !validText(r.Key) || len(r.Result) == 0 || len(r.Meta) != 0 {
 				return fmt.Errorf("%w: malformed record on line %d", ErrCorrupt, lineNumber)
 			}
 			if _, err := decodeResult[T](r.Result); err != nil {
@@ -295,6 +291,8 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 		gen  int
 	}
 	var reportEntries []reportEntry
+	committedGen := make(map[int]bool)
+	genMeta := make(map[int]map[string]string)
 	maxGen := 0
 	for lineNumber := 2; ; lineNumber++ {
 		line, err := reader.ReadSlice('\n')
@@ -313,25 +311,22 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 		}
 		switch r.Kind {
 		case "gen":
-			if r.Gen <= 0 || r.Key != "" || len(r.Result) != 0 {
+			if r.Gen <= 0 || r.Key != "" || len(r.Result) != 0 || !validMetaMap(r.Meta) {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed gen record on line %d", path, ErrCorrupt, lineNumber)
 			}
-			if r.Gen > maxGen {
-				maxGen = r.Gen
-			}
+			committedGen[r.Gen] = true
+			genMeta[r.Gen] = r.Meta
+			maxGen = max(maxGen, r.Gen)
 		case "report":
-			if !validText(r.Key) || len(r.Result) == 0 || r.Gen <= 0 {
+			if !validText(r.Key) || len(r.Result) == 0 || r.Gen <= 0 || len(r.Meta) != 0 {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed report record on line %d", path, ErrCorrupt, lineNumber)
 			}
 			if _, err := decodeResult[T](r.Result); err != nil {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: result type on line %d: %v", path, ErrCorrupt, lineNumber, err)
 			}
-			if r.Gen > maxGen {
-				maxGen = r.Gen
-			}
 			reportEntries = append(reportEntries, reportEntry{key: r.Key, data: r.Result, gen: r.Gen})
 		case "ref":
-			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 {
+			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 || len(r.Meta) != 0 {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed ref record on line %d", path, ErrCorrupt, lineNumber)
 			}
 			if _, exists := seen[r.Key]; !exists {
@@ -340,11 +335,9 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 			if r.Gen > latestGen[r.Key] {
 				latestGen[r.Key] = r.Gen
 			}
-			if r.Gen > maxGen {
-				maxGen = r.Gen
-			}
+			maxGen = max(maxGen, r.Gen)
 		case "":
-			if !validText(r.Key) || len(r.Result) == 0 {
+			if !validText(r.Key) || len(r.Result) == 0 || len(r.Meta) != 0 {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed record on line %d", path, ErrCorrupt, lineNumber)
 			}
 			if _, err := decodeResult[T](r.Result); err != nil {
@@ -371,8 +364,17 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 			return nil, nil, fmt.Errorf("checkpoint %s: %w: unknown record kind %q on line %d", path, ErrCorrupt, r.Kind, lineNumber)
 		}
 	}
-	var out []T
+	outMeta := maps.Clone(h.Metadata)
 	if latestOnly {
+		for k, v := range genMeta[maxGen] {
+			if outMeta == nil {
+				outMeta = make(map[string]string)
+			}
+			outMeta[k] = v
+		}
+	}
+	var out []T
+	if latestOnly && committedGen[maxGen] {
 		seenReport := make(map[string]bool)
 		for _, re := range reportEntries {
 			if re.gen != maxGen || seenReport[re.key] {
@@ -386,7 +388,7 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 			out = append(out, val)
 		}
 		if len(out) > 0 {
-			return out, h.Metadata, nil
+			return out, outMeta, nil
 		}
 	}
 	for _, key := range keyOrder {
@@ -399,7 +401,7 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 		}
 		out = append(out, val)
 	}
-	return out, h.Metadata, nil
+	return out, outMeta, nil
 }
 
 func validText(value string) bool {
@@ -577,9 +579,39 @@ func (j *Journal[T]) Touch(key string) error {
 	return nil
 }
 
+func validMetaMap(meta map[string]string) bool {
+	for k, v := range meta {
+		if !validText(k) || !utf8.ValidString(v) {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeGenLine(gen int, meta map[string]string) ([]byte, error) {
+	if !validMetaMap(meta) {
+		return nil, errors.New("checkpoint meta must have nonempty UTF-8 keys (<= 4096 bytes) and valid UTF-8 values")
+	}
+	line, err := json.Marshal(record{Kind: "gen", Gen: gen, Meta: meta})
+	if err != nil {
+		return nil, fmt.Errorf("encode checkpoint generation: %w", err)
+	}
+	line = append(line, '\n')
+	if len(line) > maxLineSize {
+		return nil, fmt.Errorf("checkpoint record exceeds %d bytes", maxLineSize)
+	}
+	return line, nil
+}
+
 // MarkGeneration persists a generation marker so even a run with 0 findings
 // (e.g., no-tests or no-sites) becomes the latest generation for --report-only.
 func (j *Journal[T]) MarkGeneration() error {
+	return j.MarkGenerationWithMeta(nil)
+}
+
+// MarkGenerationWithMeta behaves like MarkGeneration and atomically records optional
+// generation-scoped metadata on the generation commit line.
+func (j *Journal[T]) MarkGenerationWithMeta(meta map[string]string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.file == nil {
@@ -588,12 +620,11 @@ func (j *Journal[T]) MarkGeneration() error {
 	if j.failure != nil {
 		return j.failure
 	}
-	line, err := json.Marshal(record{Kind: "gen", Gen: j.gen})
+	line, err := encodeGenLine(j.gen, meta)
 	if err != nil {
-		return fmt.Errorf("encode checkpoint generation: %w", err)
+		return err
 	}
-	line = append(line, '\n')
-	if len(line) > maxLineSize || j.size+int64(len(line)) > maxFileSize {
+	if j.size+int64(len(line)) > maxFileSize {
 		return errors.New("checkpoint capacity exceeded")
 	}
 	if err := j.persist(line); err != nil {
@@ -609,6 +640,16 @@ func (j *Journal[T]) PublishFinal(items []struct {
 	Key    string
 	Result T
 }) error {
+	return j.PublishFinalWithMeta(items, nil)
+}
+
+// PublishFinalWithMeta behaves like PublishFinal and writes the generation commit
+// marker (including optional metadata) last so readers only observe a complete
+// final generation.
+func (j *Journal[T]) PublishFinalWithMeta(items []struct {
+	Key    string
+	Result T
+}, meta map[string]string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.file == nil {
@@ -619,13 +660,7 @@ func (j *Journal[T]) PublishFinal(items []struct {
 	}
 	finalGen := j.gen + 1
 	var lines [][]byte
-	genLine, err := json.Marshal(record{Kind: "gen", Gen: finalGen})
-	if err != nil {
-		return fmt.Errorf("encode checkpoint final generation: %w", err)
-	}
-	genLine = append(genLine, '\n')
-	totalSize := int64(len(genLine))
-	lines = append(lines, genLine)
+	var totalSize int64
 	for _, item := range items {
 		if !validText(item.Key) {
 			return errors.New("checkpoint key must be nonempty UTF-8 of at most 4096 bytes")
@@ -645,6 +680,12 @@ func (j *Journal[T]) PublishFinal(items []struct {
 		totalSize += int64(len(line))
 		lines = append(lines, line)
 	}
+	genLine, err := encodeGenLine(finalGen, meta)
+	if err != nil {
+		return err
+	}
+	totalSize += int64(len(genLine))
+	lines = append(lines, genLine)
 	if j.size+totalSize > maxFileSize {
 		return errors.New("checkpoint capacity exceeded")
 	}

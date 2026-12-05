@@ -83,6 +83,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	options.DurationVar(&cfg.KillGrace, "kill-grace", 5*time.Second, "grace period after SIGTERM before SIGKILL on Unix (0s for immediate SIGKILL)")
 	options.StringVar(&cfg.AfterAbnormalExit, "after-abnormal-exit", "", "shell command to run after a test process exits abnormally (timeout, panic/exit 2, signal)")
 	options.BoolVar(&cfg.Verbose, "verbose", false, "include up to last 64 KiB of raw go test output in baseline failure messages")
+	options.BoolVar(&cfg.Quiet, "quiet", false, "suppress progress and advisory notices on stderr")
 	options.IntVar(&cfg.InfraRetries, "infra-retries", 0, "retry baseline or mutant runs up to N times when failing before any test starts")
 	options.StringVar(&cfg.Network, "network", "inherit", "network access for test processes (inherit or none for loopback-only isolation on Linux/macOS)")
 	options.BoolVar(&cfg.Full, "full", false, "also run the source mutation catalogue")
@@ -94,6 +95,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	options.BoolVar(&cfg.SuggestAssertions, "suggest-assertions", false, "find affected tests and verify concrete assertion suggestions")
 	options.BoolVar(&cfg.ShowUnreached, "show-unreached", false, "include comparison sites the selected tests did not reach")
 	options.BoolVar(&cfg.UndoChanges, "undo-changes", false, "run tests with each edited Go hunk restored to --since")
+	options.BoolVar(&cfg.NoWeakenedTests, "no-weakened-tests", false, "skip checking unchanged code for weakened tests when --since is set")
 	options.BoolVar(&cfg.KilledFindings, "show-killed", false, "include killed mutants in the report")
 	options.BoolVar(&cfg.RequireTests, "require-tests", false, "fail with exit code 1 if target sites exist but 0 tests run")
 	options.BoolVar(&cfg.RequireReached, "require-reached", false, "fail with exit code 1 if 0 tests run, 0 candidates are selected, or 0 target sites are reached")
@@ -323,7 +325,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	if report.Interrupted {
 		fmt.Fprintf(safeErr, "warning: interrupted; wrote partial report (%d unevaluated)\n", report.Unevaluated)
 	}
-	if report.KillGraceExpired > 0 {
+	if report.KillGraceExpired > 0 && !cfg.Quiet {
 		fmt.Fprintf(safeErr, "warning: %d process(es) exceeded --kill-grace (%s) and required SIGKILL (raise --kill-grace or handle SIGTERM in TestMain)\n",
 			report.KillGraceExpired, cfg.KillGrace)
 	}
@@ -339,17 +341,19 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 				fmt.Fprintln(safeErr, err)
 				return 1
 			}
-			var details []string
-			if res.Preserved > 0 {
-				details = append(details, fmt.Sprintf("%d out-of-scope preserved", res.Preserved))
-			}
-			if res.Removed > 0 {
-				details = append(details, fmt.Sprintf("%d removed", res.Removed))
-			}
-			if len(details) > 0 {
-				fmt.Fprintf(safeErr, "wrote baseline %s (%d findings; %s)\n", *writeBaselinePath, res.Count, strings.Join(details, ", "))
-			} else {
-				fmt.Fprintf(safeErr, "wrote baseline %s (%d findings)\n", *writeBaselinePath, res.Count)
+			if !cfg.Quiet {
+				var details []string
+				if res.Preserved > 0 {
+					details = append(details, fmt.Sprintf("%d out-of-scope preserved", res.Preserved))
+				}
+				if res.Removed > 0 {
+					details = append(details, fmt.Sprintf("%d removed", res.Removed))
+				}
+				if len(details) > 0 {
+					fmt.Fprintf(safeErr, "wrote baseline %s (%d findings; %s)\n", *writeBaselinePath, res.Count, strings.Join(details, ", "))
+				} else {
+					fmt.Fprintf(safeErr, "wrote baseline %s (%d findings)\n", *writeBaselinePath, res.Count)
+				}
 			}
 		}
 	}
@@ -360,7 +364,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			if match.Suppressed {
 				report.Suppressed++
 			} else {
-				if match.Mismatched {
+				if match.Mismatched && !cfg.Quiet {
 					fmt.Fprintf(safeErr, "warning: baseline entry %s at %s did not match finding metadata (%s); not suppressing\n",
 						SanitizeInline(match.MatchedID),
 						reporting.FormatLocation(SanitizeInline(finding.File), finding.Line, finding.Column),
@@ -381,10 +385,12 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			fmt.Fprintln(safeErr, todoErr)
 			return 1
 		}
-		if written == 0 {
-			fmt.Fprintf(safeErr, "note: no unsuppressed gaps; skipping --emit-todos %s\n", *emitTodosPath)
-		} else {
-			fmt.Fprintf(safeErr, "wrote %d TODO test stub(s) to %s\n", written, *emitTodosPath)
+		if !cfg.Quiet {
+			if written == 0 {
+				fmt.Fprintf(safeErr, "note: no unsuppressed gaps; skipping --emit-todos %s\n", *emitTodosPath)
+			} else {
+				fmt.Fprintf(safeErr, "wrote %d TODO test stub(s) to %s\n", written, *emitTodosPath)
+			}
 		}
 	}
 	if !cfg.List && !cfg.ReportOnly {
@@ -807,15 +813,28 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 	if report.TimedOut > 0 {
 		fmt.Fprintf(&text, " (%d timed out)", report.TimedOut)
 	}
+	weakenedCount := 0
 	likelyEquiv := 0
 	for _, f := range report.Findings {
-		if reporting.IsGap(f.Status) && f.LikelyEquivalent != nil {
-			likelyEquiv++
+		if reporting.IsGap(f.Status) {
+			if f.Status == "weakened-test" {
+				weakenedCount++
+			}
+			if f.LikelyEquivalent != nil {
+				likelyEquiv++
+			}
 		}
 	}
 	fmt.Fprintf(&text, ", %d survived", report.Survived)
+	var survivedNotes []string
+	if weakenedCount > 0 {
+		survivedNotes = append(survivedNotes, fmt.Sprintf("%d weakened-test", weakenedCount))
+	}
 	if likelyEquiv > 0 {
-		fmt.Fprintf(&text, " (%d likely-equivalent)", likelyEquiv)
+		survivedNotes = append(survivedNotes, fmt.Sprintf("%d likely-equivalent", likelyEquiv))
+	}
+	if len(survivedNotes) > 0 {
+		fmt.Fprintf(&text, " (%s)", strings.Join(survivedNotes, ", "))
 	}
 	fmt.Fprintf(&text, ", %d unreached, %d non-viable, %d incomplete",
 		report.Unreached, report.Rejected, report.Incomplete)
@@ -836,6 +855,9 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 	}
 	if report.KillGraceExited > 0 || report.KillGraceExpired > 0 {
 		fmt.Fprintf(&text, ", kill-grace (%d graceful, %d forced SIGKILL)", report.KillGraceExited, report.KillGraceExpired)
+	}
+	if wcText := reporting.FormatWeakenedChecks(report.WeakenedChecks); wcText != "" {
+		fmt.Fprintf(&text, "; weakened-test checks: %s", SanitizeInline(wcText))
 	}
 	text.WriteByte('\n')
 	_, err := io.WriteString(out, text.String())

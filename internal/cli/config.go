@@ -28,6 +28,8 @@ type fileConfig struct {
 	KillGrace              *time.Duration
 	AfterAbnormalExit      *string
 	Verbose                *bool
+	Quiet                  *bool
+	NoWeakenedTests        *bool
 	InfraRetries           *int
 	Network                *string
 	ReportOnly             *bool
@@ -284,6 +286,18 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		cfg.Verbose = &b
+	case "quiet":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.Quiet = &b
+	case "no_weakened_tests":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.NoWeakenedTests = &b
 	case "infra_retries":
 		n, err := parseTOMLInt(val)
 		if err != nil {
@@ -458,6 +472,12 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	}
 	if fc.Verbose != nil && !setFlags["verbose"] {
 		cfg.Verbose = *fc.Verbose
+	}
+	if fc.Quiet != nil && !setFlags["quiet"] {
+		cfg.Quiet = *fc.Quiet
+	}
+	if fc.NoWeakenedTests != nil && !setFlags["no-weakened-tests"] {
+		cfg.NoWeakenedTests = *fc.NoWeakenedTests
 	}
 	if fc.InfraRetries != nil && !setFlags["infra-retries"] {
 		cfg.InfraRetries = *fc.InfraRetries

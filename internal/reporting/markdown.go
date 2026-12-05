@@ -17,6 +17,30 @@ func FormatLocation(file string, line, col int) string {
 	return fmt.Sprintf("%s:%d", file, line)
 }
 
+// FormatWeakenedChecks renders a concise human-readable summary of weakened-test check activity.
+func FormatWeakenedChecks(wc *campaign.WeakenedChecksSummary) string {
+	if wc == nil {
+		return ""
+	}
+	if wc.SkippedReason != "" && wc.Evaluated == 0 && wc.Incomplete == 0 && wc.PendingComparison == 0 && wc.Unevaluated == 0 {
+		return fmt.Sprintf("skipped (%s)", strings.ReplaceAll(wc.SkippedReason, "_", " "))
+	}
+	parts := []string{fmt.Sprintf("%d weakened", wc.Weakened)}
+	if wc.Incomplete > 0 {
+		parts = append(parts, fmt.Sprintf("%d incomplete", wc.Incomplete))
+	}
+	if wc.PendingComparison > 0 {
+		parts = append(parts, fmt.Sprintf("%d pending comparison", wc.PendingComparison))
+	}
+	if wc.Unevaluated > 0 {
+		parts = append(parts, fmt.Sprintf("%d unevaluated", wc.Unevaluated))
+	}
+	if wc.SkippedReason != "" {
+		parts = append(parts, fmt.Sprintf("skipped: %s", strings.ReplaceAll(wc.SkippedReason, "_", " ")))
+	}
+	return fmt.Sprintf("%d evaluated (%s)", wc.Evaluated, strings.Join(parts, ", "))
+}
+
 // GroupSubHunkReverts associates sub-hunk untested-change revert findings with
 // an enclosing whole-hunk revert finding in the same file for compact rendering.
 // The returned maps are keyed by slice index into findings.
@@ -176,10 +200,14 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 
 	var gaps []campaign.Finding
 	var others []campaign.Finding
+	weakenedCount := 0
 	likelyEquiv := 0
 	for _, f := range report.Findings {
 		if IsGap(f.Status) {
 			gaps = append(gaps, f)
+			if f.Status == "weakened-test" {
+				weakenedCount++
+			}
 			if f.LikelyEquivalent != nil {
 				likelyEquiv++
 			}
@@ -201,13 +229,19 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 		b.WriteString("> **Note:** No mutation candidates matched the target scope (`no-sites`).\n\n")
 	}
 
-	if likelyEquiv > 0 {
-		fmt.Fprintf(&b, "**Summary:** %d gaps (%d suppressed, %d likely-equivalent), %d killed, %d unreached, %d sites, %d incomplete\n\n",
-			len(gaps), report.Suppressed, likelyEquiv, report.Killed, report.Unreached, report.Sites, report.Incomplete)
-	} else {
-		fmt.Fprintf(&b, "**Summary:** %d gaps (%d suppressed), %d killed, %d unreached, %d sites, %d incomplete\n\n",
-			len(gaps), report.Suppressed, report.Killed, report.Unreached, report.Sites, report.Incomplete)
+	gapNotes := []string{fmt.Sprintf("%d suppressed", report.Suppressed)}
+	if weakenedCount > 0 {
+		gapNotes = append(gapNotes, fmt.Sprintf("%d weakened-test", weakenedCount))
 	}
+	if likelyEquiv > 0 {
+		gapNotes = append(gapNotes, fmt.Sprintf("%d likely-equivalent", likelyEquiv))
+	}
+	summaryTail := ""
+	if wcText := FormatWeakenedChecks(report.WeakenedChecks); wcText != "" {
+		summaryTail = "; weakened-test checks: " + mdText(wcText)
+	}
+	fmt.Fprintf(&b, "**Summary:** %d gaps (%s), %d killed, %d unreached, %d sites, %d incomplete%s\n\n",
+		len(gaps), strings.Join(gapNotes, ", "), report.Killed, report.Unreached, report.Sites, report.Incomplete, summaryTail)
 
 	fileSummaries := SummarizeGapsByFile(gaps)
 	if len(fileSummaries) > 0 {

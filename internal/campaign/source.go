@@ -325,6 +325,7 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 			f.Status = "source-survivor"
 		}
 	case run.kind == "failed":
+		result.signalKilled = run.signalKilled
 		f.Status, f.Tests = "killed", run.failed
 		if run.crashed {
 			if run.crashReason != "" {

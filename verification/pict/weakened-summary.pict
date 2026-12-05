@@ -1,0 +1,11 @@
+SourceScope: diff_and_unchanged, outside_pattern_source_diff, test_only_no_source_diff
+WeakenedFlag: enabled, no_weakened_tests
+TestChangeKind: compatible_weakened, compatible_intact, incompatible_old_tests, broken_old_tests, interrupted_mid_dispatch, interrupted_partial_compare
+UnchangedTrialState: clean, current_incomplete, previous_incomplete
+ReportFormat: text, json, jsonl, markdown, sarif
+
+IF [SourceScope] = "test_only_no_source_diff" THEN [TestChangeKind] <> "incompatible_old_tests";
+IF [WeakenedFlag] = "no_weakened_tests" THEN [UnchangedTrialState] = "clean" AND [TestChangeKind] <> "interrupted_partial_compare";
+IF [TestChangeKind] = "incompatible_old_tests" THEN [UnchangedTrialState] = "clean";
+IF [TestChangeKind] = "broken_old_tests" THEN [UnchangedTrialState] <> "previous_incomplete";
+IF [TestChangeKind] = "interrupted_mid_dispatch" THEN [UnchangedTrialState] <> "previous_incomplete";

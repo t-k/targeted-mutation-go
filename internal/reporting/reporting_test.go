@@ -861,3 +861,119 @@ func TestSARIFURIRejectsWindowsNonLocalAndEncodesPercent(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatWeakenedChecksAndMarkdownSummary(t *testing.T) {
+	if got := FormatWeakenedChecks(nil); got != "" {
+		t.Fatalf("FormatWeakenedChecks(nil) = %q, want empty", got)
+	}
+	for _, tc := range []struct {
+		name string
+		wc   campaign.WeakenedChecksSummary
+		want string
+	}{
+		{
+			name: "all_zero_empty_reason",
+			wc:   campaign.WeakenedChecksSummary{},
+			want: "0 evaluated (0 weakened)",
+		},
+		{
+			name: "pure_skip",
+			wc:   campaign.WeakenedChecksSummary{SkippedReason: "incompatible_previous_tests"},
+			want: "skipped (incompatible previous tests)",
+		},
+		{
+			name: "evaluated_zero_only",
+			wc:   campaign.WeakenedChecksSummary{Evaluated: 3, Weakened: 0},
+			want: "3 evaluated (0 weakened)",
+		},
+		{
+			name: "skip_with_evaluated_nonzero",
+			wc:   campaign.WeakenedChecksSummary{Evaluated: 1, SkippedReason: "incompatible_previous_tests"},
+			want: "1 evaluated (0 weakened, skipped: incompatible previous tests)",
+		},
+		{
+			name: "skip_with_incomplete_nonzero",
+			wc:   campaign.WeakenedChecksSummary{Incomplete: 1, SkippedReason: "incompatible_previous_tests"},
+			want: "0 evaluated (0 weakened, 1 incomplete, skipped: incompatible previous tests)",
+		},
+		{
+			name: "skip_with_pending_nonzero",
+			wc:   campaign.WeakenedChecksSummary{PendingComparison: 1, SkippedReason: "incompatible_previous_tests"},
+			want: "0 evaluated (0 weakened, 1 pending comparison, skipped: incompatible previous tests)",
+		},
+		{
+			name: "skip_with_unevaluated_nonzero",
+			wc:   campaign.WeakenedChecksSummary{Unevaluated: 1, SkippedReason: "incompatible_previous_tests"},
+			want: "0 evaluated (0 weakened, 1 unevaluated, skipped: incompatible previous tests)",
+		},
+		{
+			name: "all_counts",
+			wc: campaign.WeakenedChecksSummary{
+				Evaluated:         5,
+				Weakened:          2,
+				Incomplete:        1,
+				PendingComparison: 3,
+				Unevaluated:       4,
+			},
+			want: "5 evaluated (2 weakened, 1 incomplete, 3 pending comparison, 4 unevaluated)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatWeakenedChecks(&tc.wc); got != tc.want {
+				t.Fatalf("FormatWeakenedChecks(%+v) = %q, want %q", tc.wc, got, tc.want)
+			}
+		})
+	}
+
+	// Exact Markdown summary line without WeakenedChecks (must have no trailing semicolon).
+	var plainBuf bytes.Buffer
+	if err := WriteMarkdown(&plainBuf, campaign.Report{
+		Schema: 1,
+		Sites:  2,
+		Killed: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plainBuf.String(), "**Summary:** 0 gaps (0 suppressed), 3 killed, 0 unreached, 2 sites, 0 incomplete\n\n") {
+		t.Fatalf("unexpected plain Markdown summary:\n%s", plainBuf.String())
+	}
+
+	// Exact Markdown summary line with 2 weakened-test findings and WeakenedChecks tail.
+	var weakBuf bytes.Buffer
+	if err := WriteMarkdown(&weakBuf, campaign.Report{
+		Schema:     1,
+		Sites:      1,
+		Killed:     2,
+		Incomplete: 1,
+		WeakenedChecks: &campaign.WeakenedChecksSummary{
+			Evaluated:  4,
+			Weakened:   2,
+			Incomplete: 1,
+		},
+		Findings: []campaign.Finding{
+			{ID: "w1", Status: "weakened-test", Evidence: "previous-tests", File: "a.go", Line: 2, Column: 5, Rule: "boundary", Expression: "a >= 1", Mutation: "a > 1"},
+			{ID: "w2", Status: "weakened-test", Evidence: "previous-tests", File: "a.go", Line: 5, Column: 5, Rule: "boundary", Expression: "b >= 2", Mutation: "b > 2"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(weakBuf.String(), "**Summary:** 2 gaps (0 suppressed, 2 weakened-test), 2 killed, 0 unreached, 1 sites, 1 incomplete; weakened-test checks: 4 evaluated (2 weakened, 1 incomplete)\n\n") {
+		t.Fatalf("unexpected weakened Markdown summary:\n%s", weakBuf.String())
+	}
+
+	// Boundary weakenedCount == 1 kills weakenedCount > 0 -> weakenedCount > 1.
+	var oneWeakBuf bytes.Buffer
+	if err := WriteMarkdown(&oneWeakBuf, campaign.Report{
+		Schema: 1,
+		Sites:  1,
+		Killed: 1,
+		Findings: []campaign.Finding{
+			{ID: "w1", Status: "weakened-test", Evidence: "previous-tests", File: "a.go", Line: 2, Column: 5, Rule: "boundary", Expression: "a >= 1", Mutation: "a > 1"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(oneWeakBuf.String(), "**Summary:** 1 gaps (0 suppressed, 1 weakened-test), 1 killed, 0 unreached, 1 sites, 0 incomplete\n\n") {
+		t.Fatalf("unexpected 1-weakened Markdown summary:\n%s", oneWeakBuf.String())
+	}
+}

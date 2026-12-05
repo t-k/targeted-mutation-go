@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/parser"
@@ -55,6 +56,8 @@ type Config struct {
 	KillGraceExplicit       bool
 	AfterAbnormalExit       string
 	Verbose                 bool
+	Quiet                   bool
+	NoWeakenedTests         bool
 	InfraRetries            int
 	Network                 string
 	Full                    bool
@@ -95,6 +98,7 @@ type jobResult struct {
 	err              error
 	activatedChanged bool
 	deadlineExceeded bool
+	signalKilled     bool
 }
 
 type killGraceCounter struct {
@@ -114,6 +118,11 @@ type ignoreSpecKey struct {
 }
 
 const defaultBaselineTimeout = 2 * time.Minute
+
+type checkpointFinding struct {
+	Finding
+	ProvisionalUnchanged bool `json:"provisional_unchanged,omitempty"`
+}
 
 type session struct {
 	cfg                  Config
@@ -136,10 +145,12 @@ type session struct {
 	availableOnLine      map[ignoreLocation][]string
 	killedIgnored        map[ignoreLocation]int
 	ignoreScope          target.Scope
+	productionScope      target.Scope
+	weakenedActive       bool
 	idRoot               string
 	excludedFileCount    int
 	shard                shardSelection
-	journal              *checkpoint.Journal[Finding]
+	journal              *checkpoint.Journal[checkpointFinding]
 	baselineKey          string
 	testOverlays         []target.Replacement
 	virtualDirs          map[string]string
@@ -183,7 +194,9 @@ func buildCapabilities(cfg Config) *Capabilities {
 }
 
 func Run(ctx context.Context, cfg Config) (Report, error) {
-	if cfg.Warn != nil {
+	if cfg.Quiet {
+		cfg.Warn = nil
+	} else if cfg.Warn != nil {
 		if _, alreadyLocked := cfg.Warn.(*lockedWriter); !alreadyLocked {
 			cfg.Warn = &lockedWriter{dst: cfg.Warn}
 		}
@@ -200,7 +213,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		if cfg.CheckpointReset {
 			return report, fmt.Errorf("--report-only is incompatible with --checkpoint-reset-on-mismatch")
 		}
-		saved, meta, err := checkpoint.ReadLatestWithMetadata[Finding](cfg.Checkpoint)
+		saved, meta, err := checkpoint.ReadLatestWithMetadata[checkpointFinding](cfg.Checkpoint)
 		if err != nil {
 			return report, err
 		}
@@ -217,6 +230,12 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 						report.Capabilities = caps
 					}
 				}
+			}
+		}
+		if rawWC := meta["weakened_checks"]; rawWC != "" {
+			var wc WeakenedChecksSummary
+			if err := json.Unmarshal([]byte(rawWC), &wc); err == nil {
+				report.WeakenedChecks = &wc
 			}
 		}
 		if cfg.Warn != nil {
@@ -237,16 +256,43 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		roCfg := cfg
 		roCfg.Dir = roDir
 		roEnv, _ := environment(ctx, roDir)
+		findings := make([]Finding, len(saved))
+		provisionalCount := 0
+		for i, entry := range saved {
+			f := entry.Finding
+			if entry.ProvisionalUnchanged {
+				f = markInterruptedPendingComparison(f)
+				provisionalCount++
+			}
+			findings[i] = f
+		}
 		roSession := session{
 			cfg:     roCfg,
 			idRoot:  resolveIdentityRoot(ctx, roDir, roEnv),
-			ignored: loadIgnoreDirectivesForFindings(roDir, saved),
+			ignored: loadIgnoreDirectivesForFindings(roDir, findings),
 		}
 		report.Evaluation = "checkpoint-report"
-		report.Resumed = len(saved)
-		for _, f := range saved {
+		report.Resumed = len(findings)
+		for _, f := range findings {
 			f.IdentityFile = roSession.identityPath(f.File)
 			roSession.recordFinding(&report, f, f.Detail == "killed by timeout")
+		}
+		if report.Unreached == 0 {
+			if rawUnreached := meta["unreached"]; rawUnreached != "" {
+				if n, parseErr := strconv.Atoi(rawUnreached); parseErr == nil && n > 0 {
+					report.Unreached = n
+				}
+			}
+		}
+		if provisionalCount > 0 {
+			report.Interrupted = true
+			report.Evaluation = "incomplete"
+			if report.WeakenedChecks == nil {
+				report.WeakenedChecks = &WeakenedChecksSummary{
+					Evaluated:         provisionalCount,
+					PendingComparison: provisionalCount,
+				}
+			}
 		}
 		roSession.warnKilledIgnored()
 		slices.SortStableFunc(report.Findings, compareFindings)
@@ -364,9 +410,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	productionScope := scope
 	var previous []target.Replacement
 	var testPackages []target.Package
-	if cfg.Since != "" {
+	var priorOverlayPkgs []target.Package
+	if cfg.Since != "" && !cfg.NoWeakenedTests {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
-		previous, testPackages, err = previousTestSelection(setup, cfg)
+		previous, testPackages, priorOverlayPkgs, err = previousTestSelection(setup, cfg)
 		cancel()
 		if err != nil {
 			return report, err
@@ -398,7 +445,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Jobs > 1 {
 		workerProcs = max(1, runtime.GOMAXPROCS(0)/cfg.Jobs)
 	}
-	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope}
+	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List}
 	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
 	if testPackages != nil {
 		s.testPackages = testPackages
@@ -565,12 +612,50 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err := s.validateSnapshots(); err != nil {
 		return report, err
 	}
+	var prechecked *precheckedPrevious
+	var hasProdChanges bool
+	hadPrevious := len(previous) != 0
+	if len(previous) != 0 {
+		var prodErr error
+		hasProdChanges, prodErr = hasAnyProductionChanges(ctx, s.cfg.Dir, s.cfg.Since)
+		if prodErr != nil {
+			return report, prodErr
+		}
+		if !s.hasUnchangedCandidates(productionScope) {
+			s.restrictToScope(productionScope, reversions, &report)
+			scope = productionScope
+			previous = nil
+			s.weakenedActive = false
+		} else {
+			var skippedIncompatible bool
+			prechecked, skippedIncompatible, err = s.precheckPreviousTests(ctx, &report, previous, priorOverlayPkgs, hasProdChanges)
+			if err != nil {
+				if ctx.Err() != nil {
+					s.finalizePartialReportWithScope(&report, nil, nil, nil, nil, nil, nil, true, true)
+					return report, nil
+				}
+				return report, err
+			}
+			if skippedIncompatible {
+				report.WeakenedChecks = &WeakenedChecksSummary{SkippedReason: "incompatible_previous_tests"}
+				if s.cfg.Warn != nil {
+					fmt.Fprintf(s.cfg.Warn, "note: skipped weakened-test checks (previous tests since %s did not pass against current code)\n", s.cfg.Since)
+				}
+				s.restrictToScope(productionScope, reversions, &report)
+				scope = productionScope
+				previous = nil
+				s.weakenedActive = false
+			} else {
+				defer prechecked.close()
+			}
+		}
+	}
 	if len(s.sites)+len(s.sources) == 0 {
 		s.warnNoSites(ctx, scope)
 		report.Evaluation = "no-sites"
 		report.Reconcile()
 		if s.journal != nil {
-			if err := s.journal.MarkGeneration(); err != nil {
+			if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(&report)); err != nil {
 				return report, err
 			}
 		}
@@ -619,7 +704,16 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			}
 			if len(previous) != 0 {
 				reached := make([][]*consumer, len(s.sites))
-				if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, nil, true); err != nil {
+				scopedCand, unchCand := s.countCandidateScopeSplit(productionScope, reached, nil, true, false)
+				if unchCand > 0 && s.cfg.Warn != nil {
+					fmt.Fprintf(s.cfg.Warn, "note: checking %d scoped + %d unchanged candidate(s) for weakened tests since %s (pass --no-weakened-tests to check changed lines only)\n",
+						scopedCand, unchCand, s.cfg.Since)
+				}
+				if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, nil, true, prechecked, hasProdChanges); err != nil {
+					if ctx.Err() != nil {
+						s.finalizePartialReportWithScope(&report, reached, nil, nil, nil, nil, nil, false, false)
+						return report, nil
+					}
 					return report, err
 				}
 				if err := s.validateSnapshots(); err != nil {
@@ -631,7 +725,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					report.Evaluation = "no-tests"
 				}
 				if s.journal != nil {
-					if err := s.publishFinalCheckpoint(report.Findings); err != nil {
+					if err := s.publishFinalCheckpoint(&report); err != nil {
 						return report, err
 					}
 				}
@@ -639,7 +733,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			}
 			report.Evaluation = "no-tests"
 			if s.journal != nil {
-				if err := s.journal.MarkGeneration(); err != nil {
+				if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(&report)); err != nil {
 					return report, err
 				}
 			}
@@ -667,34 +761,59 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	reached := s.reachedConsumers()
 	var allObserved []Finding
-	probeJobs, planErr := s.plan(&report, reached, &allObserved, func(f Finding) bool {
-		return len(previous) == 0 || s.findingInScope(productionScope, f)
-	})
+	probeJobs, planErr := s.plan(&report, reached, &allObserved)
 	if planErr != nil {
 		return report, planErr
 	}
-	replayTotal := 0
-	for _, job := range probeJobs {
-		if len(job.consumers) > 0 {
-			replayTotal++
+	if len(s.sources) > 0 && len(s.testPkgsForTarget) > 0 && len(s.virtualDirs) == 0 && len(s.cfg.TestPatterns) == 0 {
+		var runnable, untested []sourceJob
+		for _, job := range s.sources {
+			if job.pkgPath != "" && len(s.relevantTestPackages(job.pkgPath, base)) == 0 {
+				untested = append(untested, job)
+			} else {
+				runnable = append(runnable, job)
+			}
+		}
+		if len(untested) > 0 {
+			s.appendUntestedPackageFindings(&report, untested)
+			s.untestedSources = append(s.untestedSources, untested...)
+			s.sources = runnable
 		}
 	}
-	probeProgress := startProgress(s.cfg.Warn, "probe replays", replayTotal)
+	if len(previous) != 0 && s.cfg.Warn != nil {
+		scopedCand, unchCand := s.countCandidateScopeSplit(productionScope, reached, probeJobs, false, false)
+		if unchCand > 0 {
+			fmt.Fprintf(s.cfg.Warn, "note: checking %d scoped + %d unchanged candidate(s) for weakened tests since %s (pass --no-weakened-tests to check changed lines only)\n",
+				scopedCand, unchCand, s.cfg.Since)
+		}
+	}
+	scopedProbeReplays, weakenedProbeReplays := 0, 0
+	for _, job := range probeJobs {
+		if len(job.consumers) > 0 {
+			if len(previous) == 0 || s.findingInScope(productionScope, job.finding) {
+				scopedProbeReplays++
+			} else {
+				weakenedProbeReplays++
+			}
+		}
+	}
+	probeProgress := startSplitProgress(s.cfg.Warn, "probe replays", scopedProbeReplays, weakenedProbeReplays)
 	results := parallel(ctx, cfg.Jobs, len(probeJobs), func(i int) sourceResult {
 		job := probeJobs[i]
 		if len(job.consumers) == 0 {
 			return sourceResult{}
 		}
+		inScope := len(previous) == 0 || s.findingInScope(productionScope, job.finding)
 		res := s.cachedEdit(job.finding, job.site, job.consumers, func() sourceResult {
 			result := s.replay(ctx, job)
 			return sourceResult{jobResult: result, replays: result.runs}
 		})
-		probeProgress.record(res.finding.Status)
+		probeProgress.recordScoped(res.finding.Status, inScope)
 		return res
 	})
 	probeProgress.stop()
 	if ctx.Err() != nil {
-		s.finalizePartialReport(&report, probeJobs, results, nil, true)
+		s.finalizePartialReportWithScope(&report, reached, allObserved, probeJobs, results, nil, nil, true, false)
 		return report, nil
 	}
 	probeRechecks := 0
@@ -709,7 +828,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	for i := range results {
 		if ctx.Err() != nil {
 			probeRecheckProgress.stop()
-			s.finalizePartialReport(&report, probeJobs[i:], results[i:], nil, true)
+			s.finalizePartialReportWithScope(&report, reached, allObserved, probeJobs[i:], results[i:], nil, nil, true, false)
 			return report, nil
 		}
 		item := &results[i]
@@ -726,7 +845,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				item.replays += rechecked.runs
 				if ctx.Err() != nil {
 					probeRecheckProgress.stop()
-					s.finalizePartialReport(&report, probeJobs[i:], results[i:], nil, true)
+					s.finalizePartialReportWithScope(&report, reached, allObserved, probeJobs[i:], results[i:], nil, nil, true, false)
 					return report, nil
 				}
 				if rechecked.err != nil {
@@ -758,24 +877,18 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.recordFinding(&report, item.finding, item.timedOutKilled)
 	}
 	probeRecheckProgress.stop()
-	if len(s.sources) > 0 && len(s.testPkgsForTarget) > 0 && len(s.virtualDirs) == 0 && len(s.cfg.TestPatterns) == 0 {
-		var runnable, untested []sourceJob
-		for _, job := range s.sources {
-			if job.pkgPath != "" && len(s.relevantTestPackages(job.pkgPath, base)) == 0 {
-				untested = append(untested, job)
-			} else {
-				runnable = append(runnable, job)
-			}
-		}
-		if len(untested) > 0 {
-			s.appendUntestedPackageFindings(&report, untested)
-			s.untestedSources = append(s.untestedSources, untested...)
-			s.sources = runnable
+	scopedSources, weakenedSources := 0, 0
+	for i := range s.sources {
+		if len(previous) == 0 || s.findingInScope(productionScope, s.sources[i].finding) {
+			scopedSources++
+		} else {
+			weakenedSources++
 		}
 	}
-	sourceProgress := startProgress(s.cfg.Warn, "source mutations", len(s.sources))
+	sourceProgress := startSplitProgress(s.cfg.Warn, "source mutations", scopedSources, weakenedSources)
 	sourceResults := parallel(ctx, cfg.Jobs, len(s.sources), func(i int) sourceResult {
 		job := s.sources[i]
+		inScope := len(previous) == 0 || s.findingInScope(productionScope, job.finding)
 		var res sourceResult
 		if job.edit != nil && job.edit.Site != nil {
 			site := job.edit.Site
@@ -787,12 +900,12 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				return sourceResult{jobResult: s.runSource(ctx, job, base)}
 			})
 		}
-		sourceProgress.record(res.finding.Status)
+		sourceProgress.recordScoped(res.finding.Status, inScope)
 		return res
 	})
 	sourceProgress.stop()
 	if ctx.Err() != nil {
-		s.finalizePartialReport(&report, nil, nil, sourceResults, false)
+		s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, s.sources, sourceResults, false, false)
 		return report, nil
 	}
 	sourceRechecks := 0
@@ -807,7 +920,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	for i := range sourceResults {
 		if ctx.Err() != nil {
 			sourceRecheckProgress.stop()
-			s.finalizePartialReport(&report, nil, nil, sourceResults[i:], false)
+			s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, s.sources[i:], sourceResults[i:], false, false)
 			return report, nil
 		}
 		item := &sourceResults[i]
@@ -825,7 +938,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					rechecked := serialSession.runSourceComparison(ctx, job, reached[job.edit.Site.ID], base)
 					if ctx.Err() != nil {
 						sourceRecheckProgress.stop()
-						s.finalizePartialReport(&report, nil, nil, sourceResults[i:], false)
+						s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, s.sources[i:], sourceResults[i:], false, false)
 						return report, nil
 					}
 					if rechecked.err != nil {
@@ -841,7 +954,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					rechecked := serialSession.runSource(ctx, job, base)
 					if ctx.Err() != nil {
 						sourceRecheckProgress.stop()
-						s.finalizePartialReport(&report, nil, nil, sourceResults[i:], false)
+						s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, s.sources[i:], sourceResults[i:], false, false)
 						return report, nil
 					}
 					if rechecked.err != nil {
@@ -888,7 +1001,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		beforeAuditLen := len(report.Findings)
 		if err := s.auditProbes(ctx, &report, probeJobs, results, sourceResults, base); err != nil {
 			if ctx.Err() != nil {
-				s.finalizePartialReport(&report, nil, nil, nil, false)
+				s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, nil, nil, false, false)
 				return report, nil
 			}
 			return report, err
@@ -898,9 +1011,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	if len(previous) != 0 {
-		if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, allObserved, false); err != nil {
+		if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, allObserved, false, prechecked, hasProdChanges); err != nil {
 			if ctx.Err() != nil {
-				s.finalizePartialReport(&report, nil, nil, nil, false)
+				s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, nil, nil, false, false)
 				return report, nil
 			}
 			return report, err
@@ -918,7 +1031,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		return report, err
 	}
 	if ctx.Err() != nil {
-		s.finalizePartialReport(&report, nil, nil, nil, false)
+		s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, nil, nil, false, false)
 		return report, nil
 	}
 	slices.SortStableFunc(report.Findings, compareFindings)
@@ -928,12 +1041,12 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	s.warnUnmatchedIgnores()
 	report.Reconcile()
 	if s.journal != nil && !report.Interrupted {
-		if len(previous) > 0 {
-			if err := s.publishFinalCheckpoint(report.Findings); err != nil {
+		if hadPrevious {
+			if err := s.publishFinalCheckpoint(&report); err != nil {
 				return report, err
 			}
 		} else {
-			if err := s.journal.MarkGeneration(); err != nil {
+			if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(&report)); err != nil {
 				return report, err
 			}
 		}
@@ -1011,6 +1124,14 @@ func loadIgnoreDirectivesForFindings(dir string, findings []Finding) map[string]
 }
 
 func (s *session) finalizePartialReport(report *Report, probeJobs []probeJob, probeResults []sourceResult, sourceResults []sourceResult, sourcesPending bool) {
+	s.finalizePartialReportWithScope(report, nil, nil, probeJobs, probeResults, s.sources, sourceResults, sourcesPending, false)
+}
+
+func (s *session) finalizePartialReportWithScope(report *Report, reached [][]*consumer, allObserved []Finding, probeJobs []probeJob, probeResults []sourceResult, sourceJobs []sourceJob, sourceResults []sourceResult, sourcesPending, beforePlan bool) {
+	if s.weakenedActive && report.WeakenedChecks == nil {
+		s.finalizeWeakenedMidDispatch(report, reached, allObserved, probeJobs, probeResults, sourceJobs, sourceResults, sourcesPending, beforePlan)
+		return
+	}
 	unevaluated := 0
 	for i, job := range probeJobs {
 		if len(job.consumers) == 0 {
@@ -1048,6 +1169,152 @@ func (s *session) finalizePartialReport(report *Report, probeJobs []probeJob, pr
 	report.Interrupted = true
 	report.Unevaluated += unevaluated
 	report.Incomplete += unevaluated
+	if report.Incomplete == 0 {
+		report.Incomplete = 1
+	}
+	report.Evaluation = "incomplete"
+	s.applyKillGraceStats(report)
+	s.warnKilledIgnored()
+	slices.SortStableFunc(report.Findings, compareFindings)
+	report.Reconcile()
+}
+
+func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consumer, allObserved []Finding, probeJobs []probeJob, probeResults []sourceResult, sourceJobs []sourceJob, sourceResults []sourceResult, sourcesPending, beforePlan bool) {
+	observed := slices.Clone(allObserved)
+	accountedIDs := make(map[string]bool)
+	scopedUneval := 0
+	unchangedUneval := 0
+	if beforePlan {
+		scopedUneval, unchangedUneval = s.countCandidateScopeSplit(s.productionScope, nil, nil, false, true)
+	} else {
+		for i, job := range probeJobs {
+			if len(job.consumers) == 0 {
+				continue
+			}
+			if job.finding.ID != "" {
+				accountedIDs[job.finding.ID] = true
+			}
+			item := probeResults[i]
+			report.Replays += item.replays
+			if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
+				if item.resumed {
+					item.finding.StartLine, item.finding.EndLine = job.finding.StartLine, job.finding.EndLine
+					if s.findingInScope(s.productionScope, item.finding) {
+						report.Resumed++
+					}
+				}
+				observed = append(observed, item.finding)
+			} else if s.findingInScope(s.productionScope, job.finding) {
+				scopedUneval++
+			} else {
+				unchangedUneval++
+			}
+		}
+		if sourcesPending {
+			for i := range s.sources {
+				if s.sources[i].finding.ID != "" {
+					accountedIDs[s.sources[i].finding.ID] = true
+				}
+				if s.findingInScope(s.productionScope, s.sources[i].finding) {
+					scopedUneval++
+				} else {
+					unchangedUneval++
+				}
+			}
+		}
+		for i := range sourceResults {
+			item := sourceResults[i]
+			job := sourceJobs[i]
+			if job.finding.ID != "" {
+				accountedIDs[job.finding.ID] = true
+			}
+			report.SourceRuns += item.runs
+			report.Replays += item.replays
+			if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
+				report.Skipped += item.skipped
+				if item.resumed {
+					item.finding.StartLine, item.finding.EndLine = job.finding.StartLine, job.finding.EndLine
+					if s.findingInScope(s.productionScope, item.finding) {
+						report.Resumed++
+					}
+				}
+				observed = append(observed, item.finding)
+			} else if s.findingInScope(s.productionScope, job.finding) {
+				scopedUneval++
+			} else {
+				unchangedUneval++
+			}
+		}
+	}
+
+	s.resetReportToScope(report, s.productionScope, reached, observed, nil)
+
+	wc := &WeakenedChecksSummary{
+		Unevaluated: unchangedUneval,
+	}
+	for _, f := range observed {
+		if s.findingInScope(s.productionScope, f) || f.Status == "" {
+			continue
+		}
+		if f.ID != "" {
+			accountedIDs[f.ID] = true
+		}
+		wc.Evaluated++
+		if isIncompleteVerdict(f.Status) {
+			wc.Incomplete++
+		} else if isGapStatus(f.Status) && !s.isIgnored(f) {
+			s.recordFinding(report, markInterruptedPendingComparison(f), false)
+			wc.PendingComparison++
+		}
+	}
+	if !beforePlan && reached != nil {
+		for _, site := range s.sites {
+			if site.String || site.IsSchemata() || s.productionScope.Contains(site.File, site.StartLine, site.EndLine) {
+				continue
+			}
+			for _, candidate := range analysis.PreviewSite(site.Op, site.Domain, site.Margin, site.Float, !s.cfg.Conventional) {
+				if !s.comparisonEnabled(candidate.Kind) {
+					continue
+				}
+				job := probeJob{site: site, candidate: candidate}
+				job.finding = s.describe(job, analysis.Summary{})
+				if !s.enabled(job.finding) || s.isIgnored(job.finding) || accountedIDs[job.finding.ID] {
+					continue
+				}
+				if site.ID < len(reached) && len(reached[site.ID]) == 0 {
+					accountedIDs[job.finding.ID] = true
+					wc.Evaluated++
+					wc.PendingComparison++
+					s.recordFinding(report, markInterruptedPendingComparison(job.finding), false)
+				} else if site.ID < len(reached) && (candidate.Kind == "threshold" || candidate.Kind == "margin") {
+					for _, bin := range reached[site.ID] {
+						if candidate.Infects(site.Op, bin.seen[site.ID]) {
+							accountedIDs[job.finding.ID] = true
+							wc.Unevaluated++
+							unchangedUneval++
+							break
+						}
+					}
+				}
+			}
+		}
+		for i := range s.untestedSources {
+			job := &s.untestedSources[i]
+			if job.edit == nil || s.findingInScope(s.productionScope, job.finding) || s.isIgnored(job.finding) || !s.enabled(job.finding) || accountedIDs[job.finding.ID] {
+				continue
+			}
+			accountedIDs[job.finding.ID] = true
+			wc.Evaluated++
+			wc.PendingComparison++
+			s.recordFinding(report, markInterruptedPendingComparison(job.finding), false)
+		}
+	}
+
+	totalUneval := scopedUneval + unchangedUneval
+	report.WeakenedChecks = wc
+	report.Interrupted = true
+	report.Unevaluated += totalUneval
+	report.Incomplete += totalUneval
 	if report.Incomplete == 0 {
 		report.Incomplete = 1
 	}
@@ -1810,25 +2077,48 @@ func (s *session) collectWorkspaceDirs() []string {
 	return slices.Compact(dirs)
 }
 
-func (s *session) publishFinalCheckpoint(findings []Finding) error {
+func checkpointReportMeta(report *Report) map[string]string {
+	if report == nil {
+		return nil
+	}
+	var out map[string]string
+	if report.WeakenedChecks != nil {
+		if raw, err := json.Marshal(report.WeakenedChecks); err == nil {
+			out = map[string]string{"weakened_checks": string(raw)}
+		}
+	}
+	if report.Unreached > 0 {
+		if out == nil {
+			out = make(map[string]string, 1)
+		}
+		out["unreached"] = strconv.Itoa(report.Unreached)
+	}
+	return out
+}
+
+func (s *session) publishFinalCheckpoint(report *Report) error {
 	if s.journal == nil {
 		return nil
 	}
 	items := make([]struct {
 		Key    string
-		Result Finding
-	}, 0, len(findings))
-	for i, f := range findings {
+		Result checkpointFinding
+	}, 0, len(report.Findings))
+	for i, f := range report.Findings {
 		key := f.ID
 		if key == "" {
 			key = fmt.Sprintf("finding-%d", i)
 		}
 		items = append(items, struct {
 			Key    string
-			Result Finding
-		}{Key: key, Result: f})
+			Result checkpointFinding
+		}{Key: key, Result: checkpointFinding{Finding: f}})
 	}
-	return s.journal.PublishFinal(items)
+	return s.journal.PublishFinalWithMeta(items, checkpointReportMeta(report))
+}
+
+func (s *session) isProvisionalUnchanged(f Finding) bool {
+	return s.weakenedActive && !s.findingInScope(s.productionScope, f) && isGapStatus(f.Status)
 }
 
 func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*consumer, result Finding) error {
@@ -1847,7 +2137,10 @@ func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*co
 		slices.SortFunc(trace, func(a, b observation) int { return strings.Compare(a.Package, b.Package) })
 	}
 	key := stableHash(f.ID, s.baselineKey, trace)
-	return s.journal.Put(key, result)
+	return s.journal.Put(key, checkpointFinding{
+		Finding:              result,
+		ProvisionalUnchanged: s.isProvisionalUnchanged(result),
+	})
 }
 
 func (s *session) validateSnapshots() error {
@@ -2764,10 +3057,14 @@ func (s *session) buildTest(ctx context.Context, overlay string, bin *consumer, 
 }
 
 type testBuildError struct {
-	kind    string
-	pkg     string
-	elapsed time.Duration
-	detail  string
+	kind             string
+	pkg              string
+	elapsed          time.Duration
+	detail           string
+	exitCode         int
+	signalKilled     bool
+	deadlineExceeded bool
+	testTimedOut     bool
 }
 
 func (e *testBuildError) Error() string {
@@ -2783,7 +3080,16 @@ func (s *session) buildTestOptional(ctx context.Context, overlay string, bin *co
 	args = append(args, bin.pkg)
 	build := runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, s.workerEnv(), "go", args...)
 	if build.kind != "passed" {
-		return false, &testBuildError{kind: build.kind, pkg: bin.pkg, elapsed: build.elapsed, detail: build.detail}
+		return false, &testBuildError{
+			kind:             build.kind,
+			pkg:              bin.pkg,
+			elapsed:          build.elapsed,
+			detail:           build.detail,
+			exitCode:         build.exitCode,
+			signalKilled:     build.signalKilled,
+			deadlineExceeded: build.deadlineExceeded,
+			testTimedOut:     build.testTimedOut,
+		}
 	}
 	if _, err := os.Stat(bin.binary); err != nil {
 		if os.IsNotExist(err) {
@@ -3116,7 +3422,7 @@ func (s *session) reachedConsumers() [][]*consumer {
 	return consumers
 }
 
-func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]Finding, persistObserved func(Finding) bool) ([]probeJob, error) {
+func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]Finding) ([]probeJob, error) {
 	var jobs []probeJob
 	for _, site := range s.sites {
 		if site.IsSchemata() {
@@ -3168,10 +3474,8 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 					*allObserved = append(*allObserved, job.finding)
 				}
 				s.annotateFindingLikelyEquivalent(&job.finding)
-				if persistObserved == nil || persistObserved(job.finding) {
-					if err := s.storeCachedFinding(job.finding, job.site, reached, job.finding); err != nil {
-						return nil, err
-					}
+				if err := s.storeCachedFinding(job.finding, job.site, reached, job.finding); err != nil {
+					return nil, err
 				}
 				s.recordFinding(report, job.finding, false)
 				jobs = append(jobs, job)
@@ -3311,6 +3615,7 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 			return result
 		}
 		if run.kind == "failed" {
+			result.signalKilled = run.signalKilled
 			f.Status, f.Tests = "killed", run.failed
 			if run.crashed {
 				if run.crashReason != "" {
@@ -3373,6 +3678,16 @@ func (s *session) recordFinding(r *Report, f Finding, timedOutKilled bool) {
 		return
 	}
 	s.recordIgnoreObservation(f)
+	if f.Status == "unreached" {
+		if s.isIgnored(f) {
+			return
+		}
+		r.Unreached++
+		if s.cfg.ShowUnreached {
+			r.Findings = append(r.Findings, f)
+		}
+		return
+	}
 	if isGapStatus(f.Status) && s.isIgnored(f) {
 		r.Suppressed++
 		return
@@ -3628,6 +3943,8 @@ func (r *Report) add(f Finding, killedFindings bool) {
 			return
 		}
 	case "input-gap", "assertion-gap", "source-survivor", "untested-change", "weakened-test", "untested":
+	case "unreached":
+		r.Unreached++
 	case "non-viable":
 		r.Rejected++
 	default:
