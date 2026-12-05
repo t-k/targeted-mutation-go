@@ -338,7 +338,9 @@ func TestDogfoodV096InterruptMidDispatchAndPartialWeakenedComparison(t *testing.
 	// (neither in the returned partial report nor via --checkpoint --report-only).
 	t.Run("mid_dispatch_interrupt_with_checkpoint_never_leaks_unchanged_gaps", func(t *testing.T) {
 		dir := t.TempDir()
-		marker := filepath.Join(t.TempDir(), "entered-source")
+		signalDir := t.TempDir()
+		marker := filepath.Join(signalDir, "entered-source")
+		releaseMarker := filepath.Join(signalDir, "release-source")
 		initRepoV096(t, dir, map[string]string{
 			"go.mod": "module example.org/midint\n\ngo 1.26.0\n",
 			"rules.go": `package midint
@@ -365,29 +367,7 @@ func TestRules(t *testing.T) {
 }
 `,
 		})
-		// Modify rules_test.go so --since HEAD activates weakened-test checks, and sleep during source trials once marker is written.
-		fixture(t, dir, "rules_test.go", `package midint
-
-import (
-	"os"
-	"testing"
-	"time"
-)
-
-func TestRules(t *testing.T) {
-	if UntouchedGap(5) || !UntouchedGap(10) {
-		t.Fatal("gap")
-	}
-	if UntouchedWork(3) != 8 {
-		t.Fatal("work")
-	}
-	if os.Getenv("TMT_SLOW_AFTER_BASELINE") == "1" {
-		_ = os.WriteFile(`+"`"+filepath.ToSlash(marker)+"`"+`, []byte("1"), 0o600)
-		time.Sleep(5 * time.Second)
-	}
-}
-`)
-		// Wait: keep baseline fast and make source mutations slow by triggering sleep only when UntouchedWork(3) != 8!
+		// Keep baseline fast and make source mutations block until cancelled/released when UntouchedWork(3) != 8.
 		fixture(t, dir, "rules_test.go", `package midint
 
 import (
@@ -402,7 +382,12 @@ func TestRules(t *testing.T) {
 	}
 	if UntouchedWork(3) != 8 {
 		_ = os.WriteFile(`+"`"+filepath.ToSlash(marker)+"`"+`, []byte("1"), 0o600)
-		time.Sleep(5 * time.Second)
+		for range 150 {
+			if _, err := os.Stat(`+"`"+filepath.ToSlash(releaseMarker)+"`"+`); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 		t.Fatal("work")
 	}
 }
@@ -431,6 +416,7 @@ func TestRules(t *testing.T) {
 			Timeout:    10 * time.Second,
 			Quiet:      true,
 		})
+		_ = os.WriteFile(releaseMarker, []byte("1"), 0o600)
 		if err != nil {
 			t.Fatalf("expected nil err on interrupted partial report, got %v", err)
 		}
@@ -470,7 +456,9 @@ func TestRules(t *testing.T) {
 	// and while 2nd candidate is running on old tests.
 	t.Run("partial_compare_previous_distinguishes_completed_from_uncompared", func(t *testing.T) {
 		dir := t.TempDir()
-		secondMarker := filepath.Join(t.TempDir(), "prior-second-candidate")
+		signalDir := t.TempDir()
+		secondMarker := filepath.Join(signalDir, "prior-second-candidate")
+		releaseSecond := filepath.Join(signalDir, "release-second")
 		// Base test:
 		// - Candidate 1 (First(a): a >= 10, threshold a >= 9): old test calls First(5) and First(10), so a >= 9 SURVIVES old tests too!
 		// - Candidate 2 (Second(b): b >= 20, boundary b > 20): old test calls Second(20); when Second(20) flips to false on mutant, old test writes marker and sleeps so ctx cancels during Candidate 2!
@@ -500,7 +488,12 @@ func TestPrior(t *testing.T) {
 	}
 	if !Second(20) {
 		_ = os.WriteFile(` + "`" + filepath.ToSlash(secondMarker) + "`" + `, []byte("1"), 0o600)
-		time.Sleep(5 * time.Second)
+		for range 150 {
+			if _, err := os.Stat(` + "`" + filepath.ToSlash(releaseSecond) + "`" + `); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 		t.Fatal("second")
 	}
 }
@@ -541,6 +534,7 @@ func TestPrior(t *testing.T) {
 			Timeout:  10 * time.Second,
 			Quiet:    true,
 		})
+		_ = os.WriteFile(releaseSecond, []byte("1"), 0o600)
 		if err != nil {
 			t.Fatalf("expected nil err on partial comparePrevious interrupt, got %v", err)
 		}

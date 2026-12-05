@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -19,6 +20,18 @@ func newShellCommand(ctx context.Context, command string) *exec.Cmd {
 }
 
 const defaultKillGrace = 5 * time.Second
+
+func killWindowsProcessTree(proc *os.Process) error {
+	if proc == nil {
+		return os.ErrProcessDone
+	}
+	if proc.Pid > 0 {
+		if exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(proc.Pid)).Run() == nil {
+			return nil
+		}
+	}
+	return proc.Kill()
+}
 
 func configureProcess(cmd *exec.Cmd) {
 	configureProcessGrace(cmd, defaultKillGrace)
@@ -34,10 +47,7 @@ func configureProcessGraceWithOutcome(cmd *exec.Cmd, _ time.Duration, outcome *k
 		if outcome != nil {
 			outcome.cancelRan = true
 		}
-		if cmd.Process == nil {
-			return os.ErrProcessDone
-		}
-		return cmd.Process.Kill()
+		return killWindowsProcessTree(cmd.Process)
 	}
 }
 
@@ -53,5 +63,5 @@ func cleanupProcessGraceWithOutcome(cmd *exec.Cmd, _ time.Duration, _ *killGrace
 	if cmd == nil || cmd.Process == nil || cmd.ProcessState != nil {
 		return
 	}
-	_ = cmd.Process.Kill()
+	_ = killWindowsProcessTree(cmd.Process)
 }
