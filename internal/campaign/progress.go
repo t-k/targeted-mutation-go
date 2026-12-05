@@ -9,6 +9,75 @@ import (
 
 const progressInterval = 5 * time.Second
 
+func estimatePhaseDuration(count, jobs int, perJob time.Duration) time.Duration {
+	if count <= 0 || perJob <= 0 {
+		return 0
+	}
+	if jobs <= 0 {
+		jobs = 1
+	}
+	waves := (count + jobs - 1) / jobs
+	return time.Duration(waves) * perJob
+}
+
+func formatETA(d time.Duration) string {
+	if d < time.Second {
+		return "<1s"
+	}
+	rounded := d.Round(time.Second)
+	if rounded < time.Minute {
+		return fmt.Sprintf("%ds", int(rounded/time.Second))
+	}
+	if rounded < time.Hour {
+		mins := int(rounded / time.Minute)
+		secs := int((rounded % time.Minute) / time.Second)
+		if secs == 0 {
+			return fmt.Sprintf("%dm", mins)
+		}
+		return fmt.Sprintf("%dm%02ds", mins, secs)
+	}
+	roundedMin := d.Round(time.Minute)
+	hours := int(roundedMin / time.Hour)
+	mins := int((roundedMin % time.Hour) / time.Minute)
+	if mins == 0 {
+		return fmt.Sprintf("%dh", hours)
+	}
+	return fmt.Sprintf("%dh%02dm", hours, mins)
+}
+
+func formatEvaluationETA(probeCount, sourceCount, jobs int, probePerJob, sourcePerJob, baselineElapsed time.Duration) string {
+	total := probeCount + sourceCount
+	if total <= 0 {
+		return ""
+	}
+	if jobs <= 0 {
+		jobs = 1
+	}
+	if probePerJob <= 0 {
+		probePerJob = baselineElapsed
+	}
+	if sourcePerJob <= 0 {
+		sourcePerJob = baselineElapsed
+	}
+	est := estimatePhaseDuration(probeCount, jobs, probePerJob) +
+		estimatePhaseDuration(sourceCount, jobs, sourcePerJob)
+	var breakdown string
+	switch {
+	case probeCount > 0 && sourceCount > 0:
+		breakdown = fmt.Sprintf("%d probe replay(s) + %d source mutation(s)", probeCount, sourceCount)
+	case probeCount > 0:
+		breakdown = fmt.Sprintf("%d probe replay(s)", probeCount)
+	default:
+		breakdown = fmt.Sprintf("%d source mutation(s)", sourceCount)
+	}
+	baseLabel := baselineElapsed.Round(time.Millisecond)
+	if baseLabel <= 0 && baselineElapsed > 0 {
+		baseLabel = time.Millisecond
+	}
+	return fmt.Sprintf("tmt: estimating ~%s for %d candidate(s) (%s, %d job(s), baseline %s)",
+		formatETA(est), total, breakdown, jobs, baseLabel)
+}
+
 type progressCounters struct {
 	completed  atomic.Int64
 	killed     atomic.Int64

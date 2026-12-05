@@ -429,6 +429,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err != nil {
 		return report, annotateDiscoverError(ctx, cfg.Dir, cfg.Patterns, env, err)
 	}
+	if err := validateExplicitScopeMatches(cfg, selected, packages); err != nil {
+		return report, err
+	}
 	rawScratch, err := os.MkdirTemp("", "targeted-mutation-go-")
 	if err != nil {
 		return report, err
@@ -795,6 +798,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			} else {
 				weakenedProbeReplays++
 			}
+		}
+	}
+	if s.cfg.Warn != nil {
+		if line := formatEvaluationETA(scopedProbeReplays+weakenedProbeReplays, len(s.sources), s.cfg.Jobs, baselineTestElapsed, base.elapsed, base.elapsed); line != "" {
+			fmt.Fprintln(s.cfg.Warn, line)
 		}
 	}
 	probeProgress := startSplitProgress(s.cfg.Warn, "probe replays", scopedProbeReplays, weakenedProbeReplays)

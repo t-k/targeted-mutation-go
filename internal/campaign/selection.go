@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"math"
 	"os"
@@ -327,16 +330,87 @@ func validateExcludeFilePatterns(patterns []string) error {
 }
 
 func (s *session) isExcludedFile(relPath string) bool {
-	if len(s.cfg.ExcludeFiles) == 0 {
+	return matchesExcludeFiles(s.cfg.ExcludeFiles, relPath)
+}
+
+func matchesExcludeFiles(patterns []string, relPath string) bool {
+	if len(patterns) == 0 {
 		return false
 	}
 	normalized := normalizeGlobPath(relPath)
-	for _, pattern := range s.cfg.ExcludeFiles {
+	for _, pattern := range patterns {
 		if matched, err := matchFileGlob(pattern, normalized); err == nil && matched {
 			return true
 		}
 	}
 	return false
+}
+
+func canonicalScopePath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(p)
+}
+
+func relScopePath(dir, filePath string) string {
+	if dir != "" {
+		if rel, err := filepath.Rel(dir, filePath); err == nil {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(filePath)
+}
+
+func isGeneratedGoFile(filePath string) bool {
+	fset := token.NewFileSet()
+	syntax, err := parser.ParseFile(fset, filePath, nil, parser.PackageClauseOnly|parser.ParseComments)
+	if err != nil {
+		return false
+	}
+	return ast.IsGenerated(syntax)
+}
+
+func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []target.Package) error {
+	if len(selected) == 0 {
+		return nil
+	}
+	pkgGoFiles := make(map[string]bool)
+	pkgDirs := make(map[string]bool)
+	for _, pkg := range pkgs {
+		if pkg.Dir != "" {
+			pkgDirs[canonicalScopePath(pkg.Dir)] = true
+		}
+		for _, p := range pkg.Paths {
+			pkgGoFiles[canonicalScopePath(p)] = true
+		}
+	}
+	files := make([]string, 0, len(selected))
+	for filePath := range selected {
+		files = append(files, filePath)
+	}
+	slices.Sort(files)
+	for _, filePath := range files {
+		display := relScopePath(cfg.Dir, filePath)
+		canon := canonicalScopePath(filePath)
+		if pkgGoFiles[canon] {
+			if !cfg.IncludeGenerated && isGeneratedGoFile(filePath) {
+				return fmt.Errorf("--lines %q: generated file is skipped by default (pass --include-generated to include it)", display)
+			}
+			if matchesExcludeFiles(cfg.ExcludeFiles, display) {
+				return fmt.Errorf("--lines %q: file is excluded by --exclude-file", display)
+			}
+			continue
+		}
+		if pkgDirs[canonicalScopePath(filepath.Dir(filePath))] {
+			return fmt.Errorf("--lines %q: file is excluded by current build constraints (check --tags or GOOS/GOARCH)", display)
+		}
+		return fmt.Errorf("--lines %q: file does not match any target package (%s)", display, strings.Join(cfg.Patterns, " "))
+	}
+	return nil
 }
 
 func normalizeGlobPath(p string) string {
