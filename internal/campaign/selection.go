@@ -424,7 +424,7 @@ func validateExplicitScopeMatches(cfg Config, selected target.Scope, pkgs []targ
 	revertFiles := make(map[string]bool)
 	for _, pkg := range pkgs {
 		for _, entry := range reversions[pkg.Dir] {
-			if entry.Path != "" && slices.Contains(pkg.Paths, entry.Path) {
+			if entry.Path != "" && slices.Contains(pkg.Paths, entry.Path) && !matchesExcludeFiles(cfg.ExcludeFiles, relScopePath(cfg.Dir, entry.Path)) {
 				revertFiles[canonicalScopePath(entry.Path)] = true
 			}
 		}
