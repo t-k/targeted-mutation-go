@@ -118,7 +118,7 @@ var sessionVolatileEnv = map[string]bool{
 	"TMUX": true, "TMUX_PANE": true, "STY": true, "WINDOW": true, "WINDOWID": true,
 	"KITTY_WINDOW_ID": true, "KITTY_PID": true, "KITTY_LISTEN_ON": true, "WEZTERM_PANE": true, "WEZTERM_UNIX_SOCKET": true,
 	"ALACRITTY_WINDOW_ID": true, "ALACRITTY_SOCKET": true, "WT_SESSION": true, "WT_PROFILE_ID": true,
-	"XDG_SESSION_ID": true, "XDG_SESSION_COOKIE": true, "DBUS_SESSION_BUS_ADDRESS": true, "COLUMNS": true, "LINES": true,
+	"XDG_SESSION_ID": true, "XDG_SESSION_COOKIE": true, "DBUS_SESSION_BUS_ADDRESS": true,
 	"SESSIONNAME": true, "CLIENTNAME": true,
 }
 
@@ -126,22 +126,31 @@ var sessionVolatileEnv = map[string]bool{
 // per-window IPC handles.
 var sessionVolatileEnvPrefixes = []string{"VSCODE_GIT_", "VSCODE_IPC_", "VSCODE_INJECTION", "VSCODE_NONCE", "VSCODE_PID", "VSCODE_CWD", "TERMINAL_EMULATOR_"}
 
-// secretLikeEnv reports whether a variable name suggests a credential. Such
-// variables still invalidate the fingerprint, but their per-variable hash is
-// not written to the journal header (low-entropy values could be brute-forced
-// from an unsalted hash); they are combined into env_secret_hash instead.
-func secretLikeEnv(upper string) bool {
-	for _, marker := range []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "KEY", "CREDENTIAL", "AUTH", "COOKIE", "PRIVATE", "SESSION"} {
-		if strings.Contains(upper, marker) {
+// diagnosableEnv reports whether a variable is a well-known, non-sensitive
+// build or runtime input whose own hash may be written to the journal header
+// so a mismatch error can name it. Every other variable still invalidates the
+// fingerprint but is only reported through the aggregate env_other_hash: an
+// unsalted per-variable digest of an arbitrary value (a DATABASE_URL, a PIN)
+// could be guessed offline from a copied checkpoint.
+func diagnosableEnv(upper string) bool {
+	for _, prefix := range []string{"GO", "CGO_", "LC_"} {
+		if strings.HasPrefix(upper, prefix) && !strings.Contains(upper, "PROXY") && !strings.Contains(upper, "AUTH") {
 			return true
 		}
+	}
+	switch upper {
+	case "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "TZ", "LANG", "LANGUAGE", "SHELL", "USER", "LOGNAME",
+		"CC", "CXX", "AR", "PKG_CONFIG", "PKG_CONFIG_PATH", "CFLAGS", "CXXFLAGS", "LDFLAGS",
+		"TERM", "COLUMNS", "LINES", "NO_COLOR", "CI", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+		"RAPID_NOFAILFILE", "SYSTEMROOT", "COMSPEC", "PATHEXT":
+		return true
 	}
 	return false
 }
 
 // fingerprintEnv drops session-volatile variables from env and returns the
 // sorted remainder (to be hashed) plus header metadata that lets a mismatch
-// error name the variable that changed without recording raw values.
+// error name a changed well-known variable without recording raw values.
 func fingerprintEnv(env []string, caseInsensitive bool) ([]string, map[string]string) {
 	volatile := make(map[string]bool, len(sessionVolatileEnv))
 	for name := range sessionVolatileEnv {
@@ -149,7 +158,7 @@ func fingerprintEnv(env []string, caseInsensitive bool) ([]string, map[string]st
 	}
 	kept := make([]string, 0, len(env))
 	metadata := make(map[string]string)
-	var secrets []string
+	var others []string
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
 		lookup := envKeyLookup(name, caseInsensitive)
@@ -168,17 +177,16 @@ func fingerprintEnv(env []string, caseInsensitive bool) ([]string, map[string]st
 			continue
 		}
 		kept = append(kept, entry)
-		if secretLikeEnv(upper) {
-			secrets = append(secrets, entry)
+		key := "env:" + name + "_hash"
+		if !diagnosableEnv(upper) || !validMetadataKey(key) {
+			others = append(others, entry)
 			continue
 		}
-		if key := "env:" + name + "_hash"; validMetadataKey(key) {
-			metadata[key] = stableHash(entry)[:16]
-		}
+		metadata[key] = stableHash(entry)[:16]
 	}
 	slices.Sort(kept)
-	slices.Sort(secrets)
-	metadata["env_secret_hash"] = stableHash(secrets)[:16]
+	slices.Sort(others)
+	metadata["env_other_hash"] = stableHash(others)[:16]
 	return kept, metadata
 }
 

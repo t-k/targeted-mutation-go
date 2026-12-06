@@ -563,7 +563,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		defer s.journal.Close()
 	}
-	needsTestDeps := len(s.sources) > 0 || cfg.Full || cfg.SourceOnly || cfg.Audit > 0
+	needsTestDeps := len(s.sources) > 0 || len(s.sourceCandidates) > 0 || cfg.Full || cfg.SourceOnly || cfg.Audit > 0
 	if needsTestDeps || len(s.sites) > 0 {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
 		testedDeps, testPkgsForTarget, activeTestFiles := s.resolveTestPackageDeps(setup)
@@ -712,6 +712,13 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	if len(s.sites)+len(s.sources) == 0 {
+		// This shard may still own the ID of a package-level untested
+		// finding whose candidates all hashed to other shards.
+		if len(s.sourceCandidates) > 0 && len(s.testPkgsForTarget) > 0 && len(s.virtualDirs) == 0 && len(s.cfg.TestPatterns) == 0 {
+			s.appendUntestedPackageFindings(&report, func(pkg string, info *untestedPackage) bool {
+				return info.hasPath && len(s.relevantTestPackages(pkg, base)) == 0
+			})
+		}
 		s.warnNoSites(ctx, scope)
 		report.Evaluation = "no-sites"
 		report.Reconcile()
@@ -824,7 +831,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if planErr != nil {
 		return report, planErr
 	}
-	if len(s.sources) > 0 && len(s.testPkgsForTarget) > 0 && len(s.virtualDirs) == 0 && len(s.cfg.TestPatterns) == 0 {
+	if len(s.sourceCandidates) > 0 && len(s.testPkgsForTarget) > 0 && len(s.virtualDirs) == 0 && len(s.cfg.TestPatterns) == 0 {
 		var runnable, untested []sourceJob
 		for _, job := range s.sources {
 			if job.pkgPath != "" && len(s.relevantTestPackages(job.pkgPath, base)) == 0 {
@@ -947,8 +954,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				serialSession := s
 				serialSession.cfg.Jobs = 1
 				serialSession.workerProcs = 0
-				rechecked := serialSession.replay(ctx, probeJobs[i])
-				item.replays += rechecked.runs
+				replayed := serialSession.replay(ctx, probeJobs[i])
+				confirmed := serialSession.confirmSubprocessSurvivor(ctx, probeJobs[i], sourceResult{jobResult: replayed, replays: replayed.runs}, base)
+				rechecked := confirmed.jobResult
+				item.replays += confirmed.replays
 				if ctx.Err() != nil {
 					probeRecheckProgress.stop()
 					s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, probeJobs: probeJobs[i:], probeResults: results[i:], sourcesPending: true})
@@ -2416,6 +2425,7 @@ func (s *session) warnUnknownIgnoreRules() {
 func (s *session) collect(reverts map[string][]target.Replacement) []target.Replacement {
 	var replacements []target.Replacement
 	s.anchors = make(map[string][]sourceAnchor)
+	s.sourceCandidates = nil // recollected when --since narrows the scope
 	s.ignored = make(map[string]map[int]target.IgnoreDirective)
 	s.autoSuppressed = make(map[ignoreLocation][]target.AutoSuppressedEdit)
 	// Preallocate s.sources based on estimated candidate count, accounting for sharding

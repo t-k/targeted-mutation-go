@@ -2,6 +2,7 @@ package campaign
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 
 	"github.com/t-k/targeted-mutation-go/internal/target"
@@ -23,7 +24,9 @@ func (s *session) siteSubprocessTested(site *target.Site) bool {
 // instrumented test binary, so a child built with go build (or any process
 // that is not the test binary) never sees it, and the probe would report a gap
 // that the real mutation does not have. Margin candidates have no single-edit
-// source form; they keep the probe verdict with an explanatory note.
+// source form, and when the overlay cannot be exported to child builds the
+// source run would not be meaningful either; both keep the probe verdict with
+// an explanatory note.
 func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, res sourceResult, baseline commandResult) sourceResult {
 	if res.err != nil || !s.siteSubprocessTested(job.site) {
 		return res
@@ -36,6 +39,10 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 	data, ok := s.siteSources[job.site.File]
 	if job.candidate.Kind == "margin" || !ok {
 		res.finding.Detail = appendDetail(res.finding.Detail, subprocessSurvivorNote+" (not source-verified)")
+		return res
+	}
+	if _, ok := overlayGoFlags(s.env.GOFLAGS, filepath.Join(s.scratch, "source-0", "overlay.json")); !ok {
+		res.finding.Detail = appendDetail(res.finding.Detail, subprocessSurvivorNote+" (not source-verified: GOFLAGS cannot carry the overlay path)")
 		return res
 	}
 	site := job.site
@@ -56,9 +63,14 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 	case "source-survivor", "assertion-gap":
 		res.finding.Detail = appendDetail(res.finding.Detail, subprocessSurvivorNote+"; confirmed by source edit")
 	default:
-		// Source verification could not decide (build error, timeout,
-		// error): keep the probe verdict but say it is unconfirmed.
-		res.finding.Detail = appendDetail(res.finding.Detail, subprocessSurvivorNote+"; source verification: "+checked.finding.Status)
+		// The source run could not confirm the probe verdict (timeout,
+		// build error, unstable, error, non-viable). Adopt its verdict so an
+		// unresolved run stays incomplete and is not cached as a gap.
+		res.finding.Status, res.finding.Evidence = checked.finding.Status, "source-replay"
+		res.finding.Detail = appendDetail(checked.finding.Detail, subprocessSurvivorNote+"; source verification did not confirm the probe verdict")
+		res.finding.Witness = nil
+		res.deadlineExceeded = checked.deadlineExceeded
+		res.signalKilled = checked.signalKilled
 	}
 	return res
 }
@@ -72,17 +84,30 @@ func appendDetail(detail, note string) string {
 }
 
 // overlayGoFlags returns GOFLAGS extended with -overlay=path, preserving the
-// flags already configured (go env GOFLAGS). It refuses paths GOFLAGS cannot
-// carry unquoted, and an existing -overlay, rather than guessing.
+// flags already configured (go env GOFLAGS). GOFLAGS entries are split with
+// cmd/go's quoting rules (single or double quotes, no escapes), so a path with
+// spaces is quoted; a path containing both quote kinds, control characters, or
+// an existing -overlay setting is refused rather than guessed.
 func overlayGoFlags(existing, overlay string) (string, bool) {
-	if overlay == "" || strings.ContainsAny(overlay, " \t\n\r'\"\\") {
+	if overlay == "" || strings.ContainsAny(overlay, "\n\r\x00") {
 		return "", false
 	}
 	for _, field := range strings.Fields(existing) {
-		name, _, _ := strings.Cut(strings.TrimLeft(field, "-"), "=")
+		name, _, _ := strings.Cut(strings.TrimLeft(field, "-'\""), "=")
 		if name == "overlay" {
 			return "", false
 		}
 	}
-	return strings.TrimSpace(existing + " -overlay=" + overlay), true
+	flag := "-overlay=" + overlay
+	if strings.ContainsAny(flag, " \t'\"") {
+		switch {
+		case !strings.Contains(flag, "'"):
+			flag = "'" + flag + "'"
+		case !strings.Contains(flag, `"`):
+			flag = `"` + flag + `"`
+		default:
+			return "", false
+		}
+	}
+	return strings.TrimSpace(existing + " " + flag), true
 }

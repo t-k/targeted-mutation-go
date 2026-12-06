@@ -290,6 +290,9 @@ type LatestStatus struct {
 	// marker, i.e. the run that wrote it finished. An interrupted run never
 	// writes the marker, so its records are a partial view of the campaign.
 	Committed bool
+	// TornTail is true when the journal ends with an incomplete or malformed
+	// record (an interrupted write).
+	TornTail bool
 }
 
 // ReadLatestWithStatus behaves like ReadLatestWithMetadata and also reports
@@ -341,12 +344,14 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 	committedGen := make(map[int]bool)
 	genMeta := make(map[int]map[string]string)
 	maxGen := 0
+	tornTail := false
 	for lineNumber := 2; ; lineNumber++ {
 		line, err := reader.ReadSlice('\n')
 		if len(line) > maxLineSize || errors.Is(err, bufio.ErrBufferFull) {
 			return nil, nil, fmt.Errorf("checkpoint %s: %w: line %d exceeds %d bytes", path, ErrCorrupt, lineNumber, maxLineSize)
 		}
 		if errors.Is(err, io.EOF) {
+			tornTail = len(line) != 0
 			break
 		}
 		if err != nil {
@@ -355,6 +360,7 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		var r record
 		if err := decode(line, &r); err != nil || r.Gen < 0 {
 			if isFinalLine(reader) {
+				tornTail = true
 				break // torn final record; Open discards it the same way
 			}
 			return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed record on line %d", path, ErrCorrupt, lineNumber)
@@ -415,7 +421,11 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		}
 	}
 	if status != nil {
-		status.Committed = maxGen > 0 && committedGen[maxGen]
+		// A torn final record means a later run started writing after the
+		// latest committed generation and was interrupted, so that attempt
+		// did not complete even though maxGen still names a committed one.
+		status.TornTail = tornTail
+		status.Committed = maxGen > 0 && committedGen[maxGen] && !tornTail
 	}
 	outMeta := maps.Clone(h.Metadata)
 	if latestOnly {

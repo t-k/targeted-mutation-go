@@ -36,7 +36,8 @@ func TestReviewV099FingerprintIgnoresSessionVolatileEnv(t *testing.T) {
 	for _, name := range volatile {
 		t.Setenv(name, "first")
 	}
-	t.Setenv("TMT_V099_APP_MODE", "alpha")
+	t.Setenv("TZ", "UTC")
+	t.Setenv("COLUMNS", "80")
 	t.Setenv("TMT_V099_API_TOKEN", "s3cret-alpha")
 	fp1, meta1, err := s.campaignFingerprint(ctx, journalPath)
 	if err != nil {
@@ -58,7 +59,7 @@ func TestReviewV099FingerprintIgnoresSessionVolatileEnv(t *testing.T) {
 		}
 	}
 
-	t.Setenv("TMT_V099_APP_MODE", "beta")
+	t.Setenv("TZ", "Asia/Tokyo")
 	fp3, meta3, err := s.campaignFingerprint(ctx, journalPath)
 	if err != nil {
 		t.Fatal(err)
@@ -66,11 +67,15 @@ func TestReviewV099FingerprintIgnoresSessionVolatileEnv(t *testing.T) {
 	if fp1 == fp3 {
 		t.Fatalf("behavior-relevant env change did not invalidate the fingerprint")
 	}
-	if meta1["env:TMT_V099_APP_MODE_hash"] == "" || meta1["env:TMT_V099_APP_MODE_hash"] == meta3["env:TMT_V099_APP_MODE_hash"] {
-		t.Fatalf("metadata must identify the changed variable: %q vs %q", meta1["env:TMT_V099_APP_MODE_hash"], meta3["env:TMT_V099_APP_MODE_hash"])
+	if meta1["env:TZ_hash"] == "" || meta1["env:TZ_hash"] == meta3["env:TZ_hash"] {
+		t.Fatalf("metadata must identify the changed variable: %q vs %q", meta1["env:TZ_hash"], meta3["env:TZ_hash"])
 	}
-
-	t.Setenv("TMT_V099_APP_MODE", "alpha")
+	t.Setenv("TZ", "UTC")
+	t.Setenv("COLUMNS", "120")
+	if fpCols, _, err := s.campaignFingerprint(ctx, journalPath); err != nil || fpCols == fp1 {
+		t.Fatalf("terminal size can change test output and must invalidate the fingerprint (err=%v)", err)
+	}
+	t.Setenv("COLUMNS", "80")
 	t.Setenv("TMT_V099_API_TOKEN", "s3cret-beta")
 	fp4, meta4, err := s.campaignFingerprint(ctx, journalPath)
 	if err != nil {
@@ -82,8 +87,8 @@ func TestReviewV099FingerprintIgnoresSessionVolatileEnv(t *testing.T) {
 	if _, ok := meta4["env:TMT_V099_API_TOKEN_hash"]; ok {
 		t.Fatalf("secret-like variables must not get a per-variable hash in metadata")
 	}
-	if meta1["env_secret_hash"] == meta4["env_secret_hash"] {
-		t.Fatalf("secret-like env change must be visible as env_secret_hash change")
+	if meta1["env_other_hash"] == meta4["env_other_hash"] {
+		t.Fatalf("unknown env change must be visible as env_other_hash change")
 	}
 }
 
@@ -129,7 +134,7 @@ func TestReviewV099FingerprintMetadataNamesTimeoutExplicit(t *testing.T) {
 
 func TestReviewV099FingerprintEnvFilter(t *testing.T) {
 	_ = os.Environ
-	in := []string{"PATH=/bin", "OLDPWD=/x", "TERM_SESSION_ID=abc", "GOFLAGS=-mod=mod", "MY_PASSWORD=pw", "ITERM_SESSION_ID=w0", "KITTY_WINDOW_ID=3", "HOME=/h"}
+	in := []string{"PATH=/bin", "OLDPWD=/x", "TERM_SESSION_ID=abc", "GOFLAGS=-mod=mod", "MY_PASSWORD=pw", "DATABASE_URL=postgres://u:pw@h/db", "ITERM_SESSION_ID=w0", "KITTY_WINDOW_ID=3", "HOME=/h"}
 	kept, meta := fingerprintEnv(in, false)
 	joined := strings.Join(kept, "\n")
 	for _, want := range []string{"PATH=/bin", "GOFLAGS=-mod=mod", "MY_PASSWORD=pw", "HOME=/h"} {
@@ -145,8 +150,13 @@ func TestReviewV099FingerprintEnvFilter(t *testing.T) {
 	if _, ok := meta["env:PATH_hash"]; !ok {
 		t.Fatalf("missing per-variable metadata for PATH: %v", meta)
 	}
-	if _, ok := meta["env:MY_PASSWORD_hash"]; ok {
-		t.Fatalf("secret-like variable got per-variable metadata")
+	for _, name := range []string{"MY_PASSWORD", "DATABASE_URL"} {
+		if _, ok := meta["env:"+name+"_hash"]; ok {
+			t.Fatalf("%s got per-variable metadata", name)
+		}
+	}
+	if _, ok := meta["env:GOFLAGS_hash"]; !ok {
+		t.Fatalf("GOFLAGS must be diagnosable: %v", meta)
 	}
 	// Windows env names are case-insensitive.
 	keptWin, _ := fingerprintEnv([]string{"OldPwd=/x", "Path=C:\\"}, true)
@@ -343,6 +353,40 @@ func TestReviewV099SubprocessPackageProbeGapIsSourceVerified(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds a child binary")
 	}
+	for _, tc := range []struct {
+		name   string
+		audit  int
+		tmpdir bool
+	}{{"default", 0, false}, {"audit", 5, false}, {"spaced-tmpdir", 0, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.tmpdir {
+				spaced := filepath.Join(t.TempDir(), "tmp with space")
+				if err := os.MkdirAll(spaced, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMPDIR", spaced)
+			}
+			report, warn := runSubprocessFixture(t, tc.audit)
+			if !strings.Contains(warn, "subprocess-executing tests detected") {
+				t.Fatalf("expected subprocess detection note in default mode:\n%s", warn)
+			}
+			for _, f := range report.Findings {
+				if f.Expression == "x >= 10" && f.Rule == "boundary" && f.Status == "input-gap" {
+					t.Fatalf("observation-only INPUT GAP reported for a boundary the child binary kills: %+v", f)
+				}
+				if f.Status == "audit-disagreement" {
+					t.Fatalf("audit must propagate the overlay to child builds: %+v", f)
+				}
+			}
+			if report.Incomplete != 0 {
+				t.Fatalf("unexpected incomplete=%d: %+v", report.Incomplete, report.Findings)
+			}
+		})
+	}
+}
+
+func runSubprocessFixture(t *testing.T, audit int) (Report, string) {
+	t.Helper()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/subproc\n\ngo 1.26.0\n")
 	fixture(t, dir, "main.go", `package main
@@ -390,18 +434,11 @@ func TestBoundaryViaBinary(t *testing.T) {
 }
 `)
 	var warn bytes.Buffer
-	report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"."}, Jobs: 1, Warn: &warn, KilledFindings: true})
+	report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"."}, Jobs: 1, Warn: &warn, KilledFindings: true, Audit: audit})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(warn.String(), "subprocess-executing tests detected") {
-		t.Fatalf("expected subprocess detection note in default mode:\n%s", warn.String())
-	}
-	for _, f := range report.Findings {
-		if f.Expression == "x >= 10" && f.Rule == "boundary" && f.Status == "input-gap" {
-			t.Fatalf("observation-only INPUT GAP reported for a boundary the child binary kills: %+v", f)
-		}
-	}
+	return report, warn.String()
 }
 
 func TestReviewV099OverlayGoFlags(t *testing.T) {
@@ -412,7 +449,10 @@ func TestReviewV099OverlayGoFlags(t *testing.T) {
 		{"", "/tmp/o.json", "-overlay=/tmp/o.json", true},
 		{"-mod=mod -tags=x", "/tmp/o.json", "-mod=mod -tags=x -overlay=/tmp/o.json", true},
 		{"-overlay=/user.json", "/tmp/o.json", "", false},
-		{"", "/tmp/with space/o.json", "", false},
+		{"", "/tmp/with space/o.json", "'-overlay=/tmp/with space/o.json'", true},
+		{"", `C:\Users\a b\o.json`, `'-overlay=C:\Users\a b\o.json'`, true},
+		{"", `/tmp/it's "x"/o.json`, "", false},
+		{"'-overlay=/u.json'", "/tmp/o.json", "", false},
 		{"", "", "", false},
 	}
 	for _, tc := range cases {
@@ -499,6 +539,33 @@ func TestReviewV099UntestedFindingOncePerShardSet(t *testing.T) {
 	}
 	if total != 1 {
 		t.Fatalf("untested finding emitted %d times across 4 shards, want 1", total)
+	}
+}
+
+// Codex review: with a tested package present, the untested package's finding
+// must still be emitted by its owner shard even if that shard has no jobs.
+func TestReviewV099UntestedFindingOnceWithTestedNeighbor(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/untestmix\n\ngo 1.26.0\n")
+	fixture(t, dir, "a/a.go", "package a\n\nfunc A(x int) bool { return x > 3 }\n")
+	fixture(t, dir, "a/a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { if !A(4) || A(3) { t.Fatal(\"A\") } }\n")
+	fixture(t, dir, "b/b.go", "package b\n\nfunc B(a, b int) int {\n\tif a > b {\n\t\treturn a - b\n\t}\n\treturn a + b\n}\n")
+	for _, shards := range []int{2, 3, 4} {
+		total := 0
+		for i := 0; i < shards; i++ {
+			report, err := Run(t.Context(), Config{Dir: dir, Patterns: []string{"./..."}, Full: true, Jobs: 1, Timeout: 15 * time.Second, Shard: fmt.Sprintf("%d/%d", i, shards), Warn: &bytes.Buffer{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range report.Findings {
+				if f.Status == "untested" {
+					total++
+				}
+			}
+		}
+		if total != 1 {
+			t.Fatalf("%d shards: untested finding emitted %d times, want 1", shards, total)
+		}
 	}
 }
 

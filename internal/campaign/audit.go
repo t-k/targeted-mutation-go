@@ -72,7 +72,7 @@ func (s *session) auditProbes(ctx context.Context, report *Report, probes []prob
 		}
 		site := probe.site
 		edit := target.Edit{File: site.File, Start: site.Start, End: site.End, Before: site.Expression, After: "(" + f.Mutation + ")"}
-		job := sourceJob{source: snapshots[site.File], edit: &edit, finding: f}
+		job := sourceJob{source: snapshots[site.File], edit: &edit, finding: f, pkgPath: s.sitePkgs[site.ID]}
 		if err := recordAudit(f, job); err != nil {
 			return err
 		}

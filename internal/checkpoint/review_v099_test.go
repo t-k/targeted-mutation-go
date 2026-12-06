@@ -177,3 +177,32 @@ func TestReviewV099OpenOrResetPaths(t *testing.T) {
 		}
 	})
 }
+
+// Codex review: a torn record after a committed generation belongs to an
+// interrupted later run, so the latest attempt is not complete.
+func TestReviewV099TornTailAfterCommitIsNotComplete(t *testing.T) {
+	for _, tail := range []string{`{"key":"x","res`, "\x00\x00}\n"} {
+		path := filepath.Join(t.TempDir(), "cp.jsonl")
+		j, err := Open[string](path, "fp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Put("a", "a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.MarkGenerationWithMeta(map[string]string{"complete": "true"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+		appendRaw(t, path, tail)
+		_, _, status, err := ReadLatestWithStatus[string](path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.Committed || !status.TornTail {
+			t.Fatalf("tail %q: status %+v", tail, status)
+		}
+	}
+}
