@@ -476,3 +476,28 @@ func TestReviewV099UntestedFindingOncePerShardSet(t *testing.T) {
 		t.Fatalf("untested finding emitted %d times across 4 shards, want 1", total)
 	}
 }
+
+// S15: the "--since with no current tests" path must finish like the normal
+// path (evaluated-file scope for baselines, kill-grace stats, annotations).
+func TestReviewV099SinceOnlyPathSharesFinish(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/sincefinish\n\ngo 1.26.0\n")
+	fixture(t, dir, "rules.go", "package sincefinish\n\nfunc FreeShipping(cents int) bool {\n\treturn cents >= 5000\n}\n")
+	fixture(t, dir, "rules_test.go", "package sincefinish\n\nimport \"testing\"\n\nfunc TestFreeShipping(t *testing.T) {\n\tif FreeShipping(4999) || !FreeShipping(5000) {\n\t\tt.Fatal(\"boundary\")\n\t}\n}\n")
+	runGitV09(t, dir, "init", "-q")
+	runGitV09(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=t", "add", ".")
+	runGitV09(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "base")
+	if err := os.Remove(filepath.Join(dir, "rules_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(t.Context(), Config{Dir: dir, Patterns: []string{"."}, Since: "HEAD", Full: true, Jobs: 1, Timeout: 15 * time.Second, Warn: &bytes.Buffer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.WeakenedTests == 0 {
+		t.Fatalf("expected weakened tests, got %+v", report.Findings)
+	}
+	if !report.EvaluatedFiles["rules.go"] {
+		t.Fatalf("since-only path did not record evaluated files: %v", report.EvaluatedFiles)
+	}
+}

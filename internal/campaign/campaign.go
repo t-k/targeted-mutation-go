@@ -780,15 +780,13 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				if err := s.validateSnapshots(); err != nil {
 					return report, err
 				}
-				slices.SortStableFunc(report.Findings, compareFindings)
-				report.Reconcile()
 				if len(report.Findings) == 0 && report.Incomplete == 0 {
 					report.Evaluation = "no-tests"
 				}
-				if s.journal != nil {
-					if err := s.publishFinalCheckpoint(&report); err != nil {
-						return report, err
-					}
+				// Current tests did not run, so ignore comments cannot be
+				// matched against current verdicts; skip that warning only.
+				if err := s.finish(&report, finishOptions{publishFinal: true}); err != nil {
+					return report, err
 				}
 				return report, ctx.Err()
 			}
@@ -1144,46 +1142,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, nil, nil, false, false)
 		return report, nil
 	}
-	slices.SortStableFunc(report.Findings, compareFindings)
-	annotateLikelyEquivalent(s.packages, s.rel, report.Findings)
-	s.applyKillGraceStats(&report)
-	s.warnKilledIgnored()
-	s.warnUnmatchedIgnores()
-	report.Reconcile()
-	if s.journal != nil && !report.Interrupted {
-		if hadPrevious {
-			if err := s.publishFinalCheckpoint(&report); err != nil {
-				return report, err
-			}
-		} else {
-			if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(&report)); err != nil {
-				return report, err
-			}
-		}
-	}
-	if len(s.packages) > 0 {
-		evalFiles := make(map[string]bool)
-		for _, pkg := range s.packages {
-			for _, path := range pkg.ScannedFiles {
-				rel := s.rel(path)
-				if !s.isExcludedFile(rel) {
-					evalFiles[rel] = true
-					if idFile := s.identityPath(rel); idFile != "" {
-						evalFiles[idFile] = true
-					}
-				}
-			}
-			for _, file := range pkg.Files {
-				rel := s.rel(file.Path)
-				if !s.isExcludedFile(rel) {
-					evalFiles[rel] = true
-					if idFile := s.identityPath(rel); idFile != "" {
-						evalFiles[idFile] = true
-					}
-				}
-			}
-		}
-		report.EvaluatedFiles = evalFiles
+	if err := s.finish(&report, finishOptions{publishFinal: hadPrevious, warnUnmatchedIgnores: true}); err != nil {
+		return report, err
 	}
 	if s.cfg.RequireReached {
 		if len(probeJobs)+len(s.sources) == 0 && report.Unreached == 0 {
@@ -1433,6 +1393,69 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 	s.warnKilledIgnored()
 	slices.SortStableFunc(report.Findings, compareFindings)
 	report.Reconcile()
+}
+
+type finishOptions struct {
+	// publishFinal writes the exact final finding set as a new checkpoint
+	// generation (needed when --since comparisons add findings that are not
+	// in the resume cache); otherwise only the generation marker is written.
+	publishFinal bool
+	// warnUnmatchedIgnores is false when current tests did not run, because
+	// no verdict could have matched an ignore comment.
+	warnUnmatchedIgnores bool
+}
+
+// finish applies the post-processing every completed (non-partial) campaign
+// path shares, so a finding gets the same annotations, statistics, warnings
+// and checkpoint commit regardless of which path produced it.
+func (s *session) finish(report *Report, opts finishOptions) error {
+	slices.SortStableFunc(report.Findings, compareFindings)
+	annotateLikelyEquivalent(s.packages, s.rel, report.Findings)
+	s.applyKillGraceStats(report)
+	s.warnKilledIgnored()
+	if opts.warnUnmatchedIgnores {
+		s.warnUnmatchedIgnores()
+	}
+	report.Reconcile()
+	if s.journal != nil && !report.Interrupted {
+		if opts.publishFinal {
+			if err := s.publishFinalCheckpoint(report); err != nil {
+				return err
+			}
+		} else if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(report)); err != nil {
+			return err
+		}
+	}
+	if evalFiles := s.evaluatedFiles(); evalFiles != nil {
+		report.EvaluatedFiles = evalFiles
+	}
+	return nil
+}
+
+func (s *session) evaluatedFiles() map[string]bool {
+	if len(s.packages) == 0 {
+		return nil
+	}
+	evalFiles := make(map[string]bool)
+	add := func(path string) {
+		rel := s.rel(path)
+		if s.isExcludedFile(rel) {
+			return
+		}
+		evalFiles[rel] = true
+		if idFile := s.identityPath(rel); idFile != "" {
+			evalFiles[idFile] = true
+		}
+	}
+	for _, pkg := range s.packages {
+		for _, path := range pkg.ScannedFiles {
+			add(path)
+		}
+		for _, file := range pkg.Files {
+			add(file.Path)
+		}
+	}
+	return evalFiles
 }
 
 func (s *session) applyKillGraceStats(report *Report) {
