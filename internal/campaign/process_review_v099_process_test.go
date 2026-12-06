@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Review v0.9.9 (process): a test's own t.Log output that happens to end with
@@ -138,5 +139,67 @@ func TestReviewV099BoundedStderrKeepsPrefixAndSuffix(t *testing.T) {
 	_, _ = small.Write([]byte("abcdefgh"))
 	if string(small.Bytes()) != "abcdefgh" {
 		t.Fatalf("output within 2*limit must be kept intact, got %q", small.Bytes())
+	}
+}
+
+// Review v0.9.9 (process, Codex round 2): a forced shutdown must not miss a
+// process group that is being started concurrently, and no new process may
+// start once the forced shutdown has begun.
+func TestReviewV099ForcedShutdownSerializesWithStart(t *testing.T) {
+	var reg processRegistry
+	var outcome killGraceOutcome
+	inside := make(chan struct{})
+	release := make(chan struct{})
+	killed := make(chan struct{}, 1)
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- reg.start(&outcome, func() (func(), error) {
+			close(inside)
+			<-release
+			return func() { killed <- struct{}{} }, nil
+		})
+	}()
+	<-inside
+	sweepDone := make(chan struct{})
+	go func() {
+		reg.killAll()
+		close(sweepDone)
+	}()
+	select {
+	case <-sweepDone:
+		t.Fatal("forced shutdown finished while a start was still registering its process group")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-startDone; err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	<-sweepDone
+	select {
+	case <-killed:
+	default:
+		t.Fatal("process group registered during the sweep was not killed")
+	}
+
+	started := false
+	err := reg.start(&killGraceOutcome{}, func() (func(), error) {
+		started = true
+		return func() {}, nil
+	})
+	if err == nil || started {
+		t.Fatalf("start after forced shutdown must be refused, err=%v started=%v", err, started)
+	}
+
+	// A removed entry is no longer killed.
+	var reg2 processRegistry
+	var o2 killGraceOutcome
+	called := false
+	if err := reg2.start(&o2, func() (func(), error) { return func() { called = true }, nil }); err != nil {
+		t.Fatal(err)
+	}
+	reg2.remove(&o2)
+	reg2.killAll()
+	if called {
+		t.Fatal("removed process must not be killed")
 	}
 }

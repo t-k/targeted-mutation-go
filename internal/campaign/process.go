@@ -894,40 +894,67 @@ func appendGODEBUG(env []string, setting string, caseInsensitive bool) []string 
 	return append(out, "GODEBUG="+setting)
 }
 
-// activeProcesses tracks started commands that have not been reaped yet, so a
-// forced shutdown (second interrupt) can kill them before the CLI exits. An
-// entry is removed under outcome.mu before cmd.Wait reaps the leader, so the
-// process group / job a kill function targets cannot have been recycled.
-var activeProcesses struct {
-	sync.Mutex
-	kill map[*killGraceOutcome]func()
+// errForcedShutdown is returned when a command would start after a forced
+// shutdown (second shutdown signal) has begun.
+var errForcedShutdown = errors.New("forced shutdown in progress: not starting new processes")
+
+// processRegistry tracks started commands that have not been reaped yet, so a
+// forced shutdown can kill them before the CLI exits. Starting a process and
+// registering it happen under the same lock as the sweep, so the sweep cannot
+// miss a process group that is being created, and nothing starts afterwards.
+// An entry is removed under outcome.mu before cmd.Wait reaps the leader, so
+// the process group / job a kill function targets cannot have been recycled.
+type processRegistry struct {
+	mu     sync.Mutex
+	forced bool
+	kill   map[*killGraceOutcome]func()
 }
 
-func registerActiveProcess(outcome *killGraceOutcome, kill func()) {
-	activeProcesses.Lock()
-	defer activeProcesses.Unlock()
-	if activeProcesses.kill == nil {
-		activeProcesses.kill = make(map[*killGraceOutcome]func())
+// start runs startFn (which starts the process and returns its kill
+// function) atomically with respect to killAll.
+func (r *processRegistry) start(outcome *killGraceOutcome, startFn func() (func(), error)) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.forced {
+		return errForcedShutdown
 	}
-	activeProcesses.kill[outcome] = kill
+	kill, err := startFn()
+	if err != nil {
+		return err
+	}
+	if kill != nil {
+		if r.kill == nil {
+			r.kill = make(map[*killGraceOutcome]func())
+		}
+		r.kill[outcome] = kill
+	}
+	return nil
 }
 
-func unregisterActiveProcess(outcome *killGraceOutcome) {
-	activeProcesses.Lock()
-	defer activeProcesses.Unlock()
-	delete(activeProcesses.kill, outcome)
+func (r *processRegistry) remove(outcome *killGraceOutcome) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.kill, outcome)
 }
+
+func (r *processRegistry) killAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.forced = true
+	for _, kill := range r.kill {
+		kill()
+	}
+}
+
+var activeProcesses processRegistry
 
 // KillActiveProcesses immediately kills every running test, build and hook
 // process group (Unix) or job (Windows) started by this package, skipping any
-// remaining kill grace. It is meant for a forced exit after a second shutdown
-// signal; the caller should exit right afterwards.
+// remaining kill grace, and refuses to start new ones. It is meant for a
+// forced exit after a second shutdown signal; the caller should exit right
+// afterwards.
 func KillActiveProcesses() {
-	activeProcesses.Lock()
-	defer activeProcesses.Unlock()
-	for _, kill := range activeProcesses.kill {
-		kill()
-	}
+	activeProcesses.killAll()
 }
 
 // boundedStderr keeps at most limit bytes from the start and limit bytes from

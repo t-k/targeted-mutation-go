@@ -203,23 +203,46 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.CreationFlags |= windowsCreateSuspended
-	if err := cmd.Start(); err != nil {
+	var (
+		process syscall.Handle
+		job     *windowsJob
+		jobErr  error
+	)
+	if err := activeProcesses.start(outcome, func() (func(), error) {
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		// The child has not been waited on yet, so its PID cannot have been reused.
+		var err error
+		process, err = syscall.OpenProcess(windowsProcessSetQuota|windowsProcessSuspendResume|syscall.PROCESS_TERMINATE|syscall.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
+		if err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return nil, fmt.Errorf("open started process: %w", err)
+		}
+		job, jobErr = newWindowsJob(process)
+		if jobErr != nil {
+			return nil, nil
+		}
+		return func() { _ = job.terminate() }, nil
+	}); err != nil {
 		return err
 	}
-	// The child has not been waited on yet, so its PID cannot have been reused.
-	process, err := syscall.OpenProcess(windowsProcessSetQuota|windowsProcessSuspendResume|syscall.PROCESS_TERMINATE|syscall.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
-	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return fmt.Errorf("open started process: %w", err)
-	}
-	job, jobErr := newWindowsJob(process)
+	// A forced shutdown may terminate the job while the process is still
+	// suspended; resuming a terminated process then simply fails.
 	if resumeErr := resumeWindowsProcess(process); resumeErr != nil {
 		if job != nil {
 			_ = job.terminate()
-			job.close()
 		} else {
 			_ = syscall.TerminateProcess(process, 1)
+		}
+		outcome.mu.Lock()
+		outcome.cleanupDone = true
+		activeProcesses.remove(outcome)
+		outcome.mu.Unlock()
+		if job != nil {
+			job.close()
+		} else {
 			_ = syscall.CloseHandle(process)
 		}
 		_ = cmd.Wait()
@@ -236,7 +259,6 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 	outcome.mu.Lock()
 	outcome.platform = job
 	outcome.mu.Unlock()
-	registerActiveProcess(outcome, func() { _ = job.terminate() })
 	waitErr := job.waitLeader()
 	exitTime := time.Now()
 	var ctxErr, parentErr error
@@ -254,7 +276,7 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 		_ = job.terminate()
 	}
 	outcome.cleanupDone = true
-	unregisterActiveProcess(outcome)
+	activeProcesses.remove(outcome)
 	outcome.mu.Unlock()
 	return cmd.Wait()
 }

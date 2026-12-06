@@ -194,11 +194,16 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 	if outcome == nil {
 		outcome = &killGraceOutcome{}
 	}
-	if err := cmd.Start(); err != nil {
+	if err := activeProcesses.start(outcome, func() (func(), error) {
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		pid := cmd.Process.Pid
+		return func() { _ = killProcessGroup(pid, syscall.SIGKILL) }, nil
+	}); err != nil {
 		return err
 	}
 	pid := cmd.Process.Pid
-	registerActiveProcess(outcome, func() { _ = killProcessGroup(pid, syscall.SIGKILL) })
 	waitErr := waitForLeaderNoReap(pid)
 	exitTime := time.Now()
 	var ctxErr, parentErr error
@@ -220,7 +225,7 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 		}
 	}
 	outcome.cleanupDone = true
-	unregisterActiveProcess(outcome)
+	activeProcesses.remove(outcome)
 	outcome.mu.Unlock()
 	return cmd.Wait()
 }
