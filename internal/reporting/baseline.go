@@ -2,6 +2,8 @@ package reporting
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -410,8 +412,28 @@ func isComparisonRule(rule string) bool {
 	return false
 }
 
+// publishBaseline atomically replaces path with document. An existing file
+// keeps its permission bits; a new file is created with 0644 minus umask.
+// A symlink (or other non-regular file) at path is refused rather than
+// followed or replaced: following could overwrite an arbitrary file named by a
+// link committed to the repository, and replacing would silently detach a
+// shared baseline.
 func publishBaseline(path string, document baselineDocument) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".tmt-baseline-*")
+	perm := os.FileMode(0o644)
+	preserveMode := false
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to replace symlink %q with a baseline; pass the link's resolved path instead", path)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("baseline path %q is not a regular file", path)
+		}
+		perm = info.Mode().Perm()
+		preserveMode = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	file, err := createBaselineTemp(filepath.Dir(path), perm)
 	if err != nil {
 		return err
 	}
@@ -423,6 +445,12 @@ func publishBaseline(path string, document baselineDocument) error {
 	if err := encoder.Encode(document); err != nil {
 		return err
 	}
+	if preserveMode {
+		// OpenFile applies the umask; restore the exact existing bits.
+		if err := file.Chmod(perm); err != nil {
+			return err
+		}
+	}
 	if err := file.Sync(); err != nil {
 		return err
 	}
@@ -430,4 +458,21 @@ func publishBaseline(path string, document baselineDocument) error {
 		return err
 	}
 	return os.Rename(file.Name(), path)
+}
+
+func createBaselineTemp(dir string, perm os.FileMode) (*os.File, error) {
+	var suffix [8]byte
+	for attempt := 0; ; attempt++ {
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return nil, err
+		}
+		name := filepath.Join(dir, ".tmt-baseline-"+hex.EncodeToString(suffix[:]))
+		file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			return file, nil
+		}
+		if !errors.Is(err, os.ErrExist) || attempt >= 16 {
+			return nil, err
+		}
+	}
 }
