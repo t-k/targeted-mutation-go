@@ -271,3 +271,42 @@ func TestReviewV099VersionSupportsProbes(t *testing.T) {
 		}
 	}
 }
+
+// パッケージ名を参照する式を捨てると import が未使用になるので、CanDropOperands にしない。
+func TestReviewV099PackageReferenceIsNotDroppable(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "go.mod", "module example.org/pkgref\n\ngo 1.22\n")
+	write(t, dir, "a.go", `package pkgref
+
+import "math"
+
+func Over(x int) bool { return x > math.MaxInt8 }
+
+func Flag(x float64) bool {
+	if x > math.Pi {
+		return true
+	}
+	return false
+}
+`)
+	pkgs := discoverFull(t, dir)
+	seen := 0
+	for _, f := range pkgs[0].Files {
+		for _, s := range f.Sites {
+			if strings.Contains(s.Expression, "math.") {
+				seen++
+				if s.CanDropOperands {
+					t.Errorf("site %q at line %d must not be droppable", s.Expression, s.Line)
+				}
+			}
+		}
+		for _, e := range f.Edits {
+			if (e.Kind == "condition-constant" || e.Kind == "return-boolean") && strings.Contains(e.Before, "math.") && e.Site != nil {
+				t.Errorf("edit %s %q -> %q must be judged by source, not by probe", e.Kind, e.Before, e.After)
+			}
+		}
+	}
+	if seen == 0 {
+		t.Fatal("expected probe sites over package-qualified operands")
+	}
+}
