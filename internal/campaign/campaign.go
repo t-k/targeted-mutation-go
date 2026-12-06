@@ -725,10 +725,17 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if len(s.sites)+len(s.sources) == 0 {
 		// This shard may still own the ID of a package-level untested
 		// finding whose candidates all hashed to other shards.
-		if len(s.sourceCandidates) > 0 && len(s.testPkgsForTarget) > 0 && len(s.virtualDirs) == 0 && len(s.cfg.TestPatterns) == 0 {
-			s.appendUntestedPackageFindings(&report, func(pkg string, info *untestedPackage) bool {
-				return info.hasPath && len(s.relevantTestPackages(pkg, base)) == 0
-			})
+		if len(s.sourceCandidates) > 0 && len(s.virtualDirs) == 0 && len(s.cfg.TestPatterns) == 0 {
+			switch {
+			case len(s.testPkgsForTarget) > 0:
+				s.appendUntestedPackageFindings(&report, func(pkg string, info *untestedPackage) bool {
+					return info.hasPath && len(s.relevantTestPackages(pkg, base)) == 0
+				})
+			case countRunEvents(base.inventory) == 0:
+				// No test ran at all: every package is untested, exactly as
+				// the shards that do have candidates report it.
+				s.appendUntestedPackageFindings(&report, func(string, *untestedPackage) bool { return true })
+			}
 		}
 		s.warnNoSites(ctx, scope)
 		report.Evaluation = "no-sites"

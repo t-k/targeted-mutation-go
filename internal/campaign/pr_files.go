@@ -81,7 +81,8 @@ func previousMatchingFiles(ctx context.Context, dir, revision, pathspec string, 
 		}
 	}
 	for name := range strings.SplitSeq(string(untracked), "\x00") {
-		path, err := validate(root, name, false)
+		// An untracked fixture may itself be a symlink; it is never followed.
+		path, err := validate(root, name, links)
 		if err != nil {
 			return nil, err
 		}
@@ -273,10 +274,18 @@ func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, des
 // (Git 2.40+). Older Git falls back to the working tree's attributes.
 func catFileFiltered(ctx context.Context, root, commit, name string) ([]byte, error) {
 	data, err := git(ctx, root, "--attr-source="+commit, "cat-file", "--filters", commit+":"+name)
-	if err != nil && ctx.Err() == nil && strings.Contains(err.Error(), "attr-source") {
+	// Only an unsupported option falls back. A real filter failure must
+	// surface: retrying with the working tree's attributes could succeed with
+	// different bytes and silently test the wrong fixture.
+	if err != nil && ctx.Err() == nil && gitRejectsAttrSource(err) {
 		return git(ctx, root, "cat-file", "--filters", commit+":"+name)
 	}
 	return data, err
+}
+
+func gitRejectsAttrSource(err error) bool {
+	text := err.Error()
+	return strings.Contains(text, "unknown option: --attr-source") || strings.Contains(text, "Unknown option: --attr-source")
 }
 
 // symlinkStaysInside reports whether a relative symlink at linkPath pointing
@@ -313,7 +322,7 @@ func mirrorPackageDir(src, dest string) ([]string, error) {
 		if err := os.Symlink(from, to); err == nil {
 			continue
 		}
-		skipped, err := copyTree(from, to)
+		skipped, err := copyTree(from, to, dest)
 		if err != nil {
 			return notes, err
 		}
@@ -322,7 +331,13 @@ func mirrorPackageDir(src, dest string) ([]string, error) {
 	return notes, nil
 }
 
-func copyTree(from, to string) ([]string, error) {
+// copyTree copies from to to, skipping the subtree at exclude: when the
+// scratch directory lives inside the package being mirrored (a repository-
+// local TEMP), the copy would otherwise descend into its own destination.
+func copyTree(from, to, exclude string) ([]string, error) {
+	if filepath.Clean(from) == filepath.Clean(exclude) {
+		return nil, nil
+	}
 	info, err := os.Lstat(from)
 	if err != nil {
 		return nil, err
@@ -344,7 +359,7 @@ func copyTree(from, to string) ([]string, error) {
 		}
 		var notes []string
 		for _, entry := range entries {
-			skipped, err := copyTree(filepath.Join(from, entry.Name()), filepath.Join(to, entry.Name()))
+			skipped, err := copyTree(filepath.Join(from, entry.Name()), filepath.Join(to, entry.Name()), exclude)
 			if err != nil {
 				return notes, err
 			}

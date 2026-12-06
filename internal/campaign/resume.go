@@ -133,10 +133,17 @@ var sessionVolatileEnvPrefixes = []string{"VSCODE_GIT_", "VSCODE_IPC_", "VSCODE_
 // unsalted per-variable digest of an arbitrary value (a DATABASE_URL, a PIN)
 // could be guessed offline from a copied checkpoint.
 func diagnosableEnv(upper string) bool {
-	for _, prefix := range []string{"GO", "CGO_", "LC_"} {
-		if strings.HasPrefix(upper, prefix) && !strings.Contains(upper, "PROXY") && !strings.Contains(upper, "AUTH") {
-			return true
-		}
+	// An explicit list, not a GO*/LC_* prefix: application variables such as
+	// GO_SERVICE_PIN or GOOGLE_API_KEY share those prefixes. GOPROXY, GOAUTH
+	// and friends can embed credentials and stay aggregate-only.
+	switch upper {
+	case "GOFLAGS", "GOOS", "GOARCH", "GOPATH", "GOROOT", "GOCACHE", "GOMODCACHE", "GOTOOLCHAIN", "GOEXPERIMENT",
+		"GODEBUG", "GOWORK", "GO111MODULE", "GOAMD64", "GOARM", "GOARM64", "GO386", "GOMIPS", "GOMIPS64", "GOPPC64",
+		"GORISCV64", "GOWASM", "GOMAXPROCS", "GOGC", "GOMEMLIMIT", "GOTRACEBACK", "GOTMPDIR", "GOBIN", "GOENV",
+		"GOCOVERDIR", "GOFIPS140", "GOTELEMETRY", "GOSUMDB", "GOVCS", "GOEXE",
+		"CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS",
+		"LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME":
+		return true
 	}
 	switch upper {
 	case "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "TZ", "LANG", "LANGUAGE", "SHELL", "USER", "LOGNAME",

@@ -618,3 +618,133 @@ func TestReviewV099KillGraceUnknownCountedSeparately(t *testing.T) {
 		t.Fatalf("unknown=%d expired=%d exited=%d", r.KillGraceUnknown, r.KillGraceExpired, r.KillGraceExited)
 	}
 }
+
+func writeChildBinaryFixture(t *testing.T, prod, inProcess, childArg, childWant string) string {
+	t.Helper()
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/childbin\n\ngo 1.26.0\n")
+	fixture(t, dir, "main.go", "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"strconv\"\n)\n\n"+prod+"\n\nfunc main() {\n\tx, _ := strconv.Atoi(os.Args[1])\n\tfmt.Println(F(x))\n}\n")
+	check := ""
+	if childWant != "" {
+		check = "\tif strings.TrimSpace(string(out)) != \"" + childWant + "\" {\n\t\tt.Fatalf(\"child printed %s\", out)\n\t}\n"
+	} else {
+		check = "\t_ = strings.TrimSpace(string(out))\n"
+	}
+	fixture(t, dir, "main_test.go", "package main\n\nimport (\n\t\"os/exec\"\n\t\"path/filepath\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestInProcess(t *testing.T) {\n"+inProcess+"\n}\n\nfunc TestViaBinary(t *testing.T) {\n\tbin := filepath.Join(t.TempDir(), \"app\")\n\tif out, err := exec.Command(\"go\", \"build\", \"-o\", bin, \".\").CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"build: %v\\n%s\", err, out)\n\t}\n\tout, err := exec.Command(bin, \""+childArg+"\").Output()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n"+check+"}\n")
+	return dir
+}
+
+// Astra review: with --full, an arithmetic (schemata) survivor of the probe
+// replay must also be confirmed with the real edit when only a separately
+// built child kills it.
+func TestReviewV099SubprocessSchemataSurvivorIsSourceVerified(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a child binary")
+	}
+	dir := writeChildBinaryFixture(t, "func F(x int) int { return x * 2 }",
+		"\tif F(0) != 0 {\n\t\tt.Fatal(\"F(0)\")\n\t}", "4", "8")
+	report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"."}, Jobs: 1, Full: true, Warn: &bytes.Buffer{}, KilledFindings: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := false
+	for _, f := range report.Findings {
+		if f.Expression != "*" || f.Mutation != "/" && f.Mutation != "%" {
+			continue
+		}
+		seen = true
+		if IsGapStatus(f.Status) {
+			t.Fatalf("gap reported for a mutant the child binary kills: %+v", f)
+		}
+	}
+	if !seen || report.Incomplete != 0 {
+		t.Fatalf("seen=%t incomplete=%d findings=%+v", seen, report.Incomplete, report.Findings)
+	}
+}
+
+// Astra review: a passing source replay confirms survival but not that the
+// distinguishing input is missing; the child may supply it and ignore the
+// result.
+func TestReviewV099SubprocessConfirmedSurvivorDoesNotClaimMissingInput(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a child binary")
+	}
+	dir := writeChildBinaryFixture(t, "func F(x int) bool { return x >= 10 }",
+		"\tif F(5) {\n\t\tt.Fatal(\"5 allowed\")\n\t}", "10", "")
+	report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"."}, Jobs: 1, Warn: &bytes.Buffer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirmed := 0
+	for _, f := range report.Findings {
+		if f.Expression != "x >= 10" {
+			continue
+		}
+		if f.Status == "input-gap" {
+			t.Fatalf("input gap claimed although the child supplies the input: %+v", f)
+		}
+		if f.Status == "source-survivor" && f.Witness == nil && strings.Contains(f.Detail, "confirmed by source edit") {
+			confirmed++
+		}
+	}
+	if confirmed == 0 {
+		t.Fatalf("expected a source-confirmed survivor without a witness: %+v", report.Findings)
+	}
+}
+
+// Astra review: application variables that merely share the GO prefix must not
+// get a per-variable digest.
+func TestReviewV099DiagnosableEnvIsExplicit(t *testing.T) {
+	for name, want := range map[string]bool{
+		"GOFLAGS": true, "GOOS": true, "CGO_ENABLED": true, "LC_ALL": true, "PATH": true,
+		"GO_SERVICE_PIN": false, "GOOGLE_API_KEY": false, "GOPROXY": false, "GOAUTH": false,
+		"LC_SECRET": false, "CGO_TOKEN": false, "GONOPROXY": false,
+	} {
+		if got := diagnosableEnv(name); got != want {
+			t.Errorf("diagnosableEnv(%s) = %t, want %t", name, got, want)
+		}
+	}
+	_, meta := fingerprintEnv([]string{"GOOGLE_API_KEY=1234", "GOFLAGS=-mod=mod"}, false)
+	if _, leaked := meta["env:GOOGLE_API_KEY_hash"]; leaked {
+		t.Fatalf("per-variable digest written for GOOGLE_API_KEY: %v", meta)
+	}
+	if meta["env:GOFLAGS_hash"] == "" || meta["env_other_hash"] == "" {
+		t.Fatalf("expected GOFLAGS digest and aggregate digest: %v", meta)
+	}
+}
+
+// Astra review: a source confirmation that times out is attributable to the
+// compiled-in edit, like any source replay.
+func TestReviewV099SourceConfirmationTimeoutUsesSourceRule(t *testing.T) {
+	if !probeTimeoutIsKill(jobResult{finding: Finding{Status: "timeout"}, deadlineExceeded: true, activatedChanged: true}) {
+		t.Fatal("attributable timeout must count as a kill")
+	}
+	if probeTimeoutIsKill(jobResult{finding: Finding{Status: "timeout"}, deadlineExceeded: true}) {
+		t.Fatal("a probe timeout without an activated change is not attributable")
+	}
+}
+
+// Astra review: every shard of a project without tests reports the untested
+// package exactly once, including shards with no local candidates.
+func TestReviewV099UntestedFindingOnceWithoutAnyTests(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/notests\n\ngo 1.26.0\n")
+	fixture(t, dir, "b/b.go", "package b\n\nfunc B(a, b int) int {\n\treturn a*b + 1\n}\n")
+	for _, shards := range []int{2, 7, 16, 31} {
+		total := 0
+		for i := 0; i < shards; i++ {
+			report, err := Run(t.Context(), Config{Dir: dir, Patterns: []string{"./..."}, SourceOnly: true, Jobs: 1, Timeout: 15 * time.Second, Shard: fmt.Sprintf("%d/%d", i, shards), Warn: &bytes.Buffer{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range report.Findings {
+				if f.Status == "untested" {
+					total++
+				}
+			}
+		}
+		if total != 1 {
+			t.Fatalf("%d shards: untested finding emitted %d times, want 1", shards, total)
+		}
+	}
+}

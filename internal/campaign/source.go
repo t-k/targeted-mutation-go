@@ -90,9 +90,27 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 	}
 	result.finding = replayed.finding
 	result.signalKilled = replayed.signalKilled
-	switch result.finding.Status {
-	case "assertion-gap":
+	if result.finding.Status == "assertion-gap" {
 		result.finding.Status = "source-survivor"
+	}
+	if result.finding.Status == "source-survivor" && s.subprocessTestedPkgs[job.pkgPath] {
+		// The probe replay only mutates the instrumented test binary. A
+		// child built by the tests never saw the mutation, so confirm the
+		// survivor with the real edit (exported to child builds).
+		if _, ok := overlayGoFlags(s.env.GOFLAGS, filepath.Join(s.scratch, "source-0", "overlay.json")); !ok {
+			result.finding.Detail = appendDetail(result.finding.Detail, subprocessSurvivorNote+" (not source-verified: GOFLAGS cannot carry the overlay path)")
+			return result
+		}
+		replays := result.replays
+		result.jobResult = s.runSource(ctx, job, baseline)
+		result.replays = replays
+		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
+			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
+			result.timedOutKilled = true
+		}
+		return result
+	}
+	switch result.finding.Status {
 	case "source-survivor", "killed":
 	case "timeout":
 		if s.cfg.TimeoutRecheck == "none" {

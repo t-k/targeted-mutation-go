@@ -61,7 +61,17 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		res.finding.Detail = appendDetail(checked.finding.Detail, "killed by source edit; "+subprocessSurvivorNote)
 		res.signalKilled = checked.signalKilled
 	case "source-survivor", "assertion-gap":
-		res.finding.Detail = appendDetail(res.finding.Detail, subprocessSurvivorNote+"; confirmed by source edit")
+		note := subprocessSurvivorNote + "; confirmed by source edit"
+		if res.finding.Status == "input-gap" {
+			// The source run proves survival, not its cause: a child binary
+			// may have supplied the distinguishing input and ignored the
+			// result. Without child observations, do not claim the input is
+			// missing.
+			res.finding.Status, res.finding.Evidence = "source-survivor", "source-replay"
+			res.finding.Witness = nil
+			note += "; child processes may already supply the distinguishing input"
+		}
+		res.finding.Detail = appendDetail(res.finding.Detail, note)
 	default:
 		// The source run could not confirm the probe verdict (timeout,
 		// build error, unstable, error, non-viable). Adopt its verdict so an
@@ -71,6 +81,10 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		res.finding.Witness = nil
 		res.deadlineExceeded = checked.deadlineExceeded
 		res.signalKilled = checked.signalKilled
+		// The timeout now comes from a binary whose only difference from
+		// the passing baseline is the compiled-in edit, so the source rule
+		// applies: exceeding the deadline is attributable to the mutant.
+		res.activatedChanged = checked.finding.Status == "timeout" && checked.deadlineExceeded
 	}
 	return res
 }

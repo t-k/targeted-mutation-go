@@ -759,3 +759,78 @@ func TestReviewV099RestoreUsesBaseRevisionAttributes(t *testing.T) {
 		t.Fatalf("base revision's filter not applied: %q, %v", data, err)
 	}
 }
+
+// Astra review: only an unsupported --attr-source falls back to the working
+// tree's attributes; a failing base-revision filter is reported.
+func TestReviewV099FilterFailureDoesNotFallBackToWorktreeAttributes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell filters are not portable to Windows")
+	}
+	if !gitRejectsAttrSource(errors.New("git --attr-source=abc: exit status 129: unknown option: --attr-source=abc")) ||
+		gitRejectsAttrSource(errors.New("git --attr-source=abc: exit status 128: fatal: external filter 'false' failed")) {
+		t.Fatal("fallback must be limited to the unsupported-option diagnostic")
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "pkg/testdata/upper.txt", "hello\n")
+	fixture(t, dir, ".gitattributes", "*.txt filter=broken\n")
+	commitPRBase(t, dir)
+	runPRGit(t, dir, "config", "filter.broken.smudge", "false")
+	runPRGit(t, dir, "config", "filter.broken.clean", "cat")
+	runPRGit(t, dir, "config", "filter.broken.required", "true")
+	fixture(t, dir, ".gitattributes", "# filter removed in the working tree\n")
+	dest := t.TempDir()
+	root, _ := filepath.EvalSymlinks(dir)
+	_, notes, err := restorePreviousTestdata(t.Context(), dir, "HEAD", filepath.Join(root, "pkg"), dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "testdata", "upper.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("fixture restored with the wrong attributes: %v", statErr)
+	}
+	if !strings.Contains(strings.Join(notes, "\n"), "checkout filter failed") {
+		t.Fatalf("filter failure must be noted: %q", notes)
+	}
+}
+
+// Astra review: an untracked symlink under testdata is a fixture change.
+func TestReviewV099UntrackedTestdataSymlinkIsDetected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks are not portable to Windows")
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "pkg/testdata/a.txt", "a\n")
+	commitPRBase(t, dir)
+	if err := os.Symlink("a.txt", filepath.Join(dir, "pkg", "testdata", "new")); err != nil {
+		t.Fatal(err)
+	}
+	files, err := previousTestdataFiles(t.Context(), dir, "HEAD")
+	if err != nil || len(files) != 1 || filepath.Base(files[0].Path) != "new" || files[0].Data != nil {
+		t.Fatalf("untracked fixture symlink must be reported: %+v, %v", files, err)
+	}
+	if err := os.Symlink("a.txt", filepath.Join(dir, "pkg", "new_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	if tests, err := previousTestFiles(t.Context(), dir, "HEAD"); err != nil || len(tests) != 0 {
+		t.Fatalf("untracked symlinked test source must be ignored: %+v, %v", tests, err)
+	}
+}
+
+// Astra review: copying a package that contains the destination must not
+// descend into the destination.
+func TestReviewV099CopyTreeSkipsItsOwnDestination(t *testing.T) {
+	src := t.TempDir()
+	fixture(t, src, "tmp/keep.txt", "k\n")
+	dest := filepath.Join(src, "tmp", "scratch", "mirror")
+	if err := os.MkdirAll(dest, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copyTree(filepath.Join(src, "tmp"), filepath.Join(dest, "tmp"), dest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "tmp", "keep.txt")); err != nil {
+		t.Fatalf("sibling content must still be copied: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "tmp", "scratch", "mirror")); !os.IsNotExist(err) {
+		t.Fatalf("destination copied into itself: %v", err)
+	}
+}

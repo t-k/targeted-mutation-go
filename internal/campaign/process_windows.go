@@ -222,7 +222,10 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 		}
 		job, jobErr = newWindowsJob(process)
 		if jobErr != nil {
-			return nil, nil
+			// No job to terminate: a forced shutdown kills the tree by PID.
+			// The PID stays valid until cmd.Wait below reaps the child.
+			pid := cmd.Process.Pid
+			return func() { _ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run() }, nil
 		}
 		return func() { _ = job.terminate() }, nil
 	}); err != nil {
@@ -252,6 +255,7 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 		// Job Objects unavailable: fall back to taskkill-based cleanup.
 		_ = syscall.CloseHandle(process)
 		err := cmd.Wait()
+		activeProcesses.remove(outcome)
 		cleanupProcessGraceWithOutcome(cmd, grace, outcome)
 		return err
 	}
