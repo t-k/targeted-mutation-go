@@ -231,6 +231,13 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 	}); err != nil {
 		return err
 	}
+	// Publish the job before the process can run: a cancellation arriving
+	// from here on must terminate the job, not fall back to taskkill.
+	if job != nil {
+		outcome.mu.Lock()
+		outcome.platform = job
+		outcome.mu.Unlock()
+	}
 	// A forced shutdown may terminate the job while the process is still
 	// suspended; resuming a terminated process then simply fails.
 	if resumeErr := resumeWindowsProcess(process); resumeErr != nil {

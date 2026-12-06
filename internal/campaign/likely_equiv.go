@@ -277,7 +277,7 @@ func packageRedeclaresHalfStepNames(filename string, file *ast.File) bool {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".go") || name == filepath.Base(filename) {
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || name == filepath.Base(filename) {
 			continue
 		}
 		tree, err := parser.ParseFile(token.NewFileSet(), filepath.Join(dir, name), nil, parser.SkipObjectResolution)

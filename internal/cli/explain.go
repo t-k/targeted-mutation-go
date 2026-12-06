@@ -71,10 +71,17 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "read cached report %q: %v (pass --from <FILE> or re-run analyze)\n", cachePath, err)
 			return 1
 		}
-		if _, isTomb := parseReportCacheTombstone(data); isTomb {
+		if tomb, isTomb := parseReportCacheTombstone(data); isTomb {
 			// A parent project's report published after this directory's
 			// failed run supersedes the tombstone; older ones stay hidden.
-			if parentPath, ok := newerParentReport(*dir, cachePath); ok {
+			// The search starts from the directory that owns the tombstone:
+			// starting from a subdirectory of it would find the tombstone
+			// itself again instead of the enclosing workspace.
+			from := *dir
+			if owner, err := cachedReportPath(tomb.Dir); tomb.Dir != "" && err == nil && owner == cachePath {
+				from = tomb.Dir
+			}
+			if parentPath, ok := newerParentReport(from, cachePath); ok {
 				if parentData, readErr := readCachedReport(parentPath); readErr == nil {
 					if _, parentIsTomb := parseReportCacheTombstone(parentData); !parentIsTomb {
 						cachePath, data = parentPath, parentData

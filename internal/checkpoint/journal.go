@@ -342,6 +342,7 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 	}
 	var reportEntries []reportEntry
 	committedGen := make(map[int]bool)
+	publishGen := 0
 	genMeta := make(map[int]map[string]string)
 	maxGen := 0
 	tornTail := false
@@ -381,6 +382,7 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: result type on line %d: %v", path, ErrCorrupt, lineNumber, err)
 			}
 			reportEntries = append(reportEntries, reportEntry{key: r.Key, data: r.Result, gen: r.Gen})
+			publishGen = max(publishGen, r.Gen)
 		case "ref":
 			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 || len(r.Meta) != 0 {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed ref record on line %d", path, ErrCorrupt, lineNumber)
@@ -425,7 +427,11 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		// latest committed generation and was interrupted, so that attempt
 		// did not complete even though maxGen still names a committed one.
 		status.TornTail = tornTail
-		status.Committed = committedGen[maxGen] && !tornTail // generation 0 is never marked committed
+		// A final publish writes its report records first and the generation
+		// marker last. Report records of a generation newer than every
+		// marker mean that publish was interrupted, even though the file
+		// ends in a complete line.
+		status.Committed = committedGen[maxGen] && !tornTail && publishGen <= maxGen // generation 0 is never marked committed
 	}
 	outMeta := maps.Clone(h.Metadata)
 	if latestOnly {

@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -832,5 +833,146 @@ func TestReviewV099CopyTreeSkipsItsOwnDestination(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dest, "tmp", "scratch", "mirror")); !os.IsNotExist(err) {
 		t.Fatalf("destination copied into itself: %v", err)
+	}
+}
+
+// Gemini review: allowlisted packages contain functions that write into the
+// slice they are given.
+func TestReviewV099SourceWitnessRejectsSliceWritingStdlib(t *testing.T) {
+	others := map[string]string{"a.go": "package side\nvar shared = make([]byte, 8)\n"}
+	cases := []struct {
+		name, header, body string
+		wantOK             bool
+	}{
+		{"utf8_encode_rune", "import \"unicode/utf8\"\n", `utf8.EncodeRune(shared, rune(days)); if days > 30 { return 0 }; return days`, false},
+		{"utf8_append_rune", "import \"unicode/utf8\"\n", `_ = utf8.AppendRune(shared[:0], rune(days)); if days > 30 { return 0 }; return days`, false},
+		{"strconv_append_int", "import \"strconv\"\n", `_ = strconv.AppendInt(shared[:0], int64(days), 10); if days > 30 { return 0 }; return days`, false},
+		{"strconv_itoa", "import \"strconv\"\n", `s := strconv.Itoa(days); if days > 30 { return 0 }; return len(s)`, true},
+		{"utf8_rune_len", "import \"unicode/utf8\"\n", `n := utf8.RuneLen(rune(days)); if days > 30 { return 0 }; return n`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := reviewV099WitnessEligible(t, tc.header, tc.body, others); got != tc.wantOK {
+				t.Fatalf("eligible = %t, want %t", got, tc.wantOK)
+			}
+		})
+	}
+}
+
+// Gemini review: the witness runs as an internal test, so a predeclared name
+// redeclared in an internal test file is the one production code calls.
+func TestReviewV099SourceWitnessSeesInternalTestFiles(t *testing.T) {
+	body := `if days > 30 { return min(days, 1) }; return days`
+	if !reviewV099WitnessEligible(t, "", body, nil) {
+		t.Fatal("builtin min must be eligible")
+	}
+	if reviewV099WitnessEligible(t, "", body, map[string]string{"shadow_test.go": "package side\nimport \"os\"\nfunc min(a, b int) int { os.Exit(1); return a }\n"}) {
+		t.Fatal("min redeclared in an internal test file must not be eligible")
+	}
+	if !reviewV099WitnessEligible(t, "", body, map[string]string{
+		"ext_test.go": "package side_test\nimport \"os\"\nfunc min(a, b int) int { os.Exit(1); return a }\n",
+		"_ignored.go": "package side\nfunc {\n",
+	}) {
+		t.Fatal("external test packages and files the go tool ignores must not matter")
+	}
+}
+
+// Gemini review: on a case-insensitive file system a restored symlink and a
+// case-folded sibling directory, or a "Testdata" entry of the package, must
+// not redirect restored fixtures into the working tree.
+func TestReviewV099RestoreNeverWritesThroughLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks are not portable to Windows")
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "pkg/real/keep.txt", "keep\n")
+	fixture(t, dir, "pkg/testdata/sub/victim.txt", "from-base\n")
+	fixture(t, dir, "pkg/testdata/plain.txt", "plain\n")
+	commitPRBase(t, dir)
+	// Git trees are case-sensitive: add "Sub" -> "../real" next to "sub/"
+	// through the index, which also works when the checkout's file system
+	// cannot hold both spellings. "Sub" sorts first, so a one-pass restore
+	// would create the link before writing sub/victim.txt.
+	hash := exec.Command("git", "hash-object", "-w", "--stdin")
+	hash.Dir = dir
+	hash.Stdin = strings.NewReader("../real")
+	blob, err := hash.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPRGit(t, dir, "update-index", "--add", "--cacheinfo", "120000,"+strings.TrimSpace(string(blob))+",pkg/testdata/Sub")
+	// Plumbing keeps the fixture independent of the user's identity and
+	// signing configuration.
+	plumb := func(stdin string, args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Stdin = strings.NewReader(stdin)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Fixture", "GIT_AUTHOR_EMAIL=fixture@example.org", "GIT_COMMITTER_NAME=Fixture", "GIT_COMMITTER_EMAIL=fixture@example.org")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	tree := plumb("", "write-tree")
+	commit := plumb("add case-folded link\n", "commit-tree", tree, "-p", "HEAD")
+	plumb("", "update-ref", "HEAD", commit)
+	root, _ := filepath.EvalSymlinks(dir)
+	pkg := filepath.Join(root, "pkg")
+	dest := t.TempDir()
+	if _, err := mirrorPackageDir(pkg, dest); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := restorePreviousTestdata(t.Context(), dir, "HEAD", pkg, dest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(pkg, "real", "victim.txt")); !os.IsNotExist(err) {
+		t.Fatalf("restore wrote into the working tree: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "testdata", "plain.txt")); err != nil || string(data) != "plain\n" {
+		t.Fatalf("plain fixture: %q, %v", data, err)
+	}
+}
+
+func TestReviewV099MirrorSkipsTestdataInAnyCase(t *testing.T) {
+	src, dest := t.TempDir(), t.TempDir()
+	fixture(t, src, "Testdata/keep.txt", "k\n")
+	fixture(t, src, "fixture.txt", "f\n")
+	if _, err := mirrorPackageDir(src, dest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "Testdata")); !os.IsNotExist(err) {
+		t.Fatalf("Testdata must not be mirrored: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "fixture.txt")); err != nil {
+		t.Fatalf("sibling must be mirrored: %v", err)
+	}
+}
+
+// The restore root refuses a path that passes through a link out of testdata,
+// whatever order the entries arrive in.
+func TestReviewV099RestoreRootRejectsEscapingParents(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks are not portable to Windows")
+	}
+	outside := t.TempDir()
+	dest := t.TempDir()
+	testdata := filepath.Join(dest, "testdata")
+	if err := os.Mkdir(testdata, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(testdata, "link")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(testdata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile(filepath.Join("link", "victim.txt"), []byte("x"), 0o600); err == nil {
+		t.Fatal("write through an escaping link must fail")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "victim.txt")); !os.IsNotExist(err) {
+		t.Fatalf("file escaped the restore root: %v", err)
 	}
 }

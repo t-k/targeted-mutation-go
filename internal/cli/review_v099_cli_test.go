@@ -654,3 +654,39 @@ func TestReviewV099EmitTodosRecognizesLegacyStubsAndIgnoresBrokenFiles(t *testin
 		t.Fatalf("expected only the new gap, got:\n%s", content)
 	}
 }
+
+// Gemini review: the search for a newer enclosing report starts from the
+// directory that owns the tombstone, not from the --dir below it.
+func TestReviewV099ExplainTombstoneFallbackFromNestedDir(t *testing.T) {
+	t.Setenv("TMT_CACHE_DIR", t.TempDir())
+	root := t.TempDir()
+	writeV094File(t, root, "go.work", "go 1.26.0\n\nuse ./mod\n")
+	mod := filepath.Join(root, "mod")
+	pkg := filepath.Join(mod, "pkg")
+	if err := os.MkdirAll(pkg, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeV094File(t, mod, "go.mod", "module example.org/mod\n\ngo 1.26.0\n")
+	if err := invalidateLastReportCache(mod, "analyze did not finish with a report"); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	code := ExecuteWithStdin(context.Background(), []string{"explain", "id-explain-111", "--dir", pkg}, nil, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "left no report") {
+		t.Fatalf("expected the module's tombstone, code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	tombPath, _ := cachedReportPath(mod)
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(tombPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLastReportCache(root, mustUnmarshalReport(t, reviewV099ExplainReport("fresh.go"))); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "id-explain-111", "--dir", pkg}, nil, &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "fresh.go:10:5") {
+		t.Fatalf("expected the workspace's newer report, code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}

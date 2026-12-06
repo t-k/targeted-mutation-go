@@ -171,6 +171,9 @@ type session struct {
 	// test process, so child binaries the tests build with go build see the
 	// mutation too. Set only for source runs of subprocess-tested packages.
 	propagateOverlay bool
+	// currentBase is the passing baseline of the current tests, kept so
+	// paths outside Run's main loop can confirm a survivor with a source run.
+	currentBase *commandResult
 	// sourceCandidates counts source candidates per package before the
 	// --shard partition (after --exclude-rule), so package-level "untested"
 	// findings are computed identically in every shard and emitted once.
@@ -647,6 +650,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		return report, fmt.Errorf("%s", msg)
 	}
+	s.currentBase = &base
 	if slices.Contains(cfg.TestPatterns, "importers") && cfg.Warn != nil && len(base.pkgElapsed) > 0 {
 		s.warnImportersCost(base.pkgElapsed)
 	}

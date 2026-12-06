@@ -151,7 +151,17 @@ func cleanupProcessGroupBeforeReap(pid int, grace time.Duration, outcome *killGr
 		deadline := time.Now().Add(grace)
 		for time.Now().Before(deadline) {
 			stillHasOther, ok := processGroupMembers(pid)
-			if ok && !stillHasOther {
+			if !ok {
+				// Enumeration stopped working mid-wait: waiting cannot
+				// produce an answer, so kill now and report it separately
+				// from grace expiry.
+				if outcome != nil {
+					outcome.graceUnknown = true
+				}
+				_ = killProcessGroup(pid, syscall.SIGKILL)
+				return
+			}
+			if !stillHasOther {
 				if outcome != nil {
 					outcome.graceExited = true
 				}

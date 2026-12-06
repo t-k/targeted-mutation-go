@@ -247,3 +247,32 @@ func TestReviewV099SourcePrefixedPartialOutputBeforeKill(t *testing.T) {
 		t.Fatal("pending signal report must be resolved at the end of the output")
 	}
 }
+
+// Gemini review: a t.Log line ending in "signal: killed" is an external-kill
+// candidate only while nothing else happens in the package afterwards.
+func TestReviewV099PendingSignalCandidateResolution(t *testing.T) {
+	const logLine = `{"Action":"output","Package":"example.org/p","Test":"TestA","Output":"    a_test.go:9: exec: child: signal: killed\n"}` + "\n"
+	cases := []struct {
+		name, tail string
+		want       bool
+	}{
+		{"cut_off_after_candidate", "", true},
+		{"package_fails_right_after", `{"Action":"fail","Package":"example.org/p"}` + "\n", true},
+		{"other_test_event_follows", `{"Action":"output","Package":"example.org/p","Test":"TestB","Output":"exit status 1\n"}` + "\n" + `{"Action":"fail","Package":"example.org/p"}` + "\n", false},
+		{"same_test_event_follows", `{"Action":"fail","Package":"example.org/p","Test":"TestA"}` + "\n" + `{"Action":"fail","Package":"example.org/p"}` + "\n", false},
+		{"package_passes", `{"Action":"pass","Package":"example.org/p"}` + "\n", false},
+		{"package_skipped", `{"Action":"skip","Package":"example.org/p"}` + "\n", false},
+		{"other_package_event_does_not_clear", `{"Action":"run","Package":"example.org/q","Test":"TestQ"}` + "\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out commandOutput
+			_, _ = out.Write([]byte(`{"Action":"run","Package":"example.org/p","Test":"TestA"}` + "\n" + `{"Action":"run","Package":"example.org/p","Test":"TestB"}` + "\n" + logLine + tc.tail))
+			out.finish()
+			out.resolvePendingSignals()
+			if out.signalKilled != tc.want {
+				t.Fatalf("signalKilled = %t, want %t", out.signalKilled, tc.want)
+			}
+		})
+	}
+}

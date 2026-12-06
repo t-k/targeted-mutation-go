@@ -94,9 +94,12 @@ func topLevelFunc(file *ast.File, name string) *ast.FuncDecl {
 	return nil
 }
 
-// witnessPackageFiles parses the other non-test files of the edited file's
-// package. Build constraints are ignored on purpose: every variant of a helper
-// must be pure. A file that cannot be read or parsed makes the package
+// witnessPackageFiles parses the other files of the edited file's package,
+// including its internal test files: the witness runs as an internal test, so
+// a name redeclared there (min, len, a helper) is the one production code
+// resolves to. Build constraints are ignored on purpose: every variant of a
+// helper must be pure. Files the go tool ignores (leading "_" or ".") are
+// skipped. A file that cannot be read or parsed makes the package
 // unanalyzable, reported as ok=false via a nil entry.
 func witnessPackageFiles(editedFile, pkgName string) []*ast.File {
 	dir := filepath.Dir(editedFile)
@@ -107,7 +110,7 @@ func witnessPackageFiles(editedFile, pkgName string) []*ast.File {
 	var files []*ast.File
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || name == filepath.Base(editedFile) {
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || name == filepath.Base(editedFile) {
 			continue
 		}
 		tree, err := parser.ParseFile(token.NewFileSet(), filepath.Join(dir, name), nil, 0)
@@ -372,6 +375,11 @@ func importPathFor(file *ast.File, name string) string {
 // pureWitnessPackageFunc allowlists standard-library functions that neither
 // touch the environment nor mutate their arguments' referents.
 func pureWitnessPackageFunc(path, name string) bool {
+	// strconv.AppendInt, utf8.AppendRune, utf8.EncodeRune and friends write
+	// into the slice they are given, which may be shared.
+	if strings.HasPrefix(name, "Append") || strings.HasPrefix(name, "Encode") {
+		return false
+	}
 	switch path {
 	case "math", "math/bits", "math/cmplx", "strings", "strconv", "unicode", "unicode/utf8", "unicode/utf16", "cmp", "path":
 		return true

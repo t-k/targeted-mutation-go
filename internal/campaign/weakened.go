@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -213,6 +217,90 @@ func isIncompatibleLoadError(err error) bool {
 	return errors.As(err, &resErr)
 }
 
+// confirmPreviousSubprocessKill re-checks a mutant the previous tests did not
+// kill in the instrumented binary. A previous test that kills it only through
+// a child it builds never saw the probe mutation, so the real edit decides.
+// The probe result is kept unless the source run kills the mutant or cannot
+// be resolved.
+func (s *session) confirmPreviousSubprocessKill(ctx context.Context, job probeJob, res jobResult, base commandResult) jobResult {
+	if res.err != nil || !s.siteSubprocessTested(job.site) {
+		return res
+	}
+	probe := sourceResult{jobResult: res}
+	switch res.finding.Status {
+	case "":
+		// No previous test binary observed a distinguishing input.
+		probe.finding = job.finding
+		probe.finding.Status = "input-gap"
+	case "input-gap", "assertion-gap":
+	default:
+		return res
+	}
+	checked := s.confirmSubprocessSurvivor(ctx, job, probe, base)
+	if checked.err != nil {
+		res.err = checked.err
+		return res
+	}
+	switch checked.finding.Status {
+	case "input-gap", "assertion-gap", "source-survivor":
+		res.runs += checked.replays
+		return res
+	}
+	out := checked.jobResult
+	out.runs = res.runs + checked.replays
+	return out
+}
+
+// withPreviousSubprocessPackages extends the subprocess-tested packages with
+// those whose previous tests (the base revision's test files in files) spawn
+// subprocesses, so a child-binary test deleted by the change is still replayed
+// with the edit exported to its build. A previous subprocess test in a
+// directory that is not a target package may test any target, so it marks
+// them all.
+func (s *session) withPreviousSubprocessPackages(files []target.Replacement) map[string]bool {
+	result := maps.Clone(s.subprocessTestedPkgs)
+	if result == nil {
+		result = make(map[string]bool)
+	}
+	byDir := make(map[string][]*ast.File)
+	fset := token.NewFileSet()
+	for _, f := range files {
+		if f.Data == nil || !strings.HasSuffix(f.Path, "_test.go") {
+			continue
+		}
+		tree, err := parser.ParseFile(fset, f.Path, f.Data, parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+		dir := filepath.Dir(f.Path)
+		byDir[dir] = append(byDir[dir], tree)
+	}
+	for dir, trees := range byDir {
+		var owners []target.Package
+		for _, pkg := range s.packages {
+			if pkg.Path != "" && pkg.Dir == dir {
+				owners = append(owners, pkg)
+			}
+		}
+		isMain := slices.ContainsFunc(owners, func(pkg target.Package) bool { return pkg.Name == "main" })
+		execImport := slices.ContainsFunc(trees, func(tree *ast.File) bool {
+			return slices.ContainsFunc(tree.Imports, func(spec *ast.ImportSpec) bool { return spec.Path.Value == `"os/exec"` })
+		})
+		if !slices.ContainsFunc(trees, func(tree *ast.File) bool { return fileHasSubprocessTest(tree, isMain, execImport) }) {
+			continue
+		}
+		if len(owners) == 0 {
+			owners = s.packages
+		}
+		for _, pkg := range owners {
+			if pkg.Path != "" {
+				result[pkg.Path] = true
+			}
+		}
+	}
+	return result
+}
+
 func (s *session) precheckPreviousTests(ctx context.Context, report *Report, files []target.Replacement, cachedPriorPkgs []target.Package, hasProdChanges bool) (*precheckedPrevious, bool, error) {
 	dir, err := os.MkdirTemp(s.scratch, "previous-tests-")
 	if err != nil {
@@ -226,6 +314,7 @@ func (s *session) precheckPreviousTests(ctx context.Context, report *Report, fil
 	}()
 	prior := *s
 	prior.scratch, prior.consumers, prior.testOverlays, prior.journal, prior.coverage, prior.testPkgsForTarget, prior.virtualDirs = dir, nil, files, nil, coverageIndex{}, nil, nil
+	prior.subprocessTestedPkgs = s.withPreviousSubprocessPackages(files)
 	baselineOverlay, err := makeOverlay(dir, files)
 	if err != nil {
 		return nil, false, err
@@ -500,6 +589,9 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 				}
 			}
 			res = prior.replay(ctx, job)
+			// A previous test that only kills the mutant through a child it
+			// builds never saw the probe mutation; ask the real edit.
+			res = prior.confirmPreviousSubprocessKill(ctx, job, res, base)
 		}
 		cmpProgress.record(res.finding.Status)
 		return evalAttempt{res: res, started: true}
@@ -945,7 +1037,11 @@ func (s *session) previousCandidates(ctx context.Context, report *Report, allObs
 			job := deferred[i]
 			res := s.cachedEdit(job.finding, job.site, job.consumers, func() sourceResult {
 				r := s.replay(ctx, job)
-				return sourceResult{jobResult: r, replays: r.runs}
+				res := sourceResult{jobResult: r, replays: r.runs}
+				if s.currentBase != nil {
+					res = s.confirmSubprocessSurvivor(ctx, job, res, *s.currentBase)
+				}
+				return res
 			})
 			return deferredAttempt{src: res, started: true}
 		})

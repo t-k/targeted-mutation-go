@@ -150,8 +150,12 @@ func TestReviewV099OpenOrResetPaths(t *testing.T) {
 		if err := j.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Open[string](path, "new"); err != nil {
+		reopened, err := Open[string](path, "new")
+		if err != nil {
 			t.Fatalf("reset journal must reopen with the new fingerprint: %v", err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
 		}
 	})
 	t.Run("torn-tail-and-mismatch-resets", func(t *testing.T) {
@@ -204,5 +208,41 @@ func TestReviewV099TornTailAfterCommitIsNotComplete(t *testing.T) {
 		if status.Committed || !status.TornTail {
 			t.Fatalf("tail %q: status %+v", tail, status)
 		}
+	}
+}
+
+// Gemini review: a final publish interrupted after its report records but
+// before its generation marker leaves a file that ends in a complete line.
+func TestReviewV099InterruptedFinalPublishIsNotComplete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cp.jsonl")
+	j, err := Open[string](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Put("a", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.MarkGenerationWithMeta(map[string]string{"complete": "true"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, status, err := ReadLatestWithStatus[string](path); err != nil || !status.Committed {
+		t.Fatalf("committed journal: %+v, %v", status, err)
+	}
+	appendRaw(t, path, `{"kind":"report","key":"r","result":"x","gen":2}`+"\n")
+	out, _, status, err := ReadLatestWithStatus[string](path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Committed || status.TornTail {
+		t.Fatalf("interrupted publish: status %+v out %v", status, out)
+	}
+	// Once the marker arrives the publish is complete.
+	appendRaw(t, path, `{"kind":"gen","gen":2,"meta":{"complete":"true"}}`+"\n")
+	out, _, status, err = ReadLatestWithStatus[string](path)
+	if err != nil || !status.Committed || len(out) != 1 || out[0] != "x" {
+		t.Fatalf("completed publish: status %+v out %v err %v", status, out, err)
 	}
 }

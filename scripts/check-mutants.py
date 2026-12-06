@@ -59,8 +59,8 @@ mutants = {
     ),
     "checkpoint persists only verdicts": (
         "internal/campaign/resume.go", "./internal/campaign", "^TestCachedEditPersistsOnlyCheckpointVerdicts$",
-        "if result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled",
-        'if result.err == nil && result.finding.Status != "" && !result.signalKilled',
+        "return result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled",
+        'return result.err == nil && result.finding.Status != "" && !result.signalKilled',
     ),
     "partial report keeps cancelled sources unevaluated": (
         "internal/campaign/campaign.go", "./internal/campaign", "^TestDogfoodV07InterruptedPartialReportAndCheckpointReportOnly$",

@@ -420,7 +420,7 @@ func TestBelow(t *testing.T) {
 }
 
 func TestBoundaryViaBinary(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "app")
+	bin := filepath.Join(t.TempDir(), "app.exe")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
@@ -630,7 +630,7 @@ func writeChildBinaryFixture(t *testing.T, prod, inProcess, childArg, childWant 
 	} else {
 		check = "\t_ = strings.TrimSpace(string(out))\n"
 	}
-	fixture(t, dir, "main_test.go", "package main\n\nimport (\n\t\"os/exec\"\n\t\"path/filepath\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestInProcess(t *testing.T) {\n"+inProcess+"\n}\n\nfunc TestViaBinary(t *testing.T) {\n\tbin := filepath.Join(t.TempDir(), \"app\")\n\tif out, err := exec.Command(\"go\", \"build\", \"-o\", bin, \".\").CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"build: %v\\n%s\", err, out)\n\t}\n\tout, err := exec.Command(bin, \""+childArg+"\").Output()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n"+check+"}\n")
+	fixture(t, dir, "main_test.go", "package main\n\nimport (\n\t\"os/exec\"\n\t\"path/filepath\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestInProcess(t *testing.T) {\n"+inProcess+"\n}\n\nfunc TestViaBinary(t *testing.T) {\n\tbin := filepath.Join(t.TempDir(), \"app.exe\")\n\tif out, err := exec.Command(\"go\", \"build\", \"-o\", bin, \".\").CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"build: %v\\n%s\", err, out)\n\t}\n\tout, err := exec.Command(bin, \""+childArg+"\").Output()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n"+check+"}\n")
 	return dir
 }
 
@@ -747,4 +747,29 @@ func TestReviewV099UntestedFindingOnceWithoutAnyTests(t *testing.T) {
 			t.Fatalf("%d shards: untested finding emitted %d times, want 1", shards, total)
 		}
 	}
+}
+
+// Gemini review: deleting the only test that kills a boundary mutant through
+// a child binary must be reported as a weakened test. The previous test never
+// sees the probe mutation, so the comparison has to use the real edit and
+// export it to the previous test's go build.
+func TestReviewV099WeakenedTestThroughDeletedChildBinaryTest(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a child binary")
+	}
+	dir := writeChildBinaryFixture(t, "func F(x int) bool { return x >= 10 }",
+		"\tif F(5) {\n\t\tt.Fatal(\"5 allowed\")\n\t}", "10", "true")
+	commitPRBase(t, dir)
+	fixture(t, dir, "main_test.go", "package main\n\nimport \"testing\"\n\nfunc TestInProcess(t *testing.T) {\n\tif F(5) {\n\t\tt.Fatal(\"5 allowed\")\n\t}\n}\n")
+	var warn bytes.Buffer
+	report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"."}, Jobs: 1, Since: "HEAD", Warn: &warn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range report.Findings {
+		if f.Status == "weakened-test" && f.Expression == "x >= 10" {
+			return
+		}
+	}
+	t.Fatalf("expected a weakened-test finding for x >= 10:\n%+v\n%s", report.Findings, warn.String())
 }

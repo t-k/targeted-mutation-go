@@ -508,9 +508,10 @@ type commandOutput struct {
 	maxTestElapsed   time.Duration
 	hasTestElapsed   bool
 	// pendingSignals holds tests whose last output looked like a t.Log header
-	// ending with a signal report. A later event for the same test means it
-	// was a real log line; otherwise it was output cut off by an external
-	// kill, resolved when the package result arrives or the output ends.
+	// ending with a signal report. A later test event of the same package,
+	// or the package passing, means it was a real log line; otherwise it was
+	// output cut off by an external kill, resolved when the package fails or
+	// the output ends.
 	pendingSignals map[string]bool
 }
 
@@ -521,6 +522,14 @@ func (o *commandOutput) resolvePendingSignalsFor(pkg string) {
 		keyPkg, _, _ := strings.Cut(key, "\x00")
 		if pkg == "*" || keyPkg == pkg {
 			o.signalKilled = true
+			delete(o.pendingSignals, key)
+		}
+	}
+}
+
+func (o *commandOutput) dropPendingSignalsFor(pkg string) {
+	for key := range o.pendingSignals {
+		if keyPkg, _, _ := strings.Cut(key, "\x00"); keyPkg == pkg {
 			delete(o.pendingSignals, key)
 		}
 	}
@@ -786,10 +795,18 @@ func (o *commandOutput) finish() {
 		}
 	}
 	if event.Test != "" && len(o.pendingSignals) != 0 {
-		delete(o.pendingSignals, event.Package+"\x00"+event.Test)
+		// go test prints its signal report only after the test binary has
+		// died, so any later event from any test of the package proves the
+		// earlier line was ordinary log output.
+		o.dropPendingSignalsFor(event.Package)
 	}
 	if event.Test == "" && (event.Action == "pass" || event.Action == "skip" || event.Action == "fail") {
-		o.resolvePendingSignalsFor(event.Package)
+		if event.Action == "fail" {
+			o.resolvePendingSignalsFor(event.Package)
+		} else {
+			// A package that passed or was skipped was not killed.
+			o.dropPendingSignalsFor(event.Package)
+		}
 		if o.packages == nil {
 			o.packages = make(map[string]string)
 		}

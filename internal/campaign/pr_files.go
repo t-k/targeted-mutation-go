@@ -177,11 +177,11 @@ func testdataOwnerDir(root, path string) (string, bool) {
 // stays inside destDir; entries that cannot be restored faithfully are
 // returned as notes so a later failure can explain itself.
 func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, destDir string) (bool, []string, error) {
-	root, commit, err := gitBase(ctx, repoDir, revision)
+	gitRoot, commit, err := gitBase(ctx, repoDir, revision)
 	if err != nil {
 		return false, nil, err
 	}
-	relPkg, err := filepath.Rel(root, pkgDir)
+	relPkg, err := filepath.Rel(gitRoot, pkgDir)
 	if err != nil || !filepath.IsLocal(relPkg) && relPkg != "." {
 		return false, nil, nil
 	}
@@ -189,7 +189,7 @@ func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, des
 	if relPkg != "." {
 		relTestdata = filepath.ToSlash(filepath.Join(relPkg, "testdata"))
 	}
-	tree, err := git(ctx, root, "ls-tree", "-r", "-z", "--full-tree", commit, "--", relTestdata)
+	tree, err := git(ctx, gitRoot, "ls-tree", "-r", "-z", "--full-tree", commit, "--", relTestdata)
 	if err != nil {
 		return false, nil, err
 	}
@@ -197,6 +197,22 @@ func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, des
 		return false, nil, nil
 	}
 	prefix := relTestdata + "/"
+	// Every write goes through an os.Root on destDir/testdata, which refuses
+	// to follow a link out of that directory. Regular files are written
+	// first and symlinks last, so a file path can never pass through a link
+	// restored from the same tree (for example "Sub" -> "../real" next to
+	// "sub/victim.txt" on a case-insensitive file system).
+	testdataDir := filepath.Join(destDir, "testdata")
+	if err := os.Mkdir(testdataDir, 0700); err != nil {
+		return false, nil, err
+	}
+	root, err2 := os.OpenRoot(testdataDir)
+	if err2 != nil {
+		return false, nil, err2
+	}
+	defer root.Close()
+	type link struct{ name, subPath, object string }
+	var links []link
 	restored := false
 	var notes []string
 	for entry := range strings.SplitSeq(strings.TrimSuffix(string(tree), "\x00"), "\x00") {
@@ -220,33 +236,16 @@ func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, des
 			notes = append(notes, fmt.Sprintf("%s: unsafe path, not restored", name))
 			continue
 		}
-		targetPath := filepath.Join(destDir, "testdata", subPath)
 		mode := fields[0]
 		if !regularGitFile(mode) && mode != "120000" {
 			notes = append(notes, fmt.Sprintf("%s: Git mode %s (submodule or special entry), not restored", name, mode))
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
-			return false, notes, err
-		}
 		if mode == "120000" {
-			link, err := git(ctx, root, "cat-file", "blob", fields[2])
-			if err != nil {
-				return false, notes, err
-			}
-			linkTarget := string(link)
-			if !symlinkStaysInside(destDir, targetPath, linkTarget) {
-				notes = append(notes, fmt.Sprintf("%s: symlink to %q leaves the package directory, not restored", name, linkTarget))
-				continue
-			}
-			if err := os.Symlink(filepath.FromSlash(linkTarget), targetPath); err != nil {
-				notes = append(notes, fmt.Sprintf("%s: cannot create symlink: %v", name, err))
-				continue
-			}
-			restored = true
+			links = append(links, link{name: name, subPath: subPath, object: fields[2]})
 			continue
 		}
-		data, err := catFileFiltered(ctx, root, commit, name)
+		data, err := catFileFiltered(ctx, gitRoot, commit, name)
 		if err != nil {
 			if ctx.Err() != nil {
 				return false, notes, ctx.Err()
@@ -261,8 +260,34 @@ func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, des
 		if mode == "100755" {
 			perm = 0700
 		}
-		if err := os.WriteFile(targetPath, data, perm); err != nil {
+		if err := root.MkdirAll(filepath.Dir(subPath), 0700); err != nil {
+			notes = append(notes, fmt.Sprintf("%s: cannot create directory, not restored: %v", name, err))
+			continue
+		}
+		if err := root.WriteFile(subPath, data, perm); err != nil {
+			notes = append(notes, fmt.Sprintf("%s: cannot write, not restored: %v", name, err))
+			continue
+		}
+		restored = true
+	}
+	for _, l := range links {
+		target, err := git(ctx, gitRoot, "cat-file", "blob", l.object)
+		if err != nil {
 			return false, notes, err
+		}
+		linkTarget := string(target)
+		if !symlinkStaysInside(destDir, filepath.Join(testdataDir, l.subPath), linkTarget) {
+			notes = append(notes, fmt.Sprintf("%s: symlink to %q leaves the package directory, not restored", l.name, linkTarget))
+			continue
+		}
+		if err := root.MkdirAll(filepath.Dir(l.subPath), 0700); err != nil {
+			notes = append(notes, fmt.Sprintf("%s: cannot create directory, not restored: %v", l.name, err))
+			continue
+		}
+		// Never replaces an existing entry, including a case-folded twin.
+		if err := root.Symlink(filepath.FromSlash(linkTarget), l.subPath); err != nil {
+			notes = append(notes, fmt.Sprintf("%s: cannot create symlink: %v", l.name, err))
+			continue
 		}
 		restored = true
 	}
@@ -315,7 +340,10 @@ func mirrorPackageDir(src, dest string) ([]string, error) {
 	}
 	var notes []string
 	for _, entry := range entries {
-		if entry.Name() == "testdata" {
+		// Case-insensitive file systems (default APFS, NTFS) resolve
+		// "Testdata" and "testdata" to the same entry: a mirrored link under
+		// either spelling would make the restore write into the real tree.
+		if strings.EqualFold(entry.Name(), "testdata") {
 			continue
 		}
 		from, to := filepath.Join(src, entry.Name()), filepath.Join(dest, entry.Name())
