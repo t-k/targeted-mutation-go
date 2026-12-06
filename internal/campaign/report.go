@@ -126,6 +126,12 @@ func (r *Report) Reconcile() {
 	}
 }
 
+// IsGapStatus reports whether a finding status is a confirmed testing gap
+// (counted in Survived, gated by exit code 2 and recorded by --write-baseline).
+func IsGapStatus(status string) bool {
+	return isGapStatus(status)
+}
+
 func isGapStatus(status string) bool {
 	switch status {
 	case "input-gap", "assertion-gap", "source-survivor", "untested-change", "weakened-test":

@@ -340,7 +340,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -499,5 +498,18 @@ func TestReviewV099SinceOnlyPathSharesFinish(t *testing.T) {
 	}
 	if !report.EvaluatedFiles["rules.go"] {
 		t.Fatalf("since-only path did not record evaluated files: %v", report.EvaluatedFiles)
+	}
+}
+
+func TestReviewV099GapStatusSingleSource(t *testing.T) {
+	for _, status := range []string{"input-gap", "assertion-gap", "source-survivor", "untested-change", "weakened-test"} {
+		if !IsGapStatus(status) {
+			t.Errorf("%s must be a gap", status)
+		}
+	}
+	for _, status := range []string{"killed", "non-viable", "timeout", "error", "unstable", "untested", "unreached", "not-evaluated", "cancelled", "audit-disagreement", ""} {
+		if IsGapStatus(status) {
+			t.Errorf("%s must not be a gap", status)
+		}
 	}
 }

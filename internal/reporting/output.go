@@ -49,10 +49,8 @@ func findingID(f campaign.Finding, id func(campaign.Finding) string) string {
 }
 
 // IsGap reports whether a finding represents a confirmed testing deficiency.
+// The set is owned by the campaign package so exit codes, baselines and the
+// report summary can never disagree about what counts as a gap.
 func IsGap(status string) bool {
-	switch status {
-	case "input-gap", "assertion-gap", "source-survivor", "untested-change", "weakened-test":
-		return true
-	}
-	return false
+	return campaign.IsGapStatus(status)
 }

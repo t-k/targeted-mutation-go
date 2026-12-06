@@ -692,7 +692,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			prechecked, skippedIncompatible, err = s.precheckPreviousTests(ctx, &report, previous, priorOverlayPkgs, hasProdChanges)
 			if err != nil {
 				if ctx.Err() != nil {
-					s.finalizePartialReportWithScope(&report, nil, nil, nil, nil, nil, nil, true, true)
+					s.finalizePartial(&report, partialState{sourcesPending: true, beforePlan: true})
 					return report, nil
 				}
 				return report, err
@@ -772,7 +772,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				}
 				if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, nil, true, prechecked, hasProdChanges); err != nil {
 					if ctx.Err() != nil {
-						s.finalizePartialReportWithScope(&report, reached, nil, nil, nil, nil, nil, false, false)
+						s.finalizePartial(&report, partialState{reached: reached})
 						return report, nil
 					}
 					return report, err
@@ -919,7 +919,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	})
 	probeProgress.stop()
 	if ctx.Err() != nil {
-		s.finalizePartialReportWithScope(&report, reached, allObserved, probeJobs, results, nil, nil, true, false)
+		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, probeJobs: probeJobs, probeResults: results, sourcesPending: true})
 		return report, nil
 	}
 	probeRechecks := 0
@@ -934,7 +934,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	for i := range results {
 		if ctx.Err() != nil {
 			probeRecheckProgress.stop()
-			s.finalizePartialReportWithScope(&report, reached, allObserved, probeJobs[i:], results[i:], nil, nil, true, false)
+			s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, probeJobs: probeJobs[i:], probeResults: results[i:], sourcesPending: true})
 			return report, nil
 		}
 		item := &results[i]
@@ -951,7 +951,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				item.replays += rechecked.runs
 				if ctx.Err() != nil {
 					probeRecheckProgress.stop()
-					s.finalizePartialReportWithScope(&report, reached, allObserved, probeJobs[i:], results[i:], nil, nil, true, false)
+					s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, probeJobs: probeJobs[i:], probeResults: results[i:], sourcesPending: true})
 					return report, nil
 				}
 				if rechecked.err != nil {
@@ -960,7 +960,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				}
 				item.jobResult = rechecked
 			}
-			if item.finding.Status == "timeout" && item.activatedChanged && item.deadlineExceeded {
+			if probeTimeoutIsKill(item.jobResult) {
 				item.finding.Status, item.finding.Detail = "killed", "killed by timeout"
 				item.timedOutKilled = true
 			}
@@ -1011,7 +1011,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	})
 	sourceProgress.stop()
 	if ctx.Err() != nil {
-		s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, s.sources, sourceResults, false, false)
+		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, sourceJobs: s.sources, sourceResults: sourceResults})
 		return report, nil
 	}
 	sourceRechecks := 0
@@ -1026,7 +1026,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	for i := range sourceResults {
 		if ctx.Err() != nil {
 			sourceRecheckProgress.stop()
-			s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, s.sources[i:], sourceResults[i:], false, false)
+			s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, sourceJobs: s.sources[i:], sourceResults: sourceResults[i:]})
 			return report, nil
 		}
 		item := &sourceResults[i]
@@ -1044,7 +1044,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					rechecked := serialSession.runSourceComparison(ctx, job, reached[job.edit.Site.ID], base)
 					if ctx.Err() != nil {
 						sourceRecheckProgress.stop()
-						s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, s.sources[i:], sourceResults[i:], false, false)
+						s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, sourceJobs: s.sources[i:], sourceResults: sourceResults[i:]})
 						return report, nil
 					}
 					if rechecked.err != nil {
@@ -1061,7 +1061,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					rechecked := serialSession.runSource(ctx, job, base)
 					if ctx.Err() != nil {
 						sourceRecheckProgress.stop()
-						s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, s.sources[i:], sourceResults[i:], false, false)
+						s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, sourceJobs: s.sources[i:], sourceResults: sourceResults[i:]})
 						return report, nil
 					}
 					if rechecked.err != nil {
@@ -1074,7 +1074,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					item.signalKilled = rechecked.signalKilled
 				}
 			}
-			if item.finding.Status == "timeout" && item.deadlineExceeded {
+			if sourceTimeoutIsKill(item.jobResult) {
 				item.finding.Status, item.finding.Detail = "killed", "killed by timeout"
 				item.timedOutKilled = true
 			}
@@ -1109,7 +1109,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		beforeAuditLen := len(report.Findings)
 		if err := s.auditProbes(ctx, &report, probeJobs, results, sourceResults, base); err != nil {
 			if ctx.Err() != nil {
-				s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, nil, nil, false, false)
+				s.finalizePartial(&report, partialState{reached: reached, observed: allObserved})
 				return report, nil
 			}
 			return report, err
@@ -1121,7 +1121,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if len(previous) != 0 {
 		if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, allObserved, false, prechecked, hasProdChanges); err != nil {
 			if ctx.Err() != nil {
-				s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, nil, nil, false, false)
+				s.finalizePartial(&report, partialState{reached: reached, observed: allObserved})
 				return report, nil
 			}
 			return report, err
@@ -1139,7 +1139,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		return report, err
 	}
 	if ctx.Err() != nil {
-		s.finalizePartialReportWithScope(&report, reached, allObserved, nil, nil, nil, nil, false, false)
+		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved})
 		return report, nil
 	}
 	if err := s.finish(&report, finishOptions{publishFinal: hadPrevious, warnUnmatchedIgnores: true}); err != nil {
@@ -1194,10 +1194,28 @@ func loadIgnoreDirectivesForFindings(dir string, findings []Finding) map[string]
 }
 
 func (s *session) finalizePartialReport(report *Report, probeJobs []probeJob, probeResults []sourceResult, sourceResults []sourceResult, sourcesPending bool) {
-	s.finalizePartialReportWithScope(report, nil, nil, probeJobs, probeResults, s.sources, sourceResults, sourcesPending, false)
+	s.finalizePartial(report, partialState{probeJobs: probeJobs, probeResults: probeResults, sourceJobs: s.sources, sourceResults: sourceResults, sourcesPending: sourcesPending})
 }
 
-func (s *session) finalizePartialReportWithScope(report *Report, reached [][]*consumer, allObserved []Finding, probeJobs []probeJob, probeResults []sourceResult, sourceJobs []sourceJob, sourceResults []sourceResult, sourcesPending, beforePlan bool) {
+// partialState describes how far an interrupted campaign got, so the partial
+// report can count completed verdicts and the candidates left unevaluated.
+type partialState struct {
+	reached       [][]*consumer
+	observed      []Finding
+	probeJobs     []probeJob
+	probeResults  []sourceResult
+	sourceJobs    []sourceJob
+	sourceResults []sourceResult
+	// sourcesPending is true when source jobs were never dispatched, so all of
+	// s.sources count as unevaluated.
+	sourcesPending bool
+	// beforePlan is true when the campaign stopped before plan() ran.
+	beforePlan bool
+}
+
+func (s *session) finalizePartial(report *Report, st partialState) {
+	reached, allObserved, probeJobs, probeResults := st.reached, st.observed, st.probeJobs, st.probeResults
+	sourceJobs, sourceResults, sourcesPending, beforePlan := st.sourceJobs, st.sourceResults, st.sourcesPending, st.beforePlan
 	if s.weakenedActive && report.WeakenedChecks == nil {
 		s.finalizeWeakenedMidDispatch(report, reached, allObserved, probeJobs, probeResults, sourceJobs, sourceResults, sourcesPending, beforePlan)
 		return
@@ -1393,6 +1411,22 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 	s.warnKilledIgnored()
 	slices.SortStableFunc(report.Findings, compareFindings)
 	report.Reconcile()
+}
+
+// probeTimeoutIsKill decides whether a serial probe replay that still timed
+// out counts as killed. A probe replay runs the instrumented binary with the
+// mutation switched on at runtime, so the timeout is attributable to the
+// mutant only if the activated value actually changed (activatedChanged);
+// otherwise the slowdown came from elsewhere and the verdict stays timeout.
+func probeTimeoutIsKill(r jobResult) bool {
+	return r.finding.Status == "timeout" && r.activatedChanged && r.deadlineExceeded
+}
+
+// sourceTimeoutIsKill decides the same for a serial source replay. The source
+// edit is compiled into the binary and is the only difference from the passing
+// baseline, so exceeding the deadline is attributed to the mutant.
+func sourceTimeoutIsKill(r jobResult) bool {
+	return r.finding.Status == "timeout" && r.deadlineExceeded
 }
 
 type finishOptions struct {
