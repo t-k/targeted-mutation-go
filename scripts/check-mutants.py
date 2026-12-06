@@ -44,12 +44,36 @@ mutants = {
         "return (x & ^(lowMask | bit)) | (^forbidden & lowMask)", "return x & ^(lowMask | bit)",
     ),
     "checkpoint latest generation must be committed": (
-        "internal/checkpoint/journal.go", "./internal/checkpoint", "^TestGenerationReadLatest$",
+        "internal/checkpoint/journal.go", "./internal/checkpoint", "^TestReadLatestIgnoresReportsOfUncommittedGeneration$",
         "if latestOnly && committedGen[maxGen] {", "if latestOnly {",
     ),
     "checkpoint latest generation filter": (
         "internal/checkpoint/journal.go", "./internal/checkpoint", "^TestGenerationReadLatest$",
         "if latestOnly && latestGen[key] != maxGen {", "if false {",
+    ),
+    "cancelled results are not checkpoint verdicts": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestCachedEditPersistsOnlyCheckpointVerdicts$",
+        'case "killed", "non-viable", "input-gap", "assertion-gap", "source-survivor", "untested-change":',
+        'case "killed", "non-viable", "input-gap", "assertion-gap", "source-survivor", "untested-change", "cancelled", "error":',
+    ),
+    "checkpoint persists only verdicts": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestCachedEditPersistsOnlyCheckpointVerdicts$",
+        "if result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled",
+        'if result.err == nil && result.finding.Status != "" && !result.signalKilled',
+    ),
+    "partial report keeps cancelled sources unevaluated": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestDogfoodV07InterruptedPartialReportAndCheckpointReportOnly$",
+        '\t\tif item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {\n\t\t\treport.Skipped += item.skipped',
+        '\t\tif item.err == nil && item.finding.Status != "" {\n\t\t\treport.Skipped += item.skipped',
+    ),
+    "interrupted report is never complete": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestFinalizePartialReportWithAllJobsFinishedIsStillIncomplete$",
+        "\treport.Interrupted = true\n\treport.Unevaluated += unevaluated\n\treport.Incomplete += unevaluated\n\tif report.Incomplete == 0 {\n\t\treport.Incomplete = 1\n\t}\n",
+        "\treport.Interrupted = true\n\treport.Unevaluated += unevaluated\n\treport.Incomplete += unevaluated\n",
+    ),
+    "operand drop keeps the last read of a local": (
+        "internal/target/discover.go", "./internal/target", "^TestForcedComparisonProbePICT$",
+        "if usedInExpr[v] >= total {", "if usedInExpr[v] > total {",
     ),
 }
 
