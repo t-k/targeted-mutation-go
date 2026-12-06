@@ -25,12 +25,15 @@ type goEnvironment struct {
 }
 
 type killGraceOutcome struct {
-	mu              sync.Mutex
-	cancelRan       bool
-	cleanupDone     bool
-	graceExited     bool
-	forcedKill      bool
-	graceUnknown    bool
+	mu           sync.Mutex
+	cancelRan    bool
+	cleanupDone  bool
+	graceExited  bool
+	forcedKill   bool
+	graceUnknown bool
+	// platform holds OS-specific tracking state for the running command
+	// (the Job Object on Windows); unused on Unix.
+	platform        any
 	leaderExitTime  time.Time
 	leaderCtxErr    error
 	leaderParentErr error

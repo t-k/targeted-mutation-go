@@ -3,12 +3,15 @@
 package campaign
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 func newShellCommand(ctx context.Context, command string) *exec.Cmd {
@@ -20,6 +23,105 @@ func newShellCommand(ctx context.Context, command string) *exec.Cmd {
 }
 
 const defaultKillGrace = 5 * time.Second
+
+var (
+	modkernel32                  = syscall.NewLazyDLL("kernel32.dll")
+	procCreateJobObjectW         = modkernel32.NewProc("CreateJobObjectW")
+	procSetInformationJobObject  = modkernel32.NewProc("SetInformationJobObject")
+	procAssignProcessToJobObject = modkernel32.NewProc("AssignProcessToJobObject")
+	procTerminateJobObject       = modkernel32.NewProc("TerminateJobObject")
+)
+
+const (
+	windowsProcessSetQuota                 = 0x0100
+	windowsJobObjectExtendedLimitInfoClass = 9
+	windowsJobObjectLimitKillOnJobClose    = 0x00002000
+)
+
+// Mirrors JOBOBJECT_EXTENDED_LIMIT_INFORMATION (and its members); Go's natural
+// alignment matches the Windows ABI on 386, amd64 and arm64.
+type windowsJobBasicLimitInformation struct {
+	PerProcessUserTimeLimit int64
+	PerJobUserTimeLimit     int64
+	LimitFlags              uint32
+	MinimumWorkingSetSize   uintptr
+	MaximumWorkingSetSize   uintptr
+	ActiveProcessLimit      uint32
+	Affinity                uintptr
+	PriorityClass           uint32
+	SchedulingClass         uint32
+}
+
+type windowsIOCounters struct {
+	ReadOperationCount, WriteOperationCount, OtherOperationCount uint64
+	ReadTransferCount, WriteTransferCount, OtherTransferCount    uint64
+}
+
+type windowsJobExtendedLimitInformation struct {
+	BasicLimitInformation windowsJobBasicLimitInformation
+	IoInfo                windowsIOCounters
+	ProcessMemoryLimit    uintptr
+	JobMemoryLimit        uintptr
+	PeakProcessMemoryUsed uintptr
+	PeakJobMemoryUsed     uintptr
+}
+
+// windowsJob tracks a started process and every descendant it creates. The
+// job is created with KILL_ON_JOB_CLOSE, so even if this process dies the
+// kernel terminates the whole tree when the last job handle closes.
+type windowsJob struct {
+	job     syscall.Handle
+	process syscall.Handle
+}
+
+func newWindowsJob(pid int) (*windowsJob, error) {
+	r, _, err := procCreateJobObjectW.Call(0, 0)
+	if r == 0 {
+		return nil, err
+	}
+	job := syscall.Handle(r)
+	var info windowsJobExtendedLimitInformation
+	info.BasicLimitInformation.LimitFlags = windowsJobObjectLimitKillOnJobClose
+	if r, _, err := procSetInformationJobObject.Call(uintptr(job), windowsJobObjectExtendedLimitInfoClass, uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info)); r == 0 {
+		_ = syscall.CloseHandle(job)
+		return nil, err
+	}
+	// The caller has not waited on the child yet, so pid cannot have been reused.
+	process, err := syscall.OpenProcess(windowsProcessSetQuota|syscall.PROCESS_TERMINATE|syscall.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		_ = syscall.CloseHandle(job)
+		return nil, err
+	}
+	if r, _, err := procAssignProcessToJobObject.Call(uintptr(job), uintptr(process)); r == 0 {
+		_ = syscall.CloseHandle(process)
+		_ = syscall.CloseHandle(job)
+		return nil, err
+	}
+	return &windowsJob{job: job, process: process}, nil
+}
+
+func (j *windowsJob) terminate() error {
+	if r, _, err := procTerminateJobObject.Call(uintptr(j.job), 1); r == 0 {
+		return err
+	}
+	return nil
+}
+
+func (j *windowsJob) waitLeader() error {
+	event, err := syscall.WaitForSingleObject(j.process, syscall.INFINITE)
+	if err != nil {
+		return err
+	}
+	if event != syscall.WAIT_OBJECT_0 {
+		return errors.New("unexpected wait result for leader process")
+	}
+	return nil
+}
+
+func (j *windowsJob) close() {
+	_ = syscall.CloseHandle(j.process)
+	_ = syscall.CloseHandle(j.job)
+}
 
 func killWindowsProcessTree(proc *os.Process) error {
 	if proc == nil {
@@ -44,31 +146,87 @@ func configureProcessGrace(cmd *exec.Cmd, grace time.Duration) *killGraceOutcome
 }
 
 func configureProcessGraceWithOutcome(cmd *exec.Cmd, _ time.Duration, outcome *killGraceOutcome) {
+	if outcome == nil {
+		outcome = &killGraceOutcome{}
+	}
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
-		if outcome != nil {
-			outcome.cancelRan = true
+		outcome.mu.Lock()
+		defer outcome.mu.Unlock()
+		if outcome.cleanupDone {
+			return os.ErrProcessDone
+		}
+		outcome.cancelRan = true
+		if job, ok := outcome.platform.(*windowsJob); ok && job != nil {
+			if job.terminate() == nil {
+				return nil
+			}
 		}
 		return killWindowsProcessTree(cmd.Process)
 	}
 }
 
-func runCmdWithCleanup(_ context.Context, _ context.Context, cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) error {
-	err := cmd.Run()
-	cleanupProcessGraceWithOutcome(cmd, grace, outcome)
-	return err
+// runCmdWithCleanup starts cmd inside a Job Object, waits for the leader to
+// exit, terminates any descendants still in the job (before cmd.Wait, so a
+// grandchild holding the output pipe cannot stall Wait until WaitDelay), and
+// then reaps the leader. If the job cannot be set up (e.g. nested-job limits
+// on old Windows), it falls back to the previous behaviour.
+func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) error {
+	if outcome == nil {
+		outcome = &killGraceOutcome{}
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	job, jobErr := newWindowsJob(cmd.Process.Pid)
+	if jobErr != nil {
+		err := cmd.Wait()
+		cleanupProcessGraceWithOutcome(cmd, grace, outcome)
+		return err
+	}
+	defer job.close()
+	outcome.mu.Lock()
+	outcome.platform = job
+	outcome.mu.Unlock()
+	waitErr := job.waitLeader()
+	exitTime := time.Now()
+	var ctxErr, parentErr error
+	if ctx != nil {
+		ctxErr = ctx.Err()
+	}
+	if parentCtx != nil {
+		parentErr = parentCtx.Err()
+	}
+	outcome.mu.Lock()
+	outcome.leaderExitTime = exitTime
+	outcome.leaderCtxErr = ctxErr
+	outcome.leaderParentErr = parentErr
+	if waitErr == nil {
+		_ = job.terminate()
+	}
+	outcome.cleanupDone = true
+	outcome.mu.Unlock()
+	return cmd.Wait()
 }
 
-func outputWithCleanup(_ context.Context, cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) ([]byte, error) {
-	out, err := cmd.Output()
-	cleanupProcessGraceWithOutcome(cmd, grace, outcome)
-	return out, err
+func outputWithCleanup(ctx context.Context, cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := runCmdWithCleanup(ctx, ctx, cmd, grace, outcome)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		exitErr.Stderr = stderr.Bytes()
+	}
+	return stdout.Bytes(), err
 }
 
-func combinedOutputWithCleanup(_ context.Context, cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) ([]byte, error) {
-	out, err := cmd.CombinedOutput()
-	cleanupProcessGraceWithOutcome(cmd, grace, outcome)
-	return out, err
+func combinedOutputWithCleanup(ctx context.Context, cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) ([]byte, error) {
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := runCmdWithCleanup(ctx, ctx, cmd, grace, outcome)
+	return out.Bytes(), err
 }
 
 func cleanupProcess(cmd *exec.Cmd) {
