@@ -228,11 +228,14 @@ func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 // error rather than an empty scope, so a PR gate never passes silently.
 func parseHunks(name string, patch []byte) ([][][]byte, error) {
 	matches := hunkHeader.FindAllSubmatch(patch, -1)
-	if bytes.IndexByte(patch, 0x1b) >= 0 {
-		return nil, fmt.Errorf("cannot parse Git diff for %s: output contains terminal escape sequences", name)
-	}
 	headers := 0
 	for line := range bytes.SplitSeq(patch, []byte{'\n'}) {
+		// Color output starts every line with an escape. Content lines always
+		// start with '+', '-' or ' ', so an ESC byte inside legitimate source
+		// (for example in a raw string) never appears at the start of a line.
+		if len(line) > 0 && line[0] == 0x1b {
+			return nil, fmt.Errorf("cannot parse Git diff for %s: output contains terminal escape sequences", name)
+		}
 		if bytes.HasPrefix(line, []byte("@@")) {
 			headers++
 		}

@@ -16,16 +16,18 @@ import (
 // previousTestFiles overlays the base revision's tests on the current project.
 // Nil data marks a test file that did not exist in that revision.
 func previousTestFiles(ctx context.Context, dir, revision string) ([]target.Replacement, error) {
-	return previousMatchingFiles(ctx, dir, revision, ":(glob)**/*_test.go", prTestPath)
+	return previousMatchingFiles(ctx, dir, revision, ":(glob)**/*_test.go", prTestPath, false)
 }
 
 // previousTestdataFiles returns Git-tracked and untracked testdata/ changes
 // between revision and the working tree.
 func previousTestdataFiles(ctx context.Context, dir, revision string) ([]target.Replacement, error) {
-	return previousMatchingFiles(ctx, dir, revision, ":(glob)**/testdata/**", prTestdataPath)
+	return previousMatchingFiles(ctx, dir, revision, ":(glob)**/testdata/**", prTestdataPath, true)
 }
 
-func previousMatchingFiles(ctx context.Context, dir, revision, pathspec string, validate func(root, name string) (string, error)) ([]target.Replacement, error) {
+// With links set, an entry that is or was a symlink is reported as a change
+// without content, so a symlink-only fixture change still selects its package.
+func previousMatchingFiles(ctx context.Context, dir, revision, pathspec string, validate func(root, name string, link bool) (string, error), links bool) ([]target.Replacement, error) {
 	if revision == "" {
 		return nil, nil
 	}
@@ -53,10 +55,14 @@ func previousMatchingFiles(ctx context.Context, dir, revision, pathspec string, 
 				return nil, fmt.Errorf("malformed Git test diff for %q", name)
 			}
 			oldMode, newMode := strings.TrimPrefix(meta[0], ":"), meta[1]
-			if oldMode != "000000" && !regularGitFile(oldMode) || newMode != "000000" && !regularGitFile(newMode) {
+			link := oldMode == "120000" || newMode == "120000"
+			known := func(mode string) bool {
+				return mode == "000000" || regularGitFile(mode) || links && mode == "120000"
+			}
+			if !known(oldMode) || !known(newMode) {
 				continue
 			}
-			path, err := validate(root, name)
+			path, err := validate(root, name, link)
 			if err != nil {
 				return nil, err
 			}
@@ -64,7 +70,7 @@ func previousMatchingFiles(ctx context.Context, dir, revision, pathspec string, 
 				continue
 			}
 			replacement := target.Replacement{Path: path}
-			if oldMode != "000000" {
+			if regularGitFile(oldMode) && !link {
 				data, err := git(ctx, root, "show", commit+":"+name)
 				if err != nil {
 					return nil, err
@@ -75,7 +81,7 @@ func previousMatchingFiles(ctx context.Context, dir, revision, pathspec string, 
 		}
 	}
 	for name := range strings.SplitSeq(string(untracked), "\x00") {
-		path, err := validate(root, name)
+		path, err := validate(root, name, false)
 		if err != nil {
 			return nil, err
 		}
@@ -95,15 +101,15 @@ func regularGitFile(mode string) bool { return mode == "100644" || mode == "1007
 
 // Neither an overlay key nor one of its parents may follow a symlink. Missing
 // paths are expected when the working tree deleted a file or its directory.
-func prTestPath(root, name string) (string, error) {
+func prTestPath(root, name string, _ bool) (string, error) {
 	name = filepath.FromSlash(name)
 	if !filepath.IsLocal(name) || name != filepath.Clean(name) || !strings.HasSuffix(name, "_test.go") {
 		return "", nil
 	}
-	return prSafePath(root, name)
+	return prSafePath(root, name, false)
 }
 
-func prTestdataPath(root, name string) (string, error) {
+func prTestdataPath(root, name string, link bool) (string, error) {
 	if strings.ContainsRune(name, '\\') {
 		return "", nil
 	}
@@ -114,10 +120,11 @@ func prTestdataPath(root, name string) (string, error) {
 	if _, ok := testdataOwnerDir(root, filepath.Join(root, name)); !ok {
 		return "", nil
 	}
-	return prSafePath(root, name)
+	return prSafePath(root, name, link)
 }
 
-func prSafePath(root, name string) (string, error) {
+// With link set, the final element may itself be a symlink (never a parent).
+func prSafePath(root, name string, link bool) (string, error) {
 	path := root
 	parts := strings.Split(name, string(filepath.Separator))
 	for i, part := range parts {
@@ -130,7 +137,7 @@ func prSafePath(root, name string) (string, error) {
 			return "", fmt.Errorf("inspect test path %q: %w", name, err)
 		}
 		if i == len(parts)-1 {
-			if !info.Mode().IsRegular() {
+			if !info.Mode().IsRegular() && !(link && info.Mode()&os.ModeSymlink != 0) {
 				return "", nil
 			}
 		} else if !info.IsDir() {
@@ -238,7 +245,7 @@ func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, des
 			restored = true
 			continue
 		}
-		data, err := git(ctx, root, "cat-file", "--filters", commit+":"+name)
+		data, err := catFileFiltered(ctx, root, commit, name)
 		if err != nil {
 			if ctx.Err() != nil {
 				return false, notes, ctx.Err()
@@ -261,10 +268,24 @@ func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, des
 	return restored, notes, nil
 }
 
+// catFileFiltered returns the blob as a checkout of commit would write it:
+// filters are chosen by the .gitattributes of commit, not of the working tree
+// (Git 2.40+). Older Git falls back to the working tree's attributes.
+func catFileFiltered(ctx context.Context, root, commit, name string) ([]byte, error) {
+	data, err := git(ctx, root, "--attr-source="+commit, "cat-file", "--filters", commit+":"+name)
+	if err != nil && ctx.Err() == nil && strings.Contains(err.Error(), "attr-source") {
+		return git(ctx, root, "cat-file", "--filters", commit+":"+name)
+	}
+	return data, err
+}
+
 // symlinkStaysInside reports whether a relative symlink at linkPath pointing
-// to target resolves lexically inside root. Absolute targets are rejected.
+// to target resolves lexically inside root. Absolute targets are rejected, and
+// so is any target that is not in clean form: "sibling/../../x" is lexically
+// inside root, but when sibling is a mirrored symlink the kernel resolves ".."
+// from the link's destination and leaves root.
 func symlinkStaysInside(root, linkPath, target string) bool {
-	if target == "" || strings.ContainsRune(target, 0) || strings.ContainsRune(target, '\\') || path.IsAbs(target) || filepath.IsAbs(filepath.FromSlash(target)) || filepath.VolumeName(filepath.FromSlash(target)) != "" {
+	if target == "" || path.Clean(target) != target || strings.ContainsRune(target, 0) || strings.ContainsRune(target, '\\') || path.IsAbs(target) || filepath.IsAbs(filepath.FromSlash(target)) || filepath.VolumeName(filepath.FromSlash(target)) != "" {
 		return false
 	}
 	resolved := filepath.Join(filepath.Dir(linkPath), filepath.FromSlash(target))

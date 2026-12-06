@@ -5,6 +5,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -176,7 +178,8 @@ func detectHalfStepRounding(fset *token.FileSet, file *ast.File, data []byte, f 
 		}
 		// The equivalence only holds for non-negative integers, so the
 		// operand must provably be one; otherwise the gap stays gating.
-		if isHalfStepExpr(call.Args[0]) && halfStepOperandIsNonNegativeInteger(call.Args[0]) {
+		if isHalfStepExpr(call.Args[0]) && halfStepOperandIsNonNegativeInteger(call.Args[0]) &&
+			!packageRedeclaresHalfStepNames(fset.PositionFor(file.Pos(), false).Filename, file) {
 			found = "half-step (* 0.5 or / 2) matches between Round and Ceil for non-negative integers"
 		}
 		return false
@@ -217,6 +220,73 @@ func halfStepOperandIsNonNegativeInteger(expr ast.Expr) bool {
 		return floatOfNonNegativeInteger(bin.X)
 	case token.QUO:
 		return floatOfNonNegativeInteger(bin.X)
+	}
+	return false
+}
+
+// packageRedeclaresHalfStepNames reports whether the predeclared names the
+// half-step proof relies on (float64, len, uint, ...) may mean something else
+// in this file: a package-level declaration in any file of the directory, or a
+// dot import. Per-file object resolution cannot see either. Unreadable or
+// unparsable files count as a redeclaration.
+func packageRedeclaresHalfStepNames(filename string, file *ast.File) bool {
+	names := func(name string) bool {
+		return name == "float64" || name == "float32" || name == "len" || name == "cap" || unsignedTypeName(name)
+	}
+	redeclares := func(tree *ast.File) bool {
+		for _, spec := range tree.Imports {
+			if tree == file && spec.Name != nil && spec.Name.Name == "." {
+				return true
+			}
+		}
+		for _, decl := range tree.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && names(d.Name.Name) {
+					return true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch sp := spec.(type) {
+					case *ast.TypeSpec:
+						if names(sp.Name.Name) {
+							return true
+						}
+					case *ast.ValueSpec:
+						for _, id := range sp.Names {
+							if names(id.Name) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	if redeclares(file) {
+		return true
+	}
+	if filename == "" {
+		return true
+	}
+	dir := filepath.Dir(filename)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return true
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || name == filepath.Base(filename) {
+			continue
+		}
+		tree, err := parser.ParseFile(token.NewFileSet(), filepath.Join(dir, name), nil, parser.SkipObjectResolution)
+		if err != nil {
+			return true
+		}
+		if tree.Name.Name == file.Name.Name && redeclares(tree) {
+			return true
+		}
 	}
 	return false
 }

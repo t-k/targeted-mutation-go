@@ -550,3 +550,212 @@ func TestReviewV099AppendVirtualDirNotes(t *testing.T) {
 		t.Fatalf("unexpected notes rendering: %q", got)
 	}
 }
+
+// Codex round 1 (witness): an allowlisted function that calls back must get a
+// callback whose body can be inspected.
+func TestReviewV099SourceWitnessCallbackMustBeInspectable(t *testing.T) {
+	cases := []struct {
+		name, header, body string
+		others             map[string]string
+		wantOK             bool
+	}{
+		{name: "package_func_variable", header: "import \"strings\"\n", body: `if days > 30 { return len(strings.Map(mapper, "ab")) }; return days`,
+			others: map[string]string{"a.go": "package side\nimport \"os\"\nvar mapper = func(r rune) rune { _ = os.RemoveAll(\"/x\"); return r }\n"}},
+		{name: "struct_field", header: "import \"strings\"\n", body: `if days > 30 { return strings.IndexFunc("ab", hooks.match) }; return days`,
+			others: map[string]string{"a.go": "package side\nvar hooks struct{ match func(rune) bool }\n"}},
+		{name: "parameter_of_helper", header: "import \"strings\"\n", body: `if days > 30 { return apply(nil) }; return days`,
+			others: map[string]string{"a.go": "package side\nimport \"strings\"\nfunc apply(f func(rune) bool) int { return strings.IndexFunc(\"ab\", f) }\n"}},
+		{name: "literal_and_declared", header: "import \"strings\"\n", body: `if days > 30 { return strings.IndexFunc("ab", func(r rune) bool { return r == 'b' }) + len(strings.Map(keep, "x")) }; return days`,
+			others: map[string]string{"a.go": "package side\nfunc keep(r rune) rune { return r }\n"}, wantOK: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := reviewV099WitnessEligible(t, tc.header, tc.body, tc.others); got != tc.wantOK {
+				t.Fatalf("eligible = %t, want %t", got, tc.wantOK)
+			}
+		})
+	}
+}
+
+// Codex round 1 (witness): writes through a local name are private only when
+// the local owns its storage.
+func TestReviewV099SourceWitnessLocalAliasWrites(t *testing.T) {
+	shared := map[string]string{"a.go": "package side\nvar shared = []int{1, 2, 3}\nvar table = map[int]int{}\ntype box struct{ buf []int }\n"}
+	cases := []struct {
+		name, body string
+		wantOK     bool
+	}{
+		{"clear_alias", `buf := shared; clear(buf); if days > 30 { return 0 }; return days`, false},
+		{"index_write_alias", `buf := shared; buf[0] = days; if days > 30 { return 0 }; return days`, false},
+		{"append_alias", `buf := shared[:0]; buf = append(buf, days); if days > 30 { return 0 }; return len(buf)`, false},
+		{"copy_into_global", `copy(shared, []int{days}); if days > 30 { return 0 }; return days`, false},
+		{"delete_alias", `m := table; delete(m, days); if days > 30 { return 0 }; return days`, false},
+		{"reassigned_to_alias", `buf := make([]int, 3); buf = shared; buf[0] = days; if days > 30 { return 0 }; return days`, false},
+		{"nested_storage", `b := box{buf: shared}; b.buf[0] = days; if days > 30 { return 0 }; return days`, false},
+		{"pointer_alias", `p := &shared; (*p)[0] = days; if days > 30 { return 0 }; return days`, false},
+		{"fresh_make", `buf := make([]int, 3); buf[0] = days; buf = append(buf, 1); clear(buf); if days > 30 { return 0 }; return len(buf)`, true},
+		{"fresh_var_and_literal", `var out []int; out = append(out, days); m := map[int]int{}; m[days] = 1; delete(m, 0); b := box{}; b.buf = out; if days > 30 { return 0 }; return len(out) + len(m)`, true},
+		{"append_to_literal", `out := append([]int{}, days); if days > 30 { return 0 }; return len(out)`, true},
+		{"rebinding_scalar", `n := days; n++; n = n * 2; if days > 30 { return 0 }; return n`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := reviewV099WitnessEligible(t, "", tc.body, shared); got != tc.wantOK {
+				t.Fatalf("eligible = %t, want %t", got, tc.wantOK)
+			}
+		})
+	}
+	t.Run("redeclared_make", func(t *testing.T) {
+		others := map[string]string{"a.go": "package side\nvar shared = []int{1}\nfunc make(_ any, _ int) []int { return shared }\n"}
+		if reviewV099WitnessEligible(t, "", `buf := make([]int, 3); buf[0] = days; if days > 30 { return 0 }; return days`, others) {
+			t.Fatal("a package that redeclares make must not be eligible")
+		}
+	})
+}
+
+func reviewV099WitnessEligible(t *testing.T, header, body string, others map[string]string) bool {
+	t.Helper()
+	dir := t.TempDir()
+	for name, src := range others {
+		fixture(t, dir, name, src)
+	}
+	source := "package side\n" + header + "func Purge(days int) int { " + body + " }\n"
+	fixture(t, dir, "cleanup.go", source)
+	start := strings.Index(source, "days > 30")
+	job := sourceJob{source: []byte(source), edit: &target.Edit{File: filepath.Join(dir, "cleanup.go"), Start: start, End: start + len("days > 30"), Before: "days > 30", After: "days >= 30"}}
+	return len(sourceWitnessCalls(job)) > 0
+}
+
+// Codex round 1 (witness): predeclared names redeclared in another file of the
+// package, or a dot import, void the half-step proof.
+func TestReviewV099HalfStepRejectsRedeclaredNames(t *testing.T) {
+	cases := []struct {
+		name, imports, other string
+		want                 bool
+	}{
+		{"plain", "import \"math\"\n", "package p\n\nfunc helper() int { return 1 }\n", true},
+		{"len_redeclared", "import \"math\"\n", "package p\n\nfunc len(string) int { return -3 }\n", false},
+		{"float64_redeclared", "import \"math\"\n", "package p\n\ntype float64 = float32\n", false},
+		{"other_package_file", "import \"math\"\n", "package q\n\nfunc len(string) int { return -3 }\n", true},
+		{"unparsable_sibling", "import \"math\"\n", "package p\n\nfunc {\n", false},
+		{"dot_import", "import (\n\t\"math\"\n\t. \"strings\"\n)\n\nvar _ = ToUpper\n", "package p\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fixture(t, dir, "other.go", tc.other)
+			src := "package p\n\n" + tc.imports + "\nfunc F(s string) float64 {\n\treturn math.Round(0.5 * float64(len(s)))\n}\n"
+			line := strings.Count(src[:strings.Index(src, "math.Round")], "\n") + 1
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, filepath.Join(dir, "p.go"), src, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reason, _ := detectHalfStepRounding(fset, file, []byte(src), Finding{Line: line, Mutation: "Ceil", Rule: "rounding-mode"})
+			if (reason != "") != tc.want {
+				t.Fatalf("reason = %q, want annotation %t", reason, tc.want)
+			}
+		})
+	}
+}
+
+// Codex round 1 (witness): a raw ESC byte inside changed source is legitimate.
+func TestReviewV099ParseHunksAllowsEscapeInSourceLines(t *testing.T) {
+	patch := []byte("diff --git a/a.go b/a.go\n@@ -2 +2 @@ func f() {\n-const reset = \"x\"\n+const reset = `\x1b[0m`\n")
+	matches, err := parseHunks("a.go", patch)
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("ESC inside an added line must parse: %d matches, %v", len(matches), err)
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/esc\n\ngo 1.26.0\n")
+	fixture(t, dir, "a.go", "package esc\n\nconst reset = \"x\"\n")
+	commitPRBase(t, dir)
+	fixture(t, dir, "a.go", "package esc\n\nconst reset = `\x1b[0m`\n")
+	scope, _, err := gitScope(t.Context(), dir, "HEAD", false)
+	if err != nil || len(scope) != 1 {
+		t.Fatalf("gitScope with ESC in source: %v, %v", scope, err)
+	}
+}
+
+// Codex round 1 (witness): a symlink target that is not in clean form can
+// leave the directory through a mirrored sibling symlink.
+func TestReviewV099SymlinkTargetsMustBeClean(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "scratch", "pkg")
+	link := filepath.Join(root, "testdata", "l")
+	for target, want := range map[string]bool{
+		"upper.txt":          true,
+		"sub/file":           true,
+		"../sibling/file":    true,
+		"../sibling/../../x": false, // lexically inside, physically outside via the mirror
+		"./upper.txt":        false,
+		"sub/../upper.txt":   false,
+		"../../outside":      false,
+		"/etc/passwd":        false,
+		"":                   false,
+	} {
+		if got := symlinkStaysInside(root, link, target); got != want {
+			t.Errorf("symlinkStaysInside(%q) = %t, want %t", target, got, want)
+		}
+	}
+}
+
+// Codex round 1 (witness): a fixture whose only change is a symlink retarget
+// still counts as changed testdata.
+func TestReviewV099SymlinkOnlyTestdataChangeIsDetected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks are not portable to Windows")
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "pkg/testdata/a.txt", "a\n")
+	fixture(t, dir, "pkg/testdata/b.txt", "b\n")
+	link := filepath.Join(dir, "pkg", "testdata", "current")
+	if err := os.Symlink("a.txt", link); err != nil {
+		t.Fatal(err)
+	}
+	commitPRBase(t, dir)
+	if files, err := previousTestdataFiles(t.Context(), dir, "HEAD"); err != nil || len(files) != 0 {
+		t.Fatalf("unchanged tree: %v, %v", files, err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("b.txt", link); err != nil {
+		t.Fatal(err)
+	}
+	files, err := previousTestdataFiles(t.Context(), dir, "HEAD")
+	if err != nil || len(files) != 1 || filepath.Base(files[0].Path) != "current" || files[0].Data != nil {
+		t.Fatalf("symlink retarget must be reported without content: %+v, %v", files, err)
+	}
+	// Test files never follow or report symlinks.
+	if err := os.Symlink("a.txt", filepath.Join(dir, "pkg", "link_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	runPRGit(t, dir, "add", "-A")
+	if tests, err := previousTestFiles(t.Context(), dir, "HEAD"); err != nil || len(tests) != 0 {
+		t.Fatalf("symlinked test file must be ignored: %+v, %v", tests, err)
+	}
+}
+
+// Codex round 1 (witness): fixtures are filtered by the base revision's
+// attributes, not by the working tree's.
+func TestReviewV099RestoreUsesBaseRevisionAttributes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell smudge filter is not portable to Windows")
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "pkg/testdata/upper.txt", "hello\n")
+	fixture(t, dir, ".gitattributes", "*.txt filter=upper\n")
+	commitPRBase(t, dir)
+	runPRGit(t, dir, "config", "filter.upper.smudge", "tr a-z A-Z")
+	runPRGit(t, dir, "config", "filter.upper.clean", "cat")
+	fixture(t, dir, ".gitattributes", "# filter removed in the working tree\n")
+	dest := t.TempDir()
+	root, _ := filepath.EvalSymlinks(dir)
+	if _, _, err := restorePreviousTestdata(t.Context(), dir, "HEAD", filepath.Join(root, "pkg"), dest); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, "testdata", "upper.txt"))
+	if err != nil || string(data) != "HELLO\n" {
+		t.Fatalf("base revision's filter not applied: %q, %v", data, err)
+	}
+}

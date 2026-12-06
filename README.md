@@ -338,7 +338,7 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--verify-survivors` | `false` | Replay comparison mutations whose recorded observations already predict survival |
-| `--verify-witnesses` | `false` | Compile and run synthesized witness tests for direct comparison calls and surviving source edits (incompatible with `--conventional`) |
+| `--verify-witnesses` | `false` | Compile and run synthesized witness tests for direct comparison calls and surviving source edits (incompatible with `--conventional`). Source witnesses execute the target function with synthesized inputs, so a function is eligible only when it and every same-package function it calls make no calls other than pure builtins, conversions, and an allowlist of pure standard-library packages (`math`, `strings`, `strconv`, `unicode`, `cmp`, `path`, and lexical `path/filepath` functions), write only to storage they allocated themselves, and pass only function literals or declared pure functions as callbacks; methods and function values make it ineligible. Execution uses a temporary working directory but is not otherwise sandboxed |
 | `--witness-package <PKG>` | auto | Target test package for formatting verified witness calls and standalone test snippets (auto-targets external test packages when the source package has no tests) |
 | `--suggest-assertions` | `false` | Isolate tests for `ASSERTION GAP`s and verify concrete assertions (also runs source witnesses) |
 | `--audit <N>` | `0` | Rebuild up to `<N>` completed probe mutations as actual source edits and verify verdict agreement (requires probe execution; incompatible with `--source-only` and `--list`) |

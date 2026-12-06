@@ -159,6 +159,8 @@ func newWitnessPurity(edited *ast.File, others []*ast.File) *witnessPurity {
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
 					switch sp := spec.(type) {
+					case *ast.ImportSpec:
+						continue
 					case *ast.TypeSpec:
 						p.types[sp.Name.Name] = true
 					case *ast.ValueSpec:
@@ -168,6 +170,12 @@ func newWitnessPurity(edited *ast.File, others []*ast.File) *witnessPurity {
 					}
 				}
 			}
+		}
+	}
+	// The freshness rules read these names as the predeclared ones.
+	for _, name := range []string{"make", "new", "append", "nil"} {
+		if _, declared := p.funcs[name]; declared || p.types[name] || p.values[name] {
+			p.broken = true
 		}
 	}
 	return p
@@ -260,7 +268,44 @@ func (p *witnessPurity) pureCall(call *ast.CallExpr, fn *ast.FuncDecl, file *ast
 			return false
 		}
 		path := importPathFor(file, pkg.Name)
-		return path != "" && pureWitnessPackageFunc(path, f.Sel.Name)
+		return path != "" && pureWitnessPackageFunc(path, f.Sel.Name) && p.pureCallbackArgs(f.Sel.Name, call, file)
+	}
+	return false
+}
+
+// pureCallbackArgs checks the function argument of allowlisted functions that
+// call back into user code (strings.Map, strings.IndexFunc, ...). The callback
+// must be a literal (its body is inspected with the caller), a same-package
+// function declaration (checked for purity where it is mentioned), or a
+// member of an allowlisted package. A variable or field may hold any function.
+func (p *witnessPurity) pureCallbackArgs(name string, call *ast.CallExpr, file *ast.File) bool {
+	var callback ast.Expr
+	switch {
+	case len(call.Args) == 0:
+		return true
+	case name == "Map":
+		callback = call.Args[0]
+	case strings.Contains(name, "Func"):
+		callback = call.Args[len(call.Args)-1]
+	default:
+		return true
+	}
+	switch arg := ast.Unparen(callback).(type) {
+	case *ast.FuncLit:
+		return true
+	case *ast.Ident:
+		if arg.Obj != nil && arg.Obj.Kind != ast.Fun || p.values[arg.Name] || p.types[arg.Name] {
+			return false
+		}
+		_, declared := p.funcs[arg.Name]
+		return declared
+	case *ast.SelectorExpr:
+		pkg, ok := arg.X.(*ast.Ident)
+		if !ok || pkg.Obj != nil {
+			return false
+		}
+		path := importPathFor(file, pkg.Name)
+		return path != "" && pureWitnessPackageFunc(path, arg.Sel.Name)
 	}
 	return false
 }
@@ -296,7 +341,13 @@ func (p *witnessPurity) pureIdentCall(id *ast.Ident, call *ast.CallExpr, fn *ast
 		"uint32", "uint64", "uintptr", "byte", "float32", "float64", "complex64", "complex128", "any", "error":
 		return true
 	case "append", "copy", "clear", "delete":
-		return len(call.Args) > 0 && isLocalTarget(call.Args[0], fn)
+		// These write through their first argument's backing store, which a
+		// local variable may share with a parameter or a global.
+		if len(call.Args) == 0 {
+			return false
+		}
+		target, _ := ast.Unparen(call.Args[0]).(*ast.Ident)
+		return freshWitnessValue(call.Args[0], nil) || isFreshLocal(target, fn)
 	}
 	return false
 }
@@ -372,6 +423,9 @@ func hasSideEffects(fn *ast.FuncDecl) bool {
 	return unsafe
 }
 
+// isLocalTarget reports whether assigning to expr cannot be observed outside
+// fn. Rebinding a local name is always private. Writing through an index,
+// field or pointer is private only when the local owns its storage.
 func isLocalTarget(expr ast.Expr, fn *ast.FuncDecl) bool {
 	id := rootIdent(expr)
 	if id == nil {
@@ -380,14 +434,124 @@ func isLocalTarget(expr ast.Expr, fn *ast.FuncDecl) bool {
 	if id.Name == "_" {
 		return true
 	}
-	if id.Obj == nil || id.Obj.Decl == nil {
+	if !declaredIn(id, fn) {
+		return false
+	}
+	if plain, ok := ast.Unparen(expr).(*ast.Ident); ok && plain == id {
+		return true
+	}
+	// Only one step below the variable is its own storage: x[i], x.f or *x.
+	// Anything deeper (x.buf[i], x[i][j]) may reach storage that was merely
+	// stored in x.
+	var base ast.Expr
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.IndexExpr:
+		base = e.X
+	case *ast.SelectorExpr:
+		base = e.X
+	case *ast.StarExpr:
+		base = e.X
+	}
+	if plain, ok := base.(*ast.Ident); !ok || plain != id {
+		return false
+	}
+	return isFreshLocal(id, fn)
+}
+
+func declaredIn(id *ast.Ident, fn *ast.FuncDecl) bool {
+	if id == nil || id.Obj == nil || id.Obj.Decl == nil {
 		return false
 	}
 	decl, ok := id.Obj.Decl.(ast.Node)
-	if !ok {
+	return ok && decl.Pos() >= fn.Pos() && decl.End() <= fn.End()
+}
+
+// isFreshLocal reports whether id names a local variable of fn (not a
+// parameter, result or range variable) whose every value was allocated inside
+// fn: declared without a value, or only ever assigned make/new/literal values
+// or append results built on itself. Such storage cannot alias a parameter or
+// a package variable. Taking its address or slicing it into another variable
+// creates a new name that is not fresh, so writes through that name are
+// rejected separately.
+func isFreshLocal(id *ast.Ident, fn *ast.FuncDecl) bool {
+	if !declaredIn(id, fn) || id.Obj.Kind != ast.Var {
 		return false
 	}
-	return decl.Pos() >= fn.Pos() && decl.End() <= fn.End()
+	switch id.Obj.Decl.(type) {
+	case *ast.AssignStmt, *ast.ValueSpec:
+	default:
+		return false
+	}
+	fresh := true
+	check := func(lhs []ast.Expr, rhs []ast.Expr) {
+		for i, l := range lhs {
+			name, ok := ast.Unparen(l).(*ast.Ident)
+			if !ok || name.Obj != id.Obj {
+				continue
+			}
+			if len(rhs) != len(lhs) || !freshWitnessValue(rhs[i], id.Obj) {
+				fresh = false
+			}
+		}
+	}
+	ast.Inspect(fn.Body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.AssignStmt:
+			check(n.Lhs, n.Rhs)
+		case *ast.ValueSpec:
+			if len(n.Values) == 0 {
+				break
+			}
+			lhs := make([]ast.Expr, len(n.Names))
+			for i, name := range n.Names {
+				lhs[i] = name
+			}
+			check(lhs, n.Values)
+		case *ast.RangeStmt:
+			for _, v := range []ast.Expr{n.Key, n.Value} {
+				if name, ok := v.(*ast.Ident); ok && name.Obj == id.Obj {
+					fresh = false
+				}
+			}
+		}
+		return fresh
+	})
+	return fresh
+}
+
+// freshWitnessValue reports whether expr evaluates to newly allocated storage
+// (or to a value without storage). self, when set, is the variable being
+// assigned, so `x = append(x, v)` keeps x fresh.
+func freshWitnessValue(expr ast.Expr, self *ast.Object) bool {
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.BasicLit:
+		return true
+	case *ast.CompositeLit:
+		return true
+	case *ast.UnaryExpr:
+		_, lit := ast.Unparen(e.X).(*ast.CompositeLit)
+		return e.Op == token.AND && lit
+	case *ast.Ident:
+		return e.Obj == nil && e.Name == "nil"
+	case *ast.CallExpr:
+		fun, ok := ast.Unparen(e.Fun).(*ast.Ident)
+		if !ok || fun.Obj != nil {
+			return false
+		}
+		switch fun.Name {
+		case "make", "new":
+			return true
+		case "append":
+			if len(e.Args) == 0 {
+				return false
+			}
+			if first, ok := ast.Unparen(e.Args[0]).(*ast.Ident); ok && self != nil && first.Obj == self {
+				return true
+			}
+			return freshWitnessValue(e.Args[0], self)
+		}
+	}
+	return false
 }
 
 func rootIdent(expr ast.Expr) *ast.Ident {
