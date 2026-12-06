@@ -5,10 +5,11 @@ Each mutation site is a source fragment that must occur exactly once in its file
 the check keeps working when unrelated lines move and fails loudly when the
 fragment itself changes. A mutant names the package and the -run pattern of the
 tests that must kill it, so the check stays fast without running whole packages.
-Pass mutant names as arguments to check only those.
+Pass mutant names as arguments to check only those. $GO selects the go command.
 """
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -97,7 +98,7 @@ def run(name, file, package, pattern, before, after):
 
 
 def go_test_command(package, pattern, overlay=None):
-    command = ["go", "test", "-count=1"]
+    command = [os.environ.get("GO", "go"), "test", "-count=1"]
     if overlay:
         command.append(f"-overlay={overlay}")
     if pattern:

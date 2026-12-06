@@ -30,6 +30,7 @@ func TestCachedEditPersistsOnlyCheckpointVerdicts(t *testing.T) {
 		{"killed", true},
 		{"cancelled", false},
 		{"error", false},
+		{"timeout", false}, // source.go reports an unresolved replay timeout as "timeout"
 		{"timed-out", false},
 	} {
 		t.Run(tc.status, func(t *testing.T) {

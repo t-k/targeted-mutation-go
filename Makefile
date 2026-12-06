@@ -24,7 +24,7 @@ test-race:
 
 # Full suite with per-package elapsed time and a warning at 60% of the timeout.
 test-timing:
-	$(PYTHON) scripts/go-test-timing.py --timeout $(TEST_TIMEOUT) --warn-ratio 0.6 -count=1 ./...
+	GO="$(GO)" $(PYTHON) scripts/go-test-timing.py --timeout $(TEST_TIMEOUT) --warn-ratio 0.6 -count=1 ./...
 
 vet:
 	$(GO) vet ./...
@@ -37,7 +37,7 @@ check-pict:
 	$(PYTHON) scripts/check-pict.py
 
 check-mutants:
-	$(PYTHON) scripts/check-mutants.py
+	GO="$(GO)" $(PYTHON) scripts/check-mutants.py
 
 # Needs a tla2tools wrapper (java -jar tla2tools.jar "$$@") on PATH.
 check-tla:

@@ -7,9 +7,10 @@ ASSUME /\ IsFiniteSet(Binaries) /\ IsFiniteSet(Jobs)
        /\ Consumer \in [Jobs -> Binaries]
 
 \* persisted: checkpointへ書いたjob。incomplete: 中断時の部分レポートのIncomplete件数。
-VARIABLES baseline, state, active, outcome, cancelled, closed, persisted, incomplete
+\* reportKind: 閉じたときのレポートの種類（"open"、"complete"、"partial"、"baseline-failed"）。
+VARIABLES baseline, state, active, outcome, cancelled, closed, persisted, incomplete, reportKind
 
-vars == <<baseline, state, active, outcome, cancelled, closed, persisted, incomplete>>
+vars == <<baseline, state, active, outcome, cancelled, closed, persisted, incomplete, reportKind>>
 
 \* checkpointVerdictに相当する、checkpointへ書いてよい確定判定。
 Verdicts == {"killed", "survived"}
@@ -23,11 +24,12 @@ Init ==
     /\ closed = FALSE
     /\ persisted = {}
     /\ incomplete = 0
+    /\ reportKind = "open"
 
 Baseline(b, result) ==
     /\ ~cancelled /\ ~closed /\ baseline[b] = "pending"
     /\ baseline' = [baseline EXCEPT ![b] = result]
-    /\ UNCHANGED <<state, active, outcome, cancelled, closed, persisted, incomplete>>
+    /\ UNCHANGED <<state, active, outcome, cancelled, closed, persisted, incomplete, reportKind>>
 
 Ready == \A b \in Binaries : baseline[b] = "passed"
 
@@ -36,7 +38,7 @@ Start(j) ==
     /\ state[j] = "pending" /\ Cardinality(active) < Workers
     /\ state' = [state EXCEPT ![j] = "running"]
     /\ active' = active \cup {j}
-    /\ UNCHANGED <<baseline, outcome, cancelled, closed, persisted, incomplete>>
+    /\ UNCHANGED <<baseline, outcome, cancelled, closed, persisted, incomplete, reportKind>>
 
 Finish(j, evidence, result) ==
     /\ j \in active
@@ -48,20 +50,24 @@ Finish(j, evidence, result) ==
     /\ active' = active \ {j}
     \* 実装（resume.goのcachedEdit）はcheckpointVerdictの判定だけをjournalへPutする。
     /\ persisted' = IF result \in Verdicts THEN persisted \cup {j} ELSE persisted
-    /\ UNCHANGED <<baseline, cancelled, closed, incomplete>>
+    /\ UNCHANGED <<baseline, cancelled, closed, incomplete, reportKind>>
 
 Cancel ==
     /\ ~cancelled /\ ~closed
     /\ cancelled' = TRUE
-    /\ UNCHANGED <<baseline, state, active, outcome, closed, persisted, incomplete>>
+    /\ UNCHANGED <<baseline, state, active, outcome, closed, persisted, incomplete, reportKind>>
 
 Close ==
     /\ ~closed /\ active = {}
     /\ cancelled \/ (\E b \in Binaries : baseline[b] = "failed")
        \/ (Ready /\ \A j \in Jobs : state[j] # "pending")
     /\ closed' = TRUE
-    \* 中断時はfinalizePartialReportが、確定判定のないjob（cancelled・error・未着手）をUnevaluated/Incompleteに数え、0件でも1にする。
-    /\ incomplete' = IF cancelled
+    \* baselineが失敗するか、baselineの途中で中断されたら、Runはbaseline-failedのレポートとエラーを返し、部分レポートは作らない。
+    /\ reportKind' = IF (\E b \in Binaries : baseline[b] = "failed") \/ (cancelled /\ ~Ready) THEN "baseline-failed"
+                 ELSE IF cancelled THEN "partial"
+                 ELSE "complete"
+    \* 部分レポートではfinalizePartialReportが、確定判定のないjob（cancelled・error・未着手）をUnevaluated/Incompleteに数え、0件でも1にする。
+    /\ incomplete' = IF reportKind' = "partial"
                      THEN LET n == Cardinality({j \in Jobs : outcome[j] \notin Verdicts})
                           IN IF n = 0 THEN 1 ELSE n
                      ELSE 0
@@ -85,6 +91,7 @@ TypeOK ==
     /\ cancelled \in BOOLEAN /\ closed \in BOOLEAN
     /\ persisted \subseteq Jobs
     /\ incomplete \in Nat
+    /\ reportKind \in {"open", "complete", "partial", "baseline-failed"}
 
 BoundedWorkers ==
     /\ Cardinality(active) <= Workers
@@ -103,14 +110,20 @@ CancelledNotPersisted ==
     /\ \A j \in Jobs : outcome[j] = "cancelled" => j \notin persisted
     /\ \A j \in persisted : outcome[j] \in Verdicts
 
-\* 中断して閉じたレポートは必ずIncomplete>=1で、cancelledのjobを全部数える。
+ResultMatchesClose == (reportKind = "open") <=> ~closed
+
+\* 部分レポートは中断されbaselineが全部通ったときだけ作られ、必ずIncomplete>=1で、cancelledのjobを全部数える。
 InterruptedIsIncomplete ==
-    closed /\ cancelled =>
+    reportKind = "partial" =>
+        /\ cancelled /\ Ready
         /\ incomplete >= 1
         /\ incomplete >= Cardinality({j \in Jobs : outcome[j] = "cancelled"})
 
-\* 中断していないなら部分レポートのIncompleteは立たない。
-UninterruptedHasNoPartial == closed /\ ~cancelled => incomplete = 0
+\* 中断されずに閉じたら部分レポートにはならない。baseline-failedでは判定もcheckpointへの保存も起きない。
+UninterruptedHasNoPartial ==
+    /\ closed /\ ~cancelled => reportKind # "partial"
+    /\ reportKind # "partial" => incomplete = 0
+    /\ reportKind = "baseline-failed" => persisted = {}
 ModelBinaries == 1..2
 ModelJobs == 1..3
 ModelConsumer == [j \in Jobs |-> IF j = 2 THEN 2 ELSE 1]

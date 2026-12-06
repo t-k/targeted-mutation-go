@@ -3,6 +3,9 @@
 
 Usage: go-test-timing.py [--timeout 20m] [--warn-ratio 0.6] [go test arguments...]
 
+$GO selects the go command. -count=1 is added unless a -count is given, because cached
+results carry no timing.
+
 The exit status is the exit status of go test. Output of failing tests and packages
 is printed in full; passing output is dropped. Each package whose elapsed time is at
 least warn-ratio of the timeout gets a GitHub Actions warning annotation, and the
@@ -33,7 +36,11 @@ parser.add_argument("--warn-ratio", type=float, default=0.6)
 options, go_arguments = parser.parse_known_args()
 limit = duration_seconds(options.timeout)
 
-command = ["go", "test", "-json", f"-timeout={options.timeout}", *go_arguments]
+# A cached result reports the original run's elapsed time as ~0s, so timing is only
+# meaningful for fresh runs: add -count=1 unless the caller chose a -count.
+if not any(argument == "-count" or argument.startswith("-count=") for argument in go_arguments):
+    go_arguments.insert(0, "-count=1")
+command = [os.environ.get("GO", "go"), "test", "-json", f"-timeout={options.timeout}", *go_arguments]
 print("+ " + " ".join(command), flush=True)
 process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
 buffered = {}
