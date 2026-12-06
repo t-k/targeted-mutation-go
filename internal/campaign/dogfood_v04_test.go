@@ -536,6 +536,9 @@ func TestDogfoodImportersSubdirAndTransitive(t *testing.T) {
 func TestDogfoodNetworkNoneAllowsLoopbackBlocksExternal(t *testing.T) {
 	skipSlowInShort(t)
 	if err := checkNetworkIsolation(t.Context()); err != nil {
+		if os.Getenv("TMT_REQUIRE_NETWORK_ISOLATION") == "1" {
+			t.Fatalf("TMT_REQUIRE_NETWORK_ISOLATION=1 but network isolation is unavailable: %v", err)
+		}
 		t.Skipf("network isolation unavailable in this environment: %v", err)
 	}
 	dir := t.TempDir()
@@ -549,7 +552,7 @@ import (
 )
 
 func Fetch(endpoint string) error {
-	target := "http://1.1.1.1:80"
+	target := "http://192.0.2.1:9"
 	if endpoint != "" {
 		target = endpoint
 	}
@@ -582,6 +585,44 @@ func TestFetchLoopback(t *testing.T) {
 	defer srv.Close()
 	if err := Fetch(srv.URL); err != nil {
 		t.Fatalf("loopback fetch failed: %v", err)
+	}
+}
+`)
+	// The baseline must prove it runs isolated, independent of whether this
+	// host has external connectivity: inside the Linux network namespace only
+	// loopback interfaces exist, and the macOS sandbox rejects external
+	// connects with EPERM instead of timing out or reporting no route.
+	fixture(t, dir, "isolated_test.go", `package netiso
+
+import (
+	"errors"
+	"net"
+	"runtime"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestRunsIsolated(t *testing.T) {
+	switch runtime.GOOS {
+	case "linux":
+		ifaces, err := net.Interfaces()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagLoopback == 0 {
+				t.Fatalf("non-loopback interface %q visible: not in an isolated network namespace", iface.Name)
+			}
+		}
+	case "darwin":
+		c, err := net.DialTimeout("tcp", "192.0.2.1:9", 2*time.Second)
+		if c != nil {
+			c.Close()
+		}
+		if !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("external connect must be rejected by the sandbox with EPERM, got %v", err)
+		}
 	}
 }
 `)

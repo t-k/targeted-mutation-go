@@ -39,3 +39,5 @@ func cleanupProcess(_ *exec.Cmd) {}
 func cleanupProcessGrace(_ *exec.Cmd, _ time.Duration) {}
 
 func cleanupProcessGraceWithOutcome(_ *exec.Cmd, _ time.Duration, _ *killGraceOutcome) {}
+
+func checkProcessEnumeration() error { return nil }

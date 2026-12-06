@@ -121,3 +121,13 @@ func processGroupHasNonLeader(pid int) (hasNonLeader bool, known bool) {
 	}
 	return false, !hadUnknown
 }
+
+// checkProcessEnumeration reports whether process-group membership can be
+// enumerated through /proc. With hidepid=1/2 (or a restricted container /proc)
+// it cannot, and kill-grace cleanup falls back to an immediate SIGKILL.
+func checkProcessEnumeration() error {
+	if _, known := processGroupHasNonLeader(os.Getpid()); !known {
+		return errors.New("/proc does not expose other processes (hidepid or restricted /proc); kill-grace falls back to immediate SIGKILL after the leader exits")
+	}
+	return nil
+}

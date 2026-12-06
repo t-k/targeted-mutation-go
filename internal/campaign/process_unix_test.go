@@ -43,13 +43,7 @@ func TestRunCommandReapsChildProcessGroupAndRecordsElapsed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse child pid %q: %v", raw, err)
 	}
-	err = syscall.Kill(childPID, 0)
-	deadline := time.Now().Add(2 * time.Second)
-	for err == nil && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-		err = syscall.Kill(childPID, 0)
-	}
-	if !errors.Is(err, syscall.ESRCH) {
+	if err := waitForPIDGone(childPID, 10*time.Second); !errors.Is(err, syscall.ESRCH) {
 		_ = syscall.Kill(childPID, syscall.SIGKILL)
 		t.Fatalf("expected child process %d to be reaped (ESRCH), got err=%v", childPID, err)
 	}
@@ -78,10 +72,23 @@ func TestRunCommandReapsChildProcessGroupAndRecordsElapsed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if killErr := syscall.Kill(inheritPID, 0); !errors.Is(killErr, syscall.ESRCH) {
+	if killErr := waitForPIDGone(inheritPID, 10*time.Second); !errors.Is(killErr, syscall.ESRCH) {
 		_ = syscall.Kill(inheritPID, syscall.SIGKILL)
 		t.Fatalf("expected pipe-holding child %d to be terminated, got %v", inheritPID, killErr)
 	}
+}
+
+// waitForPIDGone polls until pid no longer exists (ESRCH) or the deadline
+// passes. Orphaned grandchildren are reaped by init/launchd asynchronously, so
+// a loaded host can take well over a second before the PID disappears.
+func waitForPIDGone(pid int, limit time.Duration) error {
+	err := syscall.Kill(pid, 0)
+	deadline := time.Now().Add(limit)
+	for err == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		err = syscall.Kill(pid, 0)
+	}
+	return err
 }
 
 func TestCleanupProcessRejectsUnsafePIDsUnix(t *testing.T) {

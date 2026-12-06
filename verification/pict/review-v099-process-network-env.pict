@@ -1,0 +1,4 @@
+Variable: HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY, FTP_PROXY, DOCKER_HOST, CONTAINER_HOST, DBUS_SESSION_BUS_ADDRESS, GOPROXY, PATH
+Case: upper, lower, mixed
+Network: none, inherit
+EnvCase: sensitive, insensitive

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -25,11 +26,15 @@ type goEnvironment struct {
 }
 
 type killGraceOutcome struct {
-	mu              sync.Mutex
-	cancelRan       bool
-	cleanupDone     bool
-	graceExited     bool
-	forcedKill      bool
+	mu           sync.Mutex
+	cancelRan    bool
+	cleanupDone  bool
+	graceExited  bool
+	forcedKill   bool
+	graceUnknown bool
+	// platform holds OS-specific tracking state for the running command
+	// (the Job Object on Windows); unused on Unix.
+	platform        any
 	leaderExitTime  time.Time
 	leaderCtxErr    error
 	leaderParentErr error
@@ -65,6 +70,7 @@ type commandResult struct {
 	preTestFailed      bool
 	graceExited        bool
 	forcedKill         bool
+	graceUnknown       bool
 	exitCode           int
 	signalKilled       bool
 	abnormalExit       bool
@@ -198,6 +204,41 @@ func binaryEnv(env goEnvironment, trace, mutation string) []string {
 		"TMT_GO_TRACE="+trace, "TMT_GO_MUTATION="+mutation)
 }
 
+// networkNoneScrubbedEnv lists variables removed from a test process's
+// environment under --network none. On macOS the sandbox shares the host
+// loopback, so an inherited proxy variable pointing at a local proxy would
+// relay traffic outside; container-engine and session-bus endpoints let a test
+// ask a host daemon to reach the network on its behalf. Keys are compared
+// case-insensitively because tools read both HTTP_PROXY and http_proxy.
+var networkNoneScrubbedEnv = map[string]bool{
+	"HTTP_PROXY":               true,
+	"HTTPS_PROXY":              true,
+	"ALL_PROXY":                true,
+	"NO_PROXY":                 true,
+	"FTP_PROXY":                true,
+	"DOCKER_HOST":              true,
+	"CONTAINER_HOST":           true,
+	"DBUS_SESSION_BUS_ADDRESS": true,
+}
+
+// isolatedCommandEnv returns the environment for a test command, scrubbed for
+// --network none when isolateNetwork is set. It does not change cleanEnvFrom,
+// so environment fingerprints computed from cleanEnv are unaffected.
+func isolatedCommandEnv(env []string, isolateNetwork, caseInsensitive bool) []string {
+	if !isolateNetwork {
+		return env
+	}
+	values := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if networkNoneScrubbedEnv[strings.ToUpper(key)] {
+			continue
+		}
+		values = append(values, entry)
+	}
+	return networkNoneExtraEnv(values, caseInsensitive)
+}
+
 func runCommand(ctx context.Context, limit time.Duration, dir string, env []string, path string, args ...string) commandResult {
 	return runCommandGrace(ctx, limit, defaultKillGrace, dir, env, path, args...)
 }
@@ -217,7 +258,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	}
 	cmd := exec.CommandContext(ctx, execPath, execArgs...)
 	cmd.Dir = dir
-	cmd.Env = append(env, "PWD="+dir)
+	cmd.Env = append(isolatedCommandEnv(env, isolateNetwork, runtime.GOOS == "windows"), "PWD="+dir)
 	output := commandOutput{direct: direct}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	var outcome killGraceOutcome
@@ -235,12 +276,14 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	}
 	graceExited := outcome.graceExited
 	forcedKill := outcome.forcedKill
+	graceUnknown := outcome.graceUnknown
 	outcome.mu.Unlock()
 	elapsed := endTime.Sub(start)
 	if errors.Is(err, exec.ErrWaitDelay) && runCtxErr == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
 		err = nil
 	}
 	output.finish()
+	output.resolvePendingSignals()
 	deadlineExceeded := runCtxErr == context.DeadlineExceeded && parentCtxErr == nil
 	testTimedOut := output.timedOut && !output.buildFailed
 	exitCode := 0
@@ -259,7 +302,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
 		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflight: inflight, inflightByPkg: inflightByPkg,
 		diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
-		graceExited: graceExited, forcedKill: forcedKill, exitCode: exitCode, signalKilled: (output.signalKilled || exitCode < 0) && !output.crashed}
+		graceExited: graceExited, forcedKill: forcedKill, graceUnknown: graceUnknown, exitCode: exitCode, signalKilled: (output.signalKilled || exitCode < 0) && !output.crashed}
 	classifyCommandResult(&result, err, &output, deadlineExceeded, testTimedOut, runCtxErr, exitCode)
 	return result
 }
@@ -364,6 +407,10 @@ var externalSignalLines = []string{
 	"signal: file size limit exceeded",
 }
 
+// testingLogLine matches the header line testing writes for t.Log, t.Error
+// and friends: indentation, a Go source file name, a line number and ": ".
+var testingLogLine = regexp.MustCompile(`^[ \t]+[^ \t:]+\.go:[0-9]+: `)
+
 func isExternalSignalLine(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
@@ -372,12 +419,36 @@ func isExternalSignalLine(line string) (string, bool) {
 	if strings.HasPrefix(trimmed, "SIGQUIT:") {
 		return trimmed, true
 	}
+	// The go command prints "signal: killed" on its own line, but when the
+	// killed test binary's last output had no trailing newline the two are
+	// concatenated ("progresssignal: killed"), so a suffix match is needed.
+	// A line in testing's t.Log/t.Error format ("    file_test.go:12: msg")
+	// is the test's own complete log message, so it never carries the go
+	// command's report and is excluded from the suffix match.
+	testLog := testingLogLine.MatchString(line)
 	for _, sig := range externalSignalLines {
-		if trimmed == sig || strings.HasSuffix(trimmed, sig) {
+		if trimmed == sig || (!testLog && strings.HasSuffix(trimmed, sig)) {
 			return sig, true
 		}
 	}
 	return "", false
+}
+
+// isTestLogSignalCandidate reports whether line looks like a t.Log header
+// line that ends with an external signal report (and is not exactly one).
+// Whether it is the test's own log message or unterminated output followed
+// by the go command's report is decided by what the stream does next.
+func isTestLogSignalCandidate(line string) bool {
+	if !testingLogLine.MatchString(line) {
+		return false
+	}
+	trimmed := strings.TrimSpace(line)
+	for _, sig := range externalSignalLines {
+		if trimmed != sig && strings.HasSuffix(trimmed, sig) {
+			return true
+		}
+	}
+	return false
 }
 
 func isCrashLine(line string) (string, bool) {
@@ -436,6 +507,28 @@ type commandOutput struct {
 	pkgElapsed       map[string]time.Duration
 	maxTestElapsed   time.Duration
 	hasTestElapsed   bool
+	// pendingSignals holds tests whose last output looked like a t.Log header
+	// ending with a signal report. A later event for the same test means it
+	// was a real log line; otherwise it was output cut off by an external
+	// kill, resolved when the package result arrives or the output ends.
+	pendingSignals map[string]bool
+}
+
+// resolvePendingSignalsFor treats unresolved candidates (for pkg, or all when
+// pkg is "*") as external signal reports.
+func (o *commandOutput) resolvePendingSignalsFor(pkg string) {
+	for key := range o.pendingSignals {
+		keyPkg, _, _ := strings.Cut(key, "\x00")
+		if pkg == "*" || keyPkg == pkg {
+			o.signalKilled = true
+			delete(o.pendingSignals, key)
+		}
+	}
+}
+
+// resolvePendingSignals is called once the command's output has ended.
+func (o *commandOutput) resolvePendingSignals() {
+	o.resolvePendingSignalsFor("*")
 }
 
 func (o *commandOutput) allInflightByPkg() map[string][]string {
@@ -692,7 +785,11 @@ func (o *commandOutput) finish() {
 			}
 		}
 	}
+	if event.Test != "" && len(o.pendingSignals) != 0 {
+		delete(o.pendingSignals, event.Package+"\x00"+event.Test)
+	}
 	if event.Test == "" && (event.Action == "pass" || event.Action == "skip" || event.Action == "fail") {
+		o.resolvePendingSignalsFor(event.Package)
 		if o.packages == nil {
 			o.packages = make(map[string]string)
 		}
@@ -781,6 +878,12 @@ func (o *commandOutput) finish() {
 		}
 		o.notePanicLine(event.Package, event.Output)
 	} else if event.Output != "" {
+		if event.Test != "" && isTestLogSignalCandidate(event.Output) {
+			if o.pendingSignals == nil {
+				o.pendingSignals = make(map[string]bool)
+			}
+			o.pendingSignals[event.Package+"\x00"+event.Test] = true
+		}
 		o.noteCrash(event.Package, event.Output)
 	}
 }
@@ -820,3 +923,123 @@ func (o *commandOutput) recordBinary(line string) {
 }
 
 var _ io.Writer = (*commandOutput)(nil)
+
+// appendGODEBUG appends setting to GODEBUG (later settings take precedence),
+// creating the variable when absent.
+func appendGODEBUG(env []string, setting string, caseInsensitive bool) []string {
+	target := envKeyLookup("GODEBUG", caseInsensitive)
+	out := make([]string, 0, len(env)+1)
+	current := ""
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		if envKeyLookup(key, caseInsensitive) == target {
+			current = value
+			continue
+		}
+		out = append(out, entry)
+	}
+	if current != "" {
+		setting = current + "," + setting
+	}
+	return append(out, "GODEBUG="+setting)
+}
+
+// errForcedShutdown is returned when a command would start after a forced
+// shutdown (second shutdown signal) has begun.
+var errForcedShutdown = errors.New("forced shutdown in progress: not starting new processes")
+
+// processRegistry tracks started commands that have not been reaped yet, so a
+// forced shutdown can kill them before the CLI exits. Starting a process and
+// registering it happen under the same lock as the sweep, so the sweep cannot
+// miss a process group that is being created, and nothing starts afterwards.
+// An entry is removed under outcome.mu before cmd.Wait reaps the leader, so
+// the process group / job a kill function targets cannot have been recycled.
+type processRegistry struct {
+	mu     sync.Mutex
+	forced bool
+	kill   map[*killGraceOutcome]func()
+}
+
+// start runs startFn (which starts the process and returns its kill
+// function) atomically with respect to killAll.
+func (r *processRegistry) start(outcome *killGraceOutcome, startFn func() (func(), error)) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.forced {
+		return errForcedShutdown
+	}
+	kill, err := startFn()
+	if err != nil {
+		return err
+	}
+	if kill != nil {
+		if r.kill == nil {
+			r.kill = make(map[*killGraceOutcome]func())
+		}
+		r.kill[outcome] = kill
+	}
+	return nil
+}
+
+func (r *processRegistry) remove(outcome *killGraceOutcome) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.kill, outcome)
+}
+
+func (r *processRegistry) killAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.forced = true
+	for _, kill := range r.kill {
+		kill()
+	}
+}
+
+var activeProcesses processRegistry
+
+// KillActiveProcesses immediately kills every running test, build and hook
+// process group (Unix) or job (Windows) started by this package, skipping any
+// remaining kill grace, and refuses to start new ones. It is meant for a
+// forced exit after a second shutdown signal; the caller should exit right
+// afterwards.
+func KillActiveProcesses() {
+	activeProcesses.killAll()
+}
+
+// boundedStderr keeps at most limit bytes from the start and limit bytes from
+// the end of what is written, mirroring how exec.Cmd.Output captures stderr
+// for ExitError, so verbose helper commands cannot grow memory without bound.
+type boundedStderr struct {
+	limit   int
+	prefix  []byte
+	suffix  []byte
+	skipped int64
+}
+
+func (w *boundedStderr) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := w.limit - len(w.prefix); room > 0 {
+		take := min(room, len(p))
+		w.prefix = append(w.prefix, p[:take]...)
+		p = p[take:]
+	}
+	if len(p) == 0 {
+		return n, nil
+	}
+	w.suffix = append(w.suffix, p...)
+	if extra := len(w.suffix) - w.limit; extra > 0 {
+		w.skipped += int64(extra)
+		w.suffix = append(w.suffix[:0], w.suffix[extra:]...)
+	}
+	return n, nil
+}
+
+func (w *boundedStderr) Bytes() []byte {
+	if w.skipped == 0 {
+		return append(append([]byte{}, w.prefix...), w.suffix...)
+	}
+	out := append([]byte{}, w.prefix...)
+	out = fmt.Appendf(out, "\n... omitting %d bytes ...\n", w.skipped)
+	return append(out, w.suffix...)
+}
