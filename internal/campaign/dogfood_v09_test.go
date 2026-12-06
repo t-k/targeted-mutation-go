@@ -94,8 +94,8 @@ func TestLikelyEquivalentAnnotations(t *testing.T) {
 
 import "math"
 
-func HalfRound(x float64) float64 {
-	return math.Round(x * 0.5)
+func HalfRound(n uint) float64 {
+	return math.Round(float64(n) * 0.5)
 }
 
 func HalfRoundToEven(x float64) float64 {
