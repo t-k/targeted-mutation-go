@@ -10,6 +10,7 @@ import (
 )
 
 func TestCampaignRunsPackageConsumersAndPreservesSources(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/shop\n\ngo 1.26.0\n")
 	production := `package price
@@ -110,6 +111,7 @@ func fixture(t *testing.T, dir, name, contents string) {
 }
 
 func TestCampaignKeepsNamedBoolAndIgnoresTestLikeStdout(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/named\n\ngo 1.26.0\n")
 	fixture(t, dir, "named.go", `package named
@@ -132,6 +134,7 @@ func TestReady(t *testing.T) {
 }
 
 func TestCampaignRejectsMutationsThatSuppressTests(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/suppress\n\ngo 1.26.0\n")
 	fixture(t, dir, "check.go", `package suppress
@@ -167,6 +170,7 @@ func TestGate(t *testing.T) {
 }
 
 func TestCampaignScopesAndRevertsGitHunks(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	ctx := context.Background()
 	fixture(t, dir, "go.mod", "module example.org/git\n\ngo 1.26.0\n")
@@ -209,6 +213,7 @@ func TestScope(t *testing.T) {
 }
 
 func TestTestOnlyConsumerDetectsTheBoundary(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/consumer\n\ngo 1.26.0\n")
 	fixture(t, dir, "limit/limit.go", "package limit\nfunc Free(x int) bool { return x >= 50 }\n")
@@ -250,6 +255,7 @@ func TestProfileFlagsAndEmptyScopeBaseline(t *testing.T) {
 }
 
 func TestFullRunsSourceMutationAfterRepairingUnusedDeclarations(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	scratch := filepath.Join(dir, ".tmp")
 	if err := os.Mkdir(scratch, 0700); err != nil {

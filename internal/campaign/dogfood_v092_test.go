@@ -12,6 +12,7 @@ import (
 )
 
 func TestDogfoodV092DurationFormattingAndVerifyWitness(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/durtest\n\ngo 1.26.0\n")
 	fixture(t, dir, "dur.go", `package durtest
@@ -195,6 +196,7 @@ func TestDur(t *testing.T) {
 }
 
 func TestDogfoodV092HTTPStatus1xxEndToEnd(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/httptestgap\n\ngo 1.26.0\n")
 	fixture(t, dir, "client.go", `package httptestgap
@@ -469,6 +471,7 @@ func TestDogfoodV092LikelyEquivalentPICT(t *testing.T) {
 }
 
 func TestDogfoodV092TimeoutRecheckNoneNoSourceFallback(t *testing.T) {
+	skipSlowInShort(t)
 	for _, jobs := range []int{1, 2} {
 		t.Run("jobs="+string(rune('0'+jobs)), func(t *testing.T) {
 			dir := t.TempDir()

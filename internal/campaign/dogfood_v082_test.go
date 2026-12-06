@@ -290,6 +290,7 @@ func TestDogfoodV082InventoryMismatchEdgeCases(t *testing.T) {
 }
 
 func TestDogfoodV082ProbeSerialTimeoutRecheckStoredInCheckpoint(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	stateDir := t.TempDir()
 	ckpt := filepath.Join(stateDir, "campaign.ckpt.jsonl")
@@ -369,6 +370,7 @@ func TestPositive(t *testing.T) {
 }
 
 func TestDogfoodV082ProbeSerialTimeoutStillTimedOutNotStoredInCheckpoint(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	stateDir := t.TempDir()
 	ckpt := filepath.Join(stateDir, "campaign.ckpt.jsonl")

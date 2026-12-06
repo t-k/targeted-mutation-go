@@ -190,6 +190,7 @@ func commitPRBase(t *testing.T, dir string) {
 }
 
 func TestPRSubhunksPICT(t *testing.T) {
+	skipSlowInShort(t)
 	for _, row := range prRows(t) {
 		change, location, layout := row[0], row[1], row[2]
 		switch change {
@@ -299,6 +300,8 @@ func testdataRestoreRows(t *testing.T) [][]string {
 }
 
 func TestTestdataRestorePICT(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	for _, row := range testdataRestoreRows(t) {
 		testChange, dataChange, mode := row[0], row[1], row[2]
 		t.Run(strings.Join(row, "/"), func(t *testing.T) {
@@ -486,6 +489,7 @@ func TestTestdataOwnerDirAncestorNamedTestdata(t *testing.T) {
 }
 
 func TestTestlessPackageChangedTestdataDoesNotBreakWeakenedCheck(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/testless-data\n\ngo 1.26.0\n")
 	fixture(t, dir, "policy.go", "package policy\nfunc Limit(n int) bool { return n <= 10 }\n")

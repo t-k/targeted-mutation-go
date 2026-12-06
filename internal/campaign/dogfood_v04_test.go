@@ -12,6 +12,7 @@ import (
 )
 
 func TestDogfoodDuplicateCaseIsNonViable(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/dupcase\n\ngo 1.26.0\n")
 	fixture(t, dir, "mode.go", `package dupcase
@@ -59,6 +60,7 @@ func TestDescribe(t *testing.T) {
 }
 
 func TestDogfoodCrashAfterTestStartIsKilled(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/crashkill\n\ngo 1.26.0\n")
 	fixture(t, dir, "lock.go", `package crashkill
@@ -181,6 +183,7 @@ func TestHelper(t *testing.T) {
 }
 
 func TestDogfoodScopedIgnoreAndExcludeMessageLiterals(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/scoped\n\ngo 1.26.0\n")
 	fixture(t, dir, "svc.go", `package scoped
@@ -243,6 +246,7 @@ func TestCheck(t *testing.T) {
 }
 
 func TestDogfoodInfraRetriesRecoversPreTestFlake(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "attempt.marker")
 	fixture(t, dir, "go.mod", "module example.org/flakyinfra\n\ngo 1.26.0\n")
@@ -347,6 +351,7 @@ func TestCovered(t *testing.T) {
 }
 
 func TestDogfoodCheckpointScopedAndResetOnMismatch(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/ckptscope\n\ngo 1.26.0\n")
 	fixture(t, dir, "targetpkg/lib.go", "package targetpkg\nfunc Ready(x int) bool { return x >= 1 }\n")
@@ -446,6 +451,7 @@ func TestOk(t *testing.T) {
 }
 
 func TestDogfoodSwitchCaseNotFalselyPrunedByCoverage(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/swcase\n\ngo 1.26.0\n")
 	fixture(t, dir, "sw.go", `package swcase
@@ -528,6 +534,7 @@ func TestDogfoodImportersSubdirAndTransitive(t *testing.T) {
 }
 
 func TestDogfoodNetworkNoneAllowsLoopbackBlocksExternal(t *testing.T) {
+	skipSlowInShort(t)
 	if err := checkNetworkIsolation(t.Context()); err != nil {
 		t.Skipf("network isolation unavailable in this environment: %v", err)
 	}
@@ -634,6 +641,7 @@ func TestMatchFileGlob(t *testing.T) {
 }
 
 func TestExcludeFilesSkipsMutationsWhileKeepingImports(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/exfile\n\ngo 1.26.0\n")
 	fixture(t, dir, "sample/sample.go", `package sample

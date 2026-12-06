@@ -12,6 +12,8 @@ import (
 )
 
 func TestDogfoodV094ReportOnlyPreservesObservedInputGapAndGenerations(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/cpgen\n\ngo 1.26.0\n")
 	fixture(t, dir, "allow.go", `package cpgen
@@ -164,6 +166,8 @@ func TestAllowed(t *testing.T) {
 }
 
 func TestDogfoodV094RequireReachedDecoupledFromVerifySurvivorsAndConventional(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/reach\n\ngo 1.26.0\n")
 	fixture(t, dir, "gates.go", `package reach
@@ -216,6 +220,8 @@ func TestClamp(t *testing.T) {
 }
 
 func TestDogfoodV094FullGenericOrderedComparison(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/genord\n\ngo 1.26.0\n")
 	fixture(t, dir, "gen.go", `package genord
@@ -259,6 +265,7 @@ func TestGeneric(t *testing.T) {
 }
 
 func TestDogfoodV094QuantizedUint8MulNoFalseInputGap(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/quant\n\ngo 1.26.0\n")
 	fixture(t, dir, "quant.go", `package quant
@@ -332,6 +339,8 @@ func TestDogfoodV094BlockCommentIgnoredInBuildConstraintAndSplitSubprocess(t *te
 }
 
 func TestDogfoodV094PointerReceiverMethodNotEquivalent(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/ptrrecv\n\ngo 1.26.0\n")
 	fixture(t, dir, "amount.go", `package ptrrecv
@@ -381,6 +390,8 @@ func TestRounded(t *testing.T) {
 }
 
 func TestDogfoodV094SourceWitnessBuildConstraintAndBudget(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	// 1. Build tag inheritance on generated witness file.
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/btag\n\ngo 1.26.0\n")
@@ -489,6 +500,7 @@ func TestAll(t *testing.T) {
 }
 
 func TestDogfoodV094DefaultSinceDetectsWeakenedThresholdAssertion(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/weakthresh\n\ngo 1.26.0\n")
 	fixture(t, dir, "rate.go", `package weakthresh
@@ -592,6 +604,7 @@ func TestDogfoodV094OldGoVersionNoticeAndListRequireReached(t *testing.T) {
 }
 
 func TestDogfoodV094MutationReplaysCountsRetries(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "retry-once")
 	fixture(t, dir, "go.mod", "module example.org/retrycnt\n\ngo 1.26.0\n")

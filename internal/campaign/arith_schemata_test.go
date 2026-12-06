@@ -8,6 +8,7 @@ import (
 )
 
 func TestArithmeticSchemataPerCandidateSoundnessAndAuditAndList(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	write := func(name, content string) {
 		t.Helper()
@@ -172,6 +173,8 @@ func TestArithSoundness(t *testing.T) {
 }
 
 func TestBoolSchemataPerCandidateSoundnessAndEdgeCases(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, content string) {
 		t.Helper()

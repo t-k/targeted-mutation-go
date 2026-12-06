@@ -31,10 +31,18 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: go.sum
-      - run: go test -timeout 20m -count=1 ./...
+      # go-test-timing.py records each package's elapsed time in the job summary and
+      # warns when a package passes 60% of the timeout, before it starts to fail.
+      - name: Test
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then python=python; else python=python3; fi
+          "$python" scripts/go-test-timing.py --timeout 20m --warn-ratio 0.6 -count=1 ./...
       - run: go vet ./...
-      - run: go test -race -timeout 20m -count=1 ./...
+      - name: Test with the race detector
         if: matrix.os != 'windows-latest'
+        shell: bash
+        run: python3 scripts/go-test-timing.py --timeout 20m --warn-ratio 0.6 -race -count=1 ./...
       - run: python3 scripts/check-mutants.py
         if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.4'
 

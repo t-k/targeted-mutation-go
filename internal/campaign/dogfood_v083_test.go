@@ -132,6 +132,7 @@ func TestDogfoodV083TestEnvPICT(t *testing.T) {
 }
 
 func TestDogfoodV083RapidNoFailFileDefaultAndOverride(t *testing.T) {
+	skipSlowInShort(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}

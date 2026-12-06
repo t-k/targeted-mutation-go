@@ -10,6 +10,8 @@ import (
 )
 
 func TestEmptyBodyUsesStaticRejectionOnlyWhenGuaranteed(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	data, err := os.ReadFile("../../verification/pict/empty-body.tsv")
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +90,8 @@ func TestEmptyBodyUsesStaticRejectionOnlyWhenGuaranteed(t *testing.T) {
 }
 
 func TestFullComparisonRoutesMatchSourceSemantics(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	data, err := os.ReadFile("../../verification/pict/full-comparison.tsv")
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +228,7 @@ func comparisonResult(op string, order int) bool {
 }
 
 func TestUnconfirmedComparisonProbeFallsBackToSource(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/fallback\n\ngo 1.26.0\n")
 	fixture(t, dir, "label.go", "package fallback\nfunc Label(s string) bool { return s == \"a\" }\n")

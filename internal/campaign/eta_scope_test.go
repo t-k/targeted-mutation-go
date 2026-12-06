@@ -149,6 +149,7 @@ func TestFormatEvaluationETA_PICT(t *testing.T) {
 }
 
 func TestRunEmitsInitialETAAndRespectsQuiet(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.com/eta\n\ngo 1.24\n")
 	fixture(t, dir, "calc.go", `package eta
@@ -231,6 +232,8 @@ func TestPositive(t *testing.T) {
 }
 
 func TestValidateExplicitScopeMatches_PICT(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.com/scopediag\n\ngo 1.24\n")
 	fixture(t, dir, "pkga/a.go", "package pkga\n\nfunc A(x int) bool { return x > 1 }\n")
@@ -419,6 +422,7 @@ func TestEstimateVariablePhaseDurationAndWeakenedSuffix(t *testing.T) {
 }
 
 func TestRunCheckpointResumeOmitsFullyCachedETA(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.com/ckpteta\n\ngo 1.24\n")
 	fixture(t, dir, "calc.go", "package ckpteta\n\nfunc Positive(n int) bool { return n > 0 }\n")

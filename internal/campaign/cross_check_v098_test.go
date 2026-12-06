@@ -12,6 +12,7 @@ import (
 )
 
 func TestCrossCheckCheckpointNestedFixtureDirsInvalidated(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/nestedfix\n\ngo 1.26.0\n")
 	fixture(t, dir, "rule.go", `package nestedfix
@@ -280,6 +281,7 @@ func TestCrossCheckPICTOutcomeAndReachabilityMatrix(t *testing.T) {
 }
 
 func TestCrossCheckRequireReachedSubprocessUnreached(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/subreach\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", `package subreach

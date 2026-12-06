@@ -12,6 +12,7 @@ import (
 )
 
 func TestDogfoodV07BaselineTimeoutFlagAndHint(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/slowbase\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", "package slowbase\nfunc Ok(x int) bool { return x >= 1 }\n")
@@ -144,6 +145,7 @@ func TestChildExit(t *testing.T) {
 }
 
 func TestDogfoodV07CoverageUnreachedEvidence(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/uncov\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", `package uncov
@@ -254,6 +256,7 @@ func TestOk(t *testing.T) {
 }
 
 func TestDogfoodV07InterruptedPartialReportAndCheckpointReportOnly(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/partial\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", `package partial
@@ -315,26 +318,58 @@ func TestF(t *testing.T) {
 		t.Fatalf("expected checkpoint report to match killed=%d, got %+v", fullReport.Killed, roReport)
 	}
 
-	// Test graceful partial report on context cancellation during source mutations.
-	ctx, cancel := context.WithCancel(context.Background())
+	// Test graceful partial report on context cancellation during mutation work. The
+	// first mutated run writes a marker and blocks, so the cancel always lands after
+	// the baseline and while evaluation is in progress.
+	signalDir := t.TempDir()
+	marker := filepath.Join(signalDir, "entered-mutation")
+	releaseMarker := filepath.Join(signalDir, "release-mutation")
+	fixture(t, dir, "lib_test.go", `package partial
+import (
+	"os"
+	"testing"
+	"time"
+)
+func TestF(t *testing.T) {
+	if F(2, 3, 4) != 6 {
+		_ = os.WriteFile(`+"`"+filepath.ToSlash(marker)+"`"+`, []byte("1"), 0o600)
+		for range 150 {
+			if _, err := os.Stat(`+"`"+filepath.ToSlash(releaseMarker)+"`"+`); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("bad")
+	}
+}
+`)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	go func() {
-		// Cancel after baseline + a short slice of mutation work.
-		time.Sleep(1200 * time.Millisecond)
-		cancel()
+		deadline := time.Now().Add(60 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(marker); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}()
 	partialReport, err := Run(ctx, Config{
 		Dir:      dir,
 		Patterns: []string{"."},
 		Full:     true,
 		Jobs:     1,
+		Quiet:    true,
 	})
-	if err == nil && partialReport.Interrupted {
-		if partialReport.Unevaluated <= 0 || partialReport.Incomplete <= 0 || partialReport.Evaluation != "incomplete" {
-			t.Fatalf("expected interrupted report accounting, got %+v", partialReport)
-		}
+	_ = os.WriteFile(releaseMarker, []byte("1"), 0o600)
+	if err != nil {
+		t.Fatalf("expected nil err on interrupted partial report, got %v", err)
 	}
-	// Note: if cancel happened during setup/baseline before mutations started, err != nil is expected;
-	// verify finalizePartialReport directly as well for deterministic coverage of O8.
+	if !partialReport.Interrupted || partialReport.Unevaluated <= 0 || partialReport.Incomplete <= 0 || partialReport.Evaluation != "incomplete" {
+		t.Fatalf("expected interrupted report accounting, got %+v", partialReport)
+	}
+	// Verify finalizePartialReport directly as well for deterministic coverage of O8.
 	s := session{
 		sources:        make([]sourceJob, 3),
 		killGraceStats: &killGraceCounter{},
@@ -357,6 +392,8 @@ func TestF(t *testing.T) {
 }
 
 func TestDogfoodV07FineGrainedIgnoreAndWarnings(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/fineignore\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", `package fineignore

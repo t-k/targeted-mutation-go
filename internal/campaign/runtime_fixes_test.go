@@ -214,6 +214,7 @@ func TestShadow(t *testpkg.T) {}
 }
 
 func TestSuggestProbeAssertionIgnoresParentSetupOnSubtests(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/subtestsetup\n\ngo 1.26.0\n")
 	fixture(t, dir, "ready.go", "package subtestsetup\nfunc Ready(x int) bool { return x >= 1 }\n")

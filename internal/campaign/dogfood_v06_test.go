@@ -12,6 +12,7 @@ import (
 )
 
 func TestDogfoodV06DeletedAllTestsDetectsWeakenedInFullAndSourceOnly(t *testing.T) {
+	skipSlowInShort(t)
 	for _, tc := range []struct {
 		name       string
 		full       bool
@@ -101,6 +102,7 @@ func TestFreeShipping(t *testing.T) {
 }
 
 func TestDogfoodV06SubtestTypoAndAllSkippedValidation(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/subtest\n\ngo 1.26.0\n")
 	fixture(t, dir, "rules.go", `package subtest
@@ -273,6 +275,7 @@ func TestValidateTestRunMatchTopLevelAlternation(t *testing.T) {
 }
 
 func TestDogfoodV06WorkspaceDefaultPatternsAndCanonicalBaselineIDs(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.work", "go 1.26.0\n\nuse (\n\t./rules\n\t./returns\n)\n")
 	fixture(t, dir, "rules/go.mod", "module example.org/rules\n\ngo 1.26.0\n")
@@ -340,6 +343,7 @@ func TestDogfoodV06WorkspaceDefaultPatternsAndCanonicalBaselineIDs(t *testing.T)
 }
 
 func TestDogfoodV06CheckpointReuseAcrossJobsDisplayAndBaseline(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/ckpt\n\ngo 1.26.0\n")
 	fixture(t, dir, "rules.go", "package ckpt\n\nfunc FreeShipping(cents int) bool {\n\treturn cents >= 5000\n}\n")
@@ -412,6 +416,7 @@ func TestDogfoodV06CheckpointReuseAcrossJobsDisplayAndBaseline(t *testing.T) {
 }
 
 func TestDogfoodV06ListSinceWeakenedPreviewAndRuleValidationAndRequireReached(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/misc\n\ngo 1.26.0\n")
 	fixture(t, dir, "rules.go", "package misc\n\nfunc FreeShipping(cents int) bool {\n\treturn cents >= 5000\n}\n\nfunc Uncalled(x int) bool {\n\treturn x > 10\n}\n")

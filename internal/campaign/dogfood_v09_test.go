@@ -18,6 +18,7 @@ func runGitV09(t *testing.T, dir string, args ...string) {
 }
 
 func TestUnusedAndRedundantIgnoreWarnings(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/igwarn\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", `package igwarn
@@ -88,6 +89,8 @@ func TestAll(t *testing.T) {
 }
 
 func TestLikelyEquivalentAnnotations(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/lequiv\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", `package lequiv
@@ -205,6 +208,7 @@ func TestAll(t *testing.T) {
 }
 
 func TestUndoChangesAddedOnlySnippet(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/undoadd\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", `package undoadd
@@ -267,6 +271,7 @@ func Extra(x int) int {
 }
 
 func TestCheckpointMetadataReportsIncludeGeneratedDiff(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/cpgen\n\ngo 1.26.0\n")
 	fixture(t, dir, "calc.go", `package cpgen
@@ -303,6 +308,7 @@ func TestPositive(t *testing.T) {
 }
 
 func TestShardWithExcludeRuleBoundaryPreservesDerivedThreshold(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/shardthresh\n\ngo 1.26.0\n")
 	fixture(t, dir, "tier.go", `package shardthresh
