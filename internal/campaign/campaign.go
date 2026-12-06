@@ -1564,7 +1564,12 @@ func (s *session) runAfterAbnormalExitHook(reason string) {
 	if s.cfg.BuildTimeout > 0 && s.cfg.BuildTimeout < hookTimeout {
 		hookTimeout = s.cfg.BuildTimeout
 	}
-	hookCtx, cancel := context.WithTimeout(context.Background(), hookTimeout)
+	parent := s.runCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	// A hook already running is stopped by the same cancellation as tests.
+	hookCtx, cancel := context.WithTimeout(parent, hookTimeout)
 	defer cancel()
 	cmd := newShellCommand(hookCtx, s.cfg.AfterAbnormalExit)
 	cmd.Dir = s.cfg.Dir
