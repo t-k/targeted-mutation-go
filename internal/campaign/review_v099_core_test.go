@@ -306,3 +306,90 @@ func TestReviewV099RevertIDStableAcrossLineShift(t *testing.T) {
 		t.Fatalf("revert finding ID changed after inserting lines above: %s vs %s", a, b)
 	}
 }
+
+// S4: in the default probe mode, a package main whose boundary is only
+// exercised through a separately built child binary must not get an
+// observation-only INPUT GAP; the real source mutation is killed.
+func TestReviewV099SubprocessPackageProbeGapIsSourceVerified(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a child binary")
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/subproc\n\ngo 1.26.0\n")
+	fixture(t, dir, "main.go", `package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+)
+
+func Allowed(x int) bool { return x >= 10 }
+
+func main() {
+	x, _ := strconv.Atoi(os.Args[1])
+	fmt.Println(Allowed(x))
+}
+`)
+	fixture(t, dir, "main_test.go", `package main
+
+import (
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestBelow(t *testing.T) {
+	if Allowed(5) {
+		t.Fatal("5 allowed")
+	}
+}
+
+func TestBoundaryViaBinary(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "app")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	out, err := exec.Command(bin, "10").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(out)) != "true" {
+		t.Fatalf("10 not allowed: %s", out)
+	}
+}
+`)
+	var warn bytes.Buffer
+	report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"."}, Jobs: 1, Warn: &warn, KilledFindings: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(warn.String(), "subprocess-executing tests detected") {
+		t.Fatalf("expected subprocess detection note in default mode:\n%s", warn.String())
+	}
+	for _, f := range report.Findings {
+		if f.Expression == "x >= 10" && f.Rule == "boundary" && f.Status == "input-gap" {
+			t.Fatalf("observation-only INPUT GAP reported for a boundary the child binary kills: %+v", f)
+		}
+	}
+}
+
+func TestReviewV099OverlayGoFlags(t *testing.T) {
+	cases := []struct {
+		existing, overlay, want string
+		ok                      bool
+	}{
+		{"", "/tmp/o.json", "-overlay=/tmp/o.json", true},
+		{"-mod=mod -tags=x", "/tmp/o.json", "-mod=mod -tags=x -overlay=/tmp/o.json", true},
+		{"-overlay=/user.json", "/tmp/o.json", "", false},
+		{"", "/tmp/with space/o.json", "", false},
+		{"", "", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := overlayGoFlags(tc.existing, tc.overlay)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("overlayGoFlags(%q,%q) = %q,%v; want %q,%v", tc.existing, tc.overlay, got, ok, tc.want, tc.ok)
+		}
+	}
+}

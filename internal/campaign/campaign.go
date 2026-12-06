@@ -158,11 +158,21 @@ type session struct {
 	testPkgsForTarget    map[string][]string
 	activeTestFiles      map[string][]string
 	subprocessTestedPkgs map[string]bool
-	coverage             coverageIndex
-	workerProcs          int
-	baselineTimeout      time.Duration
-	killGraceStats       *killGraceCounter
-	abnormalHookMu       *sync.Mutex
+	// sitePkgs maps a probe site ID to its package import path, and
+	// siteSources holds the original source of files with probe sites, so
+	// probe verdicts in subprocess-tested packages can be confirmed with a
+	// real source edit.
+	sitePkgs    map[int]string
+	siteSources map[string][]byte
+	// propagateOverlay exports the source-edit overlay through GOFLAGS to the
+	// test process, so child binaries the tests build with go build see the
+	// mutation too. Set only for source runs of subprocess-tested packages.
+	propagateOverlay bool
+	coverage         coverageIndex
+	workerProcs      int
+	baselineTimeout  time.Duration
+	killGraceStats   *killGraceCounter
+	abnormalHookMu   *sync.Mutex
 }
 
 type lockedWriter struct {
@@ -547,12 +557,23 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		defer s.journal.Close()
 	}
-	if len(s.sources) > 0 || cfg.Full || cfg.SourceOnly || cfg.Audit > 0 {
+	needsTestDeps := len(s.sources) > 0 || cfg.Full || cfg.SourceOnly || cfg.Audit > 0
+	if needsTestDeps || len(s.sites) > 0 {
 		setup, cancel := context.WithTimeout(ctx, cfg.BuildTimeout)
-		s.testedDeps, s.testPkgsForTarget, s.activeTestFiles = s.resolveTestPackageDeps(setup)
+		testedDeps, testPkgsForTarget, activeTestFiles := s.resolveTestPackageDeps(setup)
 		cancel()
+		// Probe-only runs need subprocess detection too: a child binary built
+		// with go build is not instrumented, so observation-based verdicts in
+		// those packages must be confirmed with a source edit (S4). The
+		// dependency maps themselves stay unset in that mode to keep the
+		// witness and source paths unchanged.
+		detector := s
+		detector.testPkgsForTarget, detector.activeTestFiles = testPkgsForTarget, activeTestFiles
+		if needsTestDeps {
+			s.testedDeps, s.testPkgsForTarget, s.activeTestFiles = testedDeps, testPkgsForTarget, activeTestFiles
+		}
 		var triggerFiles []string
-		s.subprocessTestedPkgs, triggerFiles = s.detectSubprocessTestedPackages()
+		s.subprocessTestedPkgs, triggerFiles = detector.detectSubprocessTestedPackages()
 		if len(s.subprocessTestedPkgs) > 0 && cfg.Warn != nil {
 			pkgs := make([]string, 0, len(s.subprocessTestedPkgs))
 			for p := range s.subprocessTestedPkgs {
@@ -560,13 +581,12 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			}
 			slices.Sort(pkgs)
 			pkgSummary := summarizeList(pkgs, 5)
+			trigger := ""
 			if len(triggerFiles) > 0 {
-				fmt.Fprintf(cfg.Warn, "note: subprocess-executing tests detected for %d target package(s) (%s; triggered by %s); disabling coverage-only source pruning for those package(s)\n",
-					len(pkgs), pkgSummary, summarizeList(triggerFiles, 3))
-			} else {
-				fmt.Fprintf(cfg.Warn, "note: subprocess-executing tests detected for %d target package(s) (%s); disabling coverage-only source pruning for those package(s)\n",
-					len(pkgs), pkgSummary)
+				trigger = "; triggered by " + summarizeList(triggerFiles, 3)
 			}
+			fmt.Fprintf(cfg.Warn, "note: subprocess-executing tests detected for %d target package(s) (%s%s); disabling observation-only verdicts and coverage-only source pruning for those package(s)\n",
+				len(pkgs), pkgSummary, trigger)
 		}
 	}
 	baselineConfig := s
@@ -884,7 +904,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		inScope := len(previous) == 0 || s.findingInScope(productionScope, job.finding)
 		res := s.cachedEdit(job.finding, job.site, job.consumers, func() sourceResult {
 			result := s.replay(ctx, job)
-			return sourceResult{jobResult: result, replays: result.runs}
+			return s.confirmSubprocessSurvivor(ctx, job, sourceResult{jobResult: result, replays: result.runs}, base)
 		})
 		probeProgress.recordScoped(res.finding.Status, inScope)
 		return res
@@ -2374,8 +2394,13 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 				continue
 			}
 			hasSites = true
+			if s.sitePkgs == nil {
+				s.sitePkgs, s.siteSources = make(map[int]string), make(map[string][]byte)
+			}
+			s.siteSources[file.Path] = file.Data
 			for _, site := range file.Sites {
 				site.ID = len(s.sites)
+				s.sitePkgs[site.ID] = pkg.Path
 				s.sites = append(s.sites, site)
 			}
 			replacements = append(replacements, target.Replacement{Path: file.Path, Data: target.Rewrite(file, pkg.Prefix)})
@@ -3508,7 +3533,11 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, testEnv(), "go", args...))
+	env := testEnv()
+	if flags, ok := overlayGoFlags(s.env.GOFLAGS, overlay); ok && s.propagateOverlay {
+		env = testEnv("GOFLAGS=" + flags)
+	}
+	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, env, "go", args...))
 }
 
 func (s *session) reachedConsumers() [][]*consumer {
@@ -3558,7 +3587,7 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 			if !s.enabled(job.finding) {
 				continue
 			}
-			if job.predicted && !s.cfg.VerifySurvivors && !s.cfg.Conventional {
+			if job.predicted && !s.cfg.VerifySurvivors && !s.cfg.Conventional && !s.siteSubprocessTested(site) {
 				if len(reached) > 0 {
 					pkgs := make([]string, 0, len(reached))
 					for _, bin := range reached {

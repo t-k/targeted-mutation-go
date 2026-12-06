@@ -204,6 +204,7 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 	overlayFile := filepath.Join(dir, fmt.Sprintf("source-%d.go", len(s.testOverlays)))
 	serial := *s
 	serial.cfg.Jobs = 1
+	serial.propagateOverlay = s.subprocessTestedPkgs[job.pkgPath]
 
 	// If baseline coverage proves this AST edit lies entirely inside uncovered code,
 	// verify compilation without starting TestMain / external test dependencies.
