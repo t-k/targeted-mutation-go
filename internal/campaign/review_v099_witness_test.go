@@ -385,3 +385,31 @@ func TestReviewV099FirstVerifiedSourceWitness(t *testing.T) {
 		t.Fatalf("error must stop the search: %v, tried %v", err, tried)
 	}
 }
+
+// witness検証のエラーは未処理のジョブにだけ追記し、Incompleteは影響件数だけ増やす。
+func TestReviewV099WitnessGroupErrorOnlyMarksPendingJobs(t *testing.T) {
+	report := &Report{Findings: []Finding{
+		{ID: "a", Detail: "existing note"},
+		{ID: "b", Witness: &Witness{Verified: true}},
+		{ID: "c"},
+	}}
+	jobs := []witnessJob{{index: 0}, {index: 1}, {index: 2}}
+	markWitnessGroupError(report, jobs, map[int]bool{1: true}, errors.New("context canceled"))
+	if got := report.Findings[0].Detail; got != "existing note; witness verification: context canceled" {
+		t.Fatalf("detail must be appended, got %q", got)
+	}
+	if got := report.Findings[1].Detail; got != "" {
+		t.Fatalf("verified job must keep its detail, got %q", got)
+	}
+	if got := report.Findings[2].Detail; got != "witness verification: context canceled" {
+		t.Fatalf("pending job must get the error, got %q", got)
+	}
+	if report.Incomplete != 2 {
+		t.Fatalf("Incomplete = %d, want 2", report.Incomplete)
+	}
+	f := Finding{Detail: "kept"}
+	appendFindingDetail(&f, "source witness verification: boom")
+	if f.Detail != "kept; source witness verification: boom" {
+		t.Fatalf("source witness detail must be appended, got %q", f.Detail)
+	}
+}
