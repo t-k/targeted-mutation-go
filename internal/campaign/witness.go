@@ -69,7 +69,7 @@ func (s *session) verifySourceWitnesses(ctx context.Context, report *Report) {
 	for i, tested := range results {
 		f := &report.Findings[candidates[i].index]
 		if tested.err != nil {
-			f.Detail = "source witness verification: " + tested.err.Error()
+			appendFindingDetail(f, "source witness verification: "+tested.err.Error())
 			report.Incomplete++
 		} else {
 			f.SourceWitness = tested.witness
@@ -109,13 +109,32 @@ func (s *session) verifyWitnesses(ctx context.Context, report *Report, probes []
 		if len(jobs) == 0 || ctx.Err() != nil {
 			continue
 		}
-		if err := s.verifyWitnessGroup(ctx, report, pkg, jobs); err != nil {
-			for _, job := range jobs {
-				report.Findings[job.index].Detail = "witness verification: " + err.Error()
-			}
-			report.Incomplete++
+		done := make(map[int]bool, len(jobs))
+		if err := s.verifyWitnessGroup(ctx, report, pkg, jobs, done); err != nil {
+			markWitnessGroupError(report, jobs, done, err)
 		}
 	}
+}
+
+// markWitnessGroupError attaches a group-level verification error only to the
+// jobs that had not reached a verdict, keeping earlier details, and counts each
+// affected finding as incomplete.
+func markWitnessGroupError(report *Report, jobs []witnessJob, done map[int]bool, err error) {
+	for _, job := range jobs {
+		if done[job.index] {
+			continue
+		}
+		appendFindingDetail(&report.Findings[job.index], "witness verification: "+err.Error())
+		report.Incomplete++
+	}
+}
+
+func appendFindingDetail(f *Finding, message string) {
+	if f.Detail == "" {
+		f.Detail = message
+		return
+	}
+	f.Detail += "; " + message
 }
 
 func witnessCode(w *Witness) string {
@@ -168,7 +187,7 @@ func witnessParamAndCode(job witnessJob, w *Witness, prefix string, idents shado
 	return param, witnessAssertionCode(w, param, gotVar, idents.hasBool)
 }
 
-func (s *session) verifyWitnessGroup(ctx context.Context, report *Report, pkg target.Package, jobs []witnessJob) error {
+func (s *session) verifyWitnessGroup(ctx context.Context, report *Report, pkg target.Package, jobs []witnessJob, done map[int]bool) error {
 	dir, err := os.MkdirTemp(s.scratch, "witness-")
 	if err != nil {
 		return err
@@ -208,9 +227,10 @@ func (s *session) verifyWitnessGroup(ctx context.Context, report *Report, pkg ta
 				return ctx.Err()
 			}
 			if singleErr := s.verifyWitnessSingle(ctx, report, pkg, path, dir, idents, job); singleErr != nil {
-				report.Findings[job.index].Detail = "witness verification: " + singleErr.Error()
+				appendFindingDetail(&report.Findings[job.index], "witness verification: "+singleErr.Error())
 				report.Incomplete++
 			}
+			done[job.index] = true
 		}
 		return nil
 	}
@@ -218,6 +238,7 @@ func (s *session) verifyWitnessGroup(ctx context.Context, report *Report, pkg ta
 		if err := s.runWitnessVerification(ctx, report, dir, &bin, job); err != nil {
 			return err
 		}
+		done[job.index] = true
 	}
 	return nil
 }
@@ -248,7 +269,7 @@ func (s *session) runWitnessVerification(ctx context.Context, report *Report, di
 	// An original failure or absent witness stays explicitly unverified.
 	base := s.runBinary(ctx, bin, "", "", job.test)
 	if base.kind != "passed" || !slices.Contains(base.tests, job.test) {
-		report.Findings[job.index].Detail = "generated witness did not pass on the original"
+		appendFindingDetail(&report.Findings[job.index], "generated witness did not pass on the original")
 		report.Incomplete++
 		return nil
 	}
@@ -275,12 +296,20 @@ func (s *session) runWitnessVerification(ctx context.Context, report *Report, di
 				if srcPkg.Name == "got" || witnessUsesIdent(qualifiedCall, "got") {
 					gotVar = "tmtGot"
 				}
-				f.Witness.Call = qualifiedCall
-				f.Witness.Code = witnessAssertionCode(f.Witness, param, gotVar, false)
+				candidate := *f.Witness
+				candidate.Call = qualifiedCall
+				candidate.Code = witnessAssertionCode(&candidate, param, gotVar, false)
+				ok, err := s.verifyExternalProbeWitness(ctx, dir, targetPkg, srcPkg, job, param, candidate.Code)
+				if err != nil {
+					return err
+				}
+				if ok {
+					f.Witness.Call, f.Witness.Code = candidate.Call, candidate.Code
+				}
 			}
 		}
 	} else {
-		f.Detail = "generated witness did not fail on the applied mutant"
+		appendFindingDetail(f, "generated witness did not fail on the applied mutant")
 		report.Incomplete++
 	}
 	return nil
@@ -352,4 +381,45 @@ func (s *session) externalWitnessTarget(sourceFile string) (target.Package, bool
 		}
 	}
 	return target.Package{}, false
+}
+
+// verifyExternalProbeWitness builds the package-qualified assertion inside the
+// external test package and checks that it passes on the original and fails on
+// the applied mutant, so the code shown as verified compiles where it is meant
+// to be pasted. A build failure or an unexpected outcome returns false.
+func (s *session) verifyExternalProbeWitness(ctx context.Context, rootDir string, ext, src target.Package, job witnessJob, param, code string) (bool, error) {
+	dir, err := os.MkdirTemp(rootDir, "external-")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(ext.Dir, "tmt_external_"+strings.ToLower(src.Prefix)+"_witness_test.go")
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		return false, nil
+	}
+	test := job.test + "External"
+	source := fmt.Sprintf("package %s\nimport (\n\ttmtWitnessTesting \"testing\"\n\t%s %q\n)\nfunc %s(%s *tmtWitnessTesting.T) {\n%s\n}\n",
+		ext.Name, src.Name, src.Path, test, param, code)
+	overlay, err := makeOverlay(dir, append(slices.Clone(s.replacements), target.Replacement{Path: path, Data: []byte(source)}))
+	if err != nil {
+		return false, err
+	}
+	bin := consumer{pkg: ext.Path, dir: ext.Dir, binary: filepath.Join(dir, "external.test")}
+	if err := s.build(ctx, overlay, &bin, 1); err != nil {
+		return false, ctx.Err()
+	}
+	base := s.runBinary(ctx, &bin, "", "", test)
+	if base.kind != "passed" || !slices.Contains(base.tests, test) {
+		return false, ctx.Err()
+	}
+	trace, err := newTrace(dir, len(s.sites))
+	if err != nil {
+		return false, err
+	}
+	mutated := s.runBinary(ctx, &bin, trace, selector(job.probe.site, job.probe.candidate), test)
+	flags, err := readFlags(trace, job.probe.site.ID)
+	if err != nil {
+		return false, err
+	}
+	return mutated.kind == "failed" && flags&24 == 24 && slices.Contains(mutated.failed, test), ctx.Err()
 }

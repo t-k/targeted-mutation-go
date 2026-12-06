@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -56,7 +57,10 @@ func gitScope(ctx context.Context, dir, revision string, undo bool) (target.Scop
 		if err != nil {
 			return nil, nil, err
 		}
-		matches := hunkHeader.FindAllSubmatch(patch, -1)
+		matches, err := parseHunks(name, patch)
+		if err != nil {
+			return nil, nil, err
+		}
 		if len(matches) == 0 && bytes.Contains(patch, []byte("Binary files ")) {
 			scope[path] = []target.Span{{Start: 1, End: math.MaxInt}}
 			continue
@@ -191,8 +195,22 @@ func gitBase(ctx context.Context, dir, revision string) (root, commit string, er
 	return root, strings.TrimSpace(string(commitText)), nil
 }
 
+// gitOutputConfig neutralizes user Git settings that change the textual shape
+// of the output this package parses (color escapes, path quoting, a/ b/
+// prefixes, cwd-relative paths, merged hunks). Command-line -c options take
+// precedence over GIT_CONFIG_PARAMETERS and every config file.
+var gitOutputConfig = []string{
+	"-c", "color.ui=never",
+	"-c", "color.diff=never",
+	"-c", "core.quotePath=false",
+	"-c", "diff.noprefix=false",
+	"-c", "diff.mnemonicPrefix=false",
+	"-c", "diff.relative=false",
+	"-c", "diff.interHunkContext=0",
+}
+
 func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(ctx, "git", append(slices.Clone(gitOutputConfig), args...)...)
 	cmd.Dir = dir
 	outcome := configureProcess(cmd)
 	out, err := outputWithCleanup(ctx, cmd, 0, outcome)
@@ -203,4 +221,24 @@ func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 		return nil, fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return out, nil
+}
+
+// parseHunks parses unified-diff hunk headers. A patch whose hunk-like lines
+// do not all match (for example because a color escape was injected) is an
+// error rather than an empty scope, so a PR gate never passes silently.
+func parseHunks(name string, patch []byte) ([][][]byte, error) {
+	matches := hunkHeader.FindAllSubmatch(patch, -1)
+	if bytes.IndexByte(patch, 0x1b) >= 0 {
+		return nil, fmt.Errorf("cannot parse Git diff for %s: output contains terminal escape sequences", name)
+	}
+	headers := 0
+	for line := range bytes.SplitSeq(patch, []byte{'\n'}) {
+		if bytes.HasPrefix(line, []byte("@@")) {
+			headers++
+		}
+	}
+	if headers != len(matches) {
+		return nil, fmt.Errorf("cannot parse Git diff for %s: parsed %d of %d hunk headers", name, len(matches), headers)
+	}
+	return matches, nil
 }

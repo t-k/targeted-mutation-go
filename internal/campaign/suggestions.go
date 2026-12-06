@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/t-k/targeted-mutation-go/internal/analysis"
 	"github.com/t-k/targeted-mutation-go/internal/target"
@@ -40,15 +41,43 @@ func (s *session) suggestAssertions(ctx context.Context, report *Report, jobs []
 		if !ok || f.Status != "assertion-gap" || ctx.Err() != nil {
 			continue
 		}
-		bounded, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
-		s.suggestProbeAssertion(bounded, f, job)
+		// Each run is already bounded by cfg.Timeout; this is the separate
+		// total budget for all runs spent on one gap.
+		bounded, cancel := context.WithTimeout(ctx, suggestionBudget(s.cfg.Timeout))
+		trials, reason := s.suggestProbeAssertion(bounded, f, job)
+		if reason == "" && bounded.Err() != nil {
+			reason = "time budget exhausted"
+		}
 		cancel()
+		if reason != "" && ctx.Err() == nil {
+			appendFindingDetail(f, fmt.Sprintf("assertion suggestions incomplete: %s after %d trials; remaining tests were not examined", reason, trials))
+		}
 	}
 }
 
-func (s *session) suggestProbeAssertion(ctx context.Context, f *Finding, job probeJob) {
-	const maxTrials = 32
-	trials := 0
+const (
+	maxSuggestionTrials     = 32
+	suggestionBudgetRuns    = 16
+	maxSuggestionBudgetSpan = 10 * time.Minute
+)
+
+// suggestionBudget is the total time one assertion gap may spend on
+// suggestion runs: several per-run timeouts, capped so a large timeout does
+// not stall the report.
+func suggestionBudget(perRun time.Duration) time.Duration {
+	return max(min(perRun*suggestionBudgetRuns, maxSuggestionBudgetSpan), perRun+perRun/2)
+}
+
+// suggestProbeAssertion returns the number of trials used and, when it
+// stopped before examining every candidate test, why.
+func (s *session) suggestProbeAssertion(ctx context.Context, f *Finding, job probeJob) (trials int, reason string) {
+	const maxTrials = maxSuggestionTrials
+	stop := func() (int, string) {
+		if ctx.Err() != nil {
+			return trials, "time budget exhausted"
+		}
+		return trials, fmt.Sprintf("trial limit %d reached", maxTrials)
+	}
 	for _, bin := range job.consumers {
 		// TestMain or initialization can touch a site without any selected test.
 		base, outside, ok := s.observeTest(ctx, bin, job.site.ID, "^$", "")
@@ -59,7 +88,7 @@ func (s *session) suggestProbeAssertion(ctx context.Context, f *Finding, job pro
 		parentStatus := make(map[string]uint8)
 		for _, name := range leafTests(bin.tests) {
 			if trials == maxTrials || ctx.Err() != nil {
-				return
+				return stop()
 			}
 			skipLeaf := false
 			for idx := strings.IndexByte(name, '/'); idx >= 0; {
@@ -74,7 +103,7 @@ func (s *session) suggestProbeAssertion(ctx context.Context, f *Finding, job pro
 					} else if job.candidate.Infects(job.site.Op, parentSeen) {
 						state = 2
 						if trials == maxTrials || ctx.Err() != nil {
-							return
+							return stop()
 						}
 						trials++
 						s.recordSuggestedAssertion(ctx, f, bin, job, ancestor)
@@ -88,7 +117,7 @@ func (s *session) suggestProbeAssertion(ctx context.Context, f *Finding, job pro
 					break
 				}
 				if trials == maxTrials || ctx.Err() != nil {
-					return
+					return stop()
 				}
 				next := strings.IndexByte(name[idx+1:], '/')
 				if next < 0 {
@@ -98,7 +127,7 @@ func (s *session) suggestProbeAssertion(ctx context.Context, f *Finding, job pro
 			}
 			if skipLeaf || trials == maxTrials || ctx.Err() != nil {
 				if trials == maxTrials || ctx.Err() != nil {
-					return
+					return stop()
 				}
 				continue
 			}
@@ -106,6 +135,7 @@ func (s *session) suggestProbeAssertion(ctx context.Context, f *Finding, job pro
 			s.recordSuggestedAssertion(ctx, f, bin, job, name)
 		}
 	}
+	return trials, ""
 }
 
 func (s *session) recordSuggestedAssertion(ctx context.Context, f *Finding, bin *consumer, job probeJob, name string) {

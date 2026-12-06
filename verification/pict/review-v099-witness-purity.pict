@@ -1,0 +1,7 @@
+CallKind: builtin_pure, builtin_impure, allowlisted_pkg, foreign_pkg, same_pkg_func, method, func_value
+Location: edited_file, other_file, transitive
+Version: original, mutated
+CalleePurity: pure, impure, na
+
+IF [CallKind] = "same_pkg_func" THEN [CalleePurity] <> "na" ELSE [CalleePurity] = "na";
+IF [Version] = "mutated" THEN [Location] = "edited_file";
