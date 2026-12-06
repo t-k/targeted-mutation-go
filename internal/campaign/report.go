@@ -59,11 +59,11 @@ type Capabilities struct {
 }
 
 type Report struct {
-	Schema            int                   `json:"schema"`
-	Capabilities      *Capabilities         `json:"capabilities,omitempty"`
-	Evaluation        string                `json:"evaluation,omitempty"`
-	BaselineFailure   *BaselineFailure      `json:"baseline_failure,omitempty"`
-	Shard             *ShardInfo            `json:"shard,omitempty"`
+	Schema            int                    `json:"schema"`
+	Capabilities      *Capabilities          `json:"capabilities,omitempty"`
+	Evaluation        string                 `json:"evaluation,omitempty"`
+	BaselineFailure   *BaselineFailure       `json:"baseline_failure,omitempty"`
+	Shard             *ShardInfo             `json:"shard,omitempty"`
 	MutantsRun        int                    `json:"mutants_run"`
 	Survived          int                    `json:"survived"`
 	WeakenedTests     int                    `json:"weakened_tests,omitempty"`
@@ -89,12 +89,16 @@ type Report struct {
 	KillGraceExpired  int                    `json:"kill_grace_expired"`
 	WeakenedCheck     *WeakenedCheckPreview  `json:"weakened_check,omitempty"`
 	WeakenedChecks    *WeakenedChecksSummary `json:"weakened_checks,omitempty"`
-	WitnessFiles      []WitnessFile         `json:"witness_files,omitempty"`
-	Findings          []Finding             `json:"findings"`
-	WorkspaceDirs     []string              `json:"-"`
-	Scoped            bool                  `json:"-"`
-	EvaluatedIDs      map[string]bool       `json:"-"`
-	EvaluatedFiles    map[string]bool       `json:"-"`
+	WitnessFiles      []WitnessFile          `json:"witness_files,omitempty"`
+	Findings          []Finding              `json:"findings"`
+	WorkspaceDirs     []string               `json:"-"`
+	// ProjectDir is the directory findings are relative to when it differs
+	// from the --dir the CLI was given (e.g. --report-only resolves the
+	// directory recorded in the checkpoint). Empty means cfg.Dir.
+	ProjectDir     string          `json:"-"`
+	Scoped         bool            `json:"-"`
+	EvaluatedIDs   map[string]bool `json:"-"`
+	EvaluatedFiles map[string]bool `json:"-"`
 }
 
 func (r *Report) Reconcile() {

@@ -213,7 +213,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		if cfg.CheckpointReset {
 			return report, fmt.Errorf("--report-only is incompatible with --checkpoint-reset-on-mismatch")
 		}
-		saved, meta, err := checkpoint.ReadLatestWithMetadata[checkpointFinding](cfg.Checkpoint)
+		saved, meta, latest, err := checkpoint.ReadLatestWithStatus[checkpointFinding](cfg.Checkpoint)
 		if err != nil {
 			return report, err
 		}
@@ -238,8 +238,20 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				report.WeakenedChecks = &wc
 			}
 		}
+		// A generation is complete only when the run that wrote it committed the
+		// generation marker with complete=true. Interrupted runs never commit,
+		// and journals from older versions lack the marker; both are reported
+		// as incomplete so the exit code and SARIF do not claim a finished run.
+		completeRun := latest.Committed && meta["complete"] == "true"
 		if cfg.Warn != nil {
-			fmt.Fprintln(cfg.Warn, "note: --report-only renders cached checkpoint verdicts only and does not verify whether all candidates were evaluated")
+			switch {
+			case !latest.Committed:
+				fmt.Fprintf(cfg.Warn, "warning: the latest checkpoint run was interrupted; showing %d cached verdict(s), remaining candidates are unevaluated (report marked incomplete)\n", len(saved))
+			case !completeRun:
+				fmt.Fprintln(cfg.Warn, "warning: checkpoint was written by an older version without a completion marker; report marked incomplete (rerun without --report-only to refresh it)")
+			default:
+				fmt.Fprintln(cfg.Warn, "note: --report-only renders cached checkpoint verdicts from the last completed run")
+			}
 		}
 		roDir := cfg.Dir
 		if recordedDir := meta["dir"]; recordedDir != "" {
@@ -255,6 +267,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		roCfg := cfg
 		roCfg.Dir = roDir
+		report.ProjectDir = roDir
 		roEnv, _ := environment(ctx, roDir)
 		findings := make([]Finding, len(saved))
 		provisionalCount := 0
@@ -283,6 +296,18 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					report.Unreached = n
 				}
 			}
+		}
+		if n, parseErr := strconv.Atoi(meta["unevaluated"]); parseErr == nil && n > 0 {
+			report.Unevaluated += n
+			report.Incomplete = max(report.Incomplete, 1)
+		}
+		if n, parseErr := strconv.Atoi(meta["incomplete"]); parseErr == nil && n > report.Incomplete {
+			report.Incomplete = n
+		}
+		if !completeRun {
+			report.Interrupted = true
+			report.Evaluation = "incomplete"
+			report.Incomplete = max(report.Incomplete, 1)
 		}
 		if provisionalCount > 0 {
 			report.Interrupted = true
@@ -2133,17 +2158,26 @@ func checkpointReportMeta(report *Report) map[string]string {
 	if report == nil {
 		return nil
 	}
-	var out map[string]string
+	// complete marks a generation written by a run that finished (generation
+	// markers are only written on non-interrupted paths); --report-only treats
+	// committed generations without it (older versions) as incomplete.
+	out := map[string]string{}
+	if !report.Interrupted {
+		out["complete"] = "true"
+	}
 	if report.WeakenedChecks != nil {
 		if raw, err := json.Marshal(report.WeakenedChecks); err == nil {
-			out = map[string]string{"weakened_checks": string(raw)}
+			out["weakened_checks"] = string(raw)
 		}
 	}
 	if report.Unreached > 0 {
-		if out == nil {
-			out = make(map[string]string, 1)
-		}
 		out["unreached"] = strconv.Itoa(report.Unreached)
+	}
+	if report.Incomplete > 0 {
+		out["incomplete"] = strconv.Itoa(report.Incomplete)
+	}
+	if report.Unevaluated > 0 {
+		out["unevaluated"] = strconv.Itoa(report.Unevaluated)
 	}
 	return out
 }

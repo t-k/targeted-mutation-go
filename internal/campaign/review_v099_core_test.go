@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/t-k/targeted-mutation-go/internal/checkpoint"
 )
 
 // M1: session-volatile environment variables must not invalidate a checkpoint,
@@ -210,4 +212,64 @@ func mutateForFingerprint(v reflect.Value) bool {
 		return false
 	}
 	return true
+}
+
+func writeReportOnlyJournal(t *testing.T, path string, findings []Finding, commit bool, meta map[string]string) {
+	t.Helper()
+	j, err := checkpoint.Open[checkpointFinding](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range findings {
+		if err := j.Put(f.ID, checkpointFinding{Finding: f}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if commit {
+		if err := j.MarkGenerationWithMeta(meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// S1: --report-only over an interrupted (uncommitted) generation must be
+// reported as incomplete so the exit code and SARIF executionSuccessful do not
+// claim a finished campaign.
+func TestReviewV099ReportOnlyInterruptedGenerationIsIncomplete(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.com/ro\n\ngo 1.22\n")
+	fixture(t, dir, "a.go", "package ro\n")
+	killed := Finding{ID: "id-1", Status: "killed", File: "a.go", Line: 1}
+	cases := []struct {
+		name           string
+		commit         bool
+		meta           map[string]string
+		wantIncomplete bool
+	}{
+		{"committed-complete", true, map[string]string{"complete": "true"}, false},
+		{"uncommitted", false, nil, true},
+		{"legacy-committed-without-complete-marker", true, nil, true},
+		{"committed-with-recorded-unevaluated", true, map[string]string{"complete": "true", "unevaluated": "4"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cp.jsonl")
+			writeReportOnlyJournal(t, path, []Finding{killed}, tc.commit, tc.meta)
+			var warn strings.Builder
+			report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"./..."}, Checkpoint: path, ReportOnly: true, Warn: &warn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := report.Incomplete > 0 && report.Interrupted
+			if tc.name == "committed-with-recorded-unevaluated" {
+				got = report.Incomplete > 0 && report.Unevaluated == 4
+			}
+			if got != tc.wantIncomplete {
+				t.Fatalf("incomplete=%d interrupted=%v unevaluated=%d evaluation=%q; want incomplete=%v\nwarn: %s", report.Incomplete, report.Interrupted, report.Unevaluated, report.Evaluation, tc.wantIncomplete, warn.String())
+			}
+		})
+	}
 }

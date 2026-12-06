@@ -257,7 +257,27 @@ func ReadLatestWithMetadata[T any](path string) ([]T, map[string]string, error) 
 	return readWithMetadata[T](path, true)
 }
 
+// LatestStatus describes the latest generation returned by ReadLatestWithStatus.
+type LatestStatus struct {
+	// Committed is true when the latest generation ended with a generation
+	// marker, i.e. the run that wrote it finished. An interrupted run never
+	// writes the marker, so its records are a partial view of the campaign.
+	Committed bool
+}
+
+// ReadLatestWithStatus behaves like ReadLatestWithMetadata and also reports
+// whether the latest generation was committed.
+func ReadLatestWithStatus[T any](path string) ([]T, map[string]string, LatestStatus, error) {
+	var status LatestStatus
+	out, meta, err := readWithMetadataStatus[T](path, true, &status)
+	return out, meta, status, err
+}
+
 func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]string, error) {
+	return readWithMetadataStatus[T](path, latestOnly, nil)
+}
+
+func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestStatus) ([]T, map[string]string, error) {
 	file, err := openReadOnly(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("checkpoint %s: %w", path, err)
@@ -363,6 +383,9 @@ func readWithMetadata[T any](path string, latestOnly bool) ([]T, map[string]stri
 		default:
 			return nil, nil, fmt.Errorf("checkpoint %s: %w: unknown record kind %q on line %d", path, ErrCorrupt, r.Kind, lineNumber)
 		}
+	}
+	if status != nil {
+		status.Committed = maxGen > 0 && committedGen[maxGen]
 	}
 	outMeta := maps.Clone(h.Metadata)
 	if latestOnly {

@@ -402,7 +402,11 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	case "markdown":
 		err = reporting.WriteMarkdownWithOptions(out, report, reporting.MarkdownOptions{Summary: *markdownSummary})
 	case "sarif":
-		err = reporting.WriteSARIF(out, report, findingID, buildSARIFPaths(cfg.Dir, report.WorkspaceDirs))
+		sarifDir := cfg.Dir
+		if report.ProjectDir != "" {
+			sarifDir = report.ProjectDir
+		}
+		err = reporting.WriteSARIF(out, report, findingID, buildSARIFPaths(sarifDir, report.WorkspaceDirs))
 	default:
 		err = writeText(out, report, *showNonViable)
 	}
