@@ -10,6 +10,12 @@ import (
 	PROBEunsafe "unsafe"
 )
 
+// The package under test may declare its own true or false, so probes never name them.
+const (
+	PROBETrue  = 0 == 0
+	PROBEFalse = 0 != 0
+)
+
 type PROBEInteger interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr
 }

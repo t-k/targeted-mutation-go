@@ -23,14 +23,14 @@ func PROBELogic(site int, origOp uint64, leftFn, rightFn func() PROBEBoolType) P
 			if origOp == 1 {
 				if l {
 					PROBERecord(&state.slots[site*5], 24)
-					return true
+					return PROBETrue
 				}
 				PROBERecord(&state.slots[site*5], 24)
 				return rightFn()
 			}
 			if !l {
 				PROBERecord(&state.slots[site*5], 24)
-				return false
+				return PROBEFalse
 			}
 			PROBERecord(&state.slots[site*5], 24)
 			return rightFn()
@@ -58,10 +58,10 @@ func PROBELogic(site int, origOp uint64, leftFn, rightFn func() PROBEBoolType) P
 			return !orig
 		case 5:
 			PROBERecord(&state.slots[site*5], 24)
-			return false
+			return PROBEFalse
 		case 6:
 			PROBERecord(&state.slots[site*5], 24)
-			return true
+			return PROBETrue
 		}
 		if origOp == 1 {
 			return leftFn() && rightFn()
@@ -73,25 +73,25 @@ func PROBELogic(site int, origOp uint64, leftFn, rightFn func() PROBEBoolType) P
 	if origOp == 1 {
 		if !l {
 			PROBERecord(&state.slots[site*5], 1)
-			return false
+			return PROBEFalse
 		}
 		r := rightFn()
 		if !r {
 			PROBERecord(&state.slots[site*5], 2)
-			return false
+			return PROBEFalse
 		}
 		PROBERecord(&state.slots[site*5], 4)
-		return true
+		return PROBETrue
 	}
 	if l {
 		PROBERecord(&state.slots[site*5], 1)
-		return true
+		return PROBETrue
 	}
 	r := rightFn()
 	if r {
 		PROBERecord(&state.slots[site*5], 2)
-		return true
+		return PROBETrue
 	}
 	PROBERecord(&state.slots[site*5], 4)
-	return false
+	return PROBEFalse
 }
