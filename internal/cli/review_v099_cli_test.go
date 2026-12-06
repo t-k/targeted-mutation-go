@@ -410,3 +410,163 @@ func TestReviewV099TextUsesReconciledCounts(t *testing.T) {
 		t.Fatalf("summary must not recount findings, got:\n%s", out.String())
 	}
 }
+
+func readReviewV099PICT(t *testing.T, name string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile("../../verification/pict/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n")[1:] {
+		rows = append(rows, strings.Split(strings.TrimRight(line, "\r"), "\t"))
+	}
+	if len(rows) == 0 {
+		t.Fatalf("empty PICT table %s", name)
+	}
+	return rows
+}
+
+// PICT: verification/pict/review-v099-cli-explain.pict (seed: .seed.tsv).
+func TestReviewV099ExplainInputPICT(t *testing.T) {
+	for _, row := range readReviewV099PICT(t, "review-v099-cli-explain.tsv") {
+		from, stdinKind, cacheState := row[0], row[1], row[2]
+		t.Run(strings.Join(row, "/"), func(t *testing.T) {
+			t.Setenv("TMT_CACHE_DIR", t.TempDir())
+			dir := t.TempDir()
+			writeV094File(t, dir, "go.mod", "module example.org/pict\n\ngo 1.26.0\n")
+			switch cacheState {
+			case "present":
+				if err := writeLastReportCache(dir, mustUnmarshalReport(t, reviewV099ExplainReport("cache.go"))); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt":
+				p, err := cachedReportPath(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte("{corrupt"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var stdinBytes []byte
+			switch stdinKind {
+			case "empty":
+				stdinBytes = []byte(" \n")
+			case "invalid":
+				stdinBytes = []byte("{not-json")
+			case "valid_json":
+				stdinBytes = reviewV099ExplainReport("stdin.go")
+			case "valid_jsonl":
+				stdinBytes = []byte(`{"schema":1,"type":"finding","id":"id-explain-111","finding":{"id":"id-explain-111","status":"input-gap","file":"stdin.go","line":10,"column":5,"rule":"boundary"}}` + "\n")
+			}
+			var in *bytes.Reader
+			args := []string{"explain", "id-explain-111", "--dir", dir}
+			switch from {
+			case "dash":
+				args = append(args, "--from", "-")
+			case "file_valid":
+				p := filepath.Join(t.TempDir(), "r.json")
+				if err := os.WriteFile(p, reviewV099ExplainReport("file.go"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, "--from", p)
+			case "file_missing":
+				args = append(args, "--from", filepath.Join(t.TempDir(), "missing.json"))
+			}
+			var out, errOut bytes.Buffer
+			var code int
+			if stdinKind == "nil" {
+				code = ExecuteWithStdin(context.Background(), args, nil, &out, &errOut)
+			} else {
+				in = bytes.NewReader(stdinBytes)
+				code = ExecuteWithStdin(context.Background(), args, in, &out, &errOut)
+			}
+			if from != "dash" && in != nil && in.Len() != len(stdinBytes) {
+				t.Fatalf("stdin consumed without --from -")
+			}
+			wantOK := func(file string) {
+				t.Helper()
+				if code != 0 || !strings.Contains(out.String(), file+":10:5") {
+					t.Fatalf("want %s, code=%d out=%q err=%q", file, code, out.String(), errOut.String())
+				}
+			}
+			wantErr := func(substr string) {
+				t.Helper()
+				if code != 1 || !strings.Contains(errOut.String(), substr) {
+					t.Fatalf("want error containing %q, code=%d out=%q err=%q", substr, code, out.String(), errOut.String())
+				}
+			}
+			switch from {
+			case "file_valid":
+				wantOK("file.go")
+			case "file_missing":
+				wantErr("read report")
+			case "dash":
+				switch stdinKind {
+				case "nil", "empty":
+					wantErr("--from -")
+				case "invalid":
+					wantErr("parse report")
+				default:
+					wantOK("stdin.go")
+				}
+			case "unset":
+				switch cacheState {
+				case "present":
+					wantOK("cache.go")
+				case "absent":
+					wantErr("--from -")
+				case "corrupt":
+					wantErr("parse cached report")
+				}
+			}
+		})
+	}
+}
+
+// PICT: verification/pict/review-v099-cli-mdsummary.pict (seed: .seed.tsv).
+func TestReviewV099MarkdownSummaryPICT(t *testing.T) {
+	for _, row := range readReviewV099PICT(t, "review-v099-cli-mdsummary.tsv") {
+		cfgFormat, cfgSummary, cliFormat, cliSummary := row[0], row[1], row[2], row[3]
+		t.Run(strings.Join(row, "/"), func(t *testing.T) {
+			var fc fileConfig
+			if cfgFormat != "none" {
+				fc.Format = strPtr(cfgFormat)
+			}
+			if cfgSummary != "unset" {
+				v := cfgSummary == "true"
+				fc.MarkdownSummary = &v
+			}
+			setFlags := map[string]bool{}
+			format, summary := "text", false
+			if cliFormat != "unset" {
+				setFlags["format"] = true
+				format = cliFormat
+			}
+			if cliSummary == "true" {
+				setFlags["markdown-summary"] = true
+				summary = true
+			}
+			var cfg campaign.Config
+			baseline, showNonViable, ignore := "", false, false
+			fc.apply(&cfg, &format, &baseline, &showNonViable, &summary, &ignore, setFlags)
+			err := validateReportFormat(format, summary)
+
+			wantFormat := "text"
+			if cliFormat != "unset" {
+				wantFormat = cliFormat
+			} else if cfgFormat != "none" {
+				wantFormat = cfgFormat
+			}
+			wantSummary := cliSummary == "true" || (wantFormat == "markdown" && cfgSummary == "true")
+			wantErr := cliSummary == "true" && wantFormat != "markdown"
+			if format != wantFormat || summary != wantSummary || (err != nil) != wantErr {
+				t.Fatalf("format=%q summary=%v err=%v; want %q %v err=%v", format, summary, err, wantFormat, wantSummary, wantErr)
+			}
+		})
+	}
+}

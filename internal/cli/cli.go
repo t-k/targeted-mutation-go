@@ -182,12 +182,8 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	if setFlags["kill-grace"] {
 		cfg.KillGraceExplicit = true
 	}
-	if *format != "text" && *format != "json" && *format != "jsonl" && *format != "sarif" && *format != "markdown" {
-		fmt.Fprintf(safeErr, "invalid report format %q\n", *format)
-		return 1
-	}
-	if *markdownSummary && *format != "markdown" {
-		fmt.Fprintln(safeErr, "--markdown-summary requires --format markdown")
+	if err := validateReportFormat(*format, *markdownSummary); err != nil {
+		fmt.Fprintln(safeErr, err)
 		return 1
 	}
 	if cfg.Jobs < 1 || (cfg.TimeoutExplicit && cfg.Timeout <= 0) || cfg.BuildTimeout <= 0 || (cfg.BaselineTimeoutExplicit && cfg.BaselineTimeout <= 0) {
@@ -430,6 +426,20 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		return 1
 	}
 	return exitCodeForReport(report, isBaselineCmd, *ignoreLikelyEquiv)
+}
+
+// validateReportFormat checks the effective --format and --markdown-summary
+// after .tmt.toml values have been merged.
+func validateReportFormat(format string, markdownSummary bool) error {
+	switch format {
+	case "text", "json", "jsonl", "sarif", "markdown":
+	default:
+		return fmt.Errorf("invalid report format %q", format)
+	}
+	if markdownSummary && format != "markdown" {
+		return errors.New("--markdown-summary requires --format markdown")
+	}
+	return nil
 }
 
 func exitCodeForReport(report campaign.Report, isBaselineCmd, ignoreLikelyEquiv bool) int {

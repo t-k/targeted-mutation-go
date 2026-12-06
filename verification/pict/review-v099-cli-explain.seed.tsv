@@ -1,0 +1,10 @@
+From	Stdin	Cache
+unset	valid_json	present
+unset	valid_json	absent
+unset	invalid	present
+dash	valid_json	present
+dash	valid_jsonl	absent
+dash	empty	present
+dash	nil	present
+unset	nil	absent
+file_valid	valid_json	corrupt

@@ -1,0 +1,3 @@
+From: unset, dash, file_valid, file_missing
+Stdin: nil, empty, invalid, valid_json, valid_jsonl
+Cache: absent, present, corrupt
