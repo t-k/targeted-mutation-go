@@ -490,25 +490,10 @@ func TestReviewV099TextUsesReconciledCounts(t *testing.T) {
 	}
 }
 
-func readReviewV099PICT(t *testing.T, name string) [][]string {
-	t.Helper()
-	data, err := os.ReadFile("../../verification/pict/" + name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var rows [][]string
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n")[1:] {
-		rows = append(rows, strings.Split(strings.TrimRight(line, "\r"), "\t"))
-	}
-	if len(rows) == 0 {
-		t.Fatalf("empty PICT table %s", name)
-	}
-	return rows
-}
 
 // PICT: verification/pict/review-v099-cli-explain.pict (seed: .seed.tsv).
 func TestReviewV099ExplainInputPICT(t *testing.T) {
-	for _, row := range readReviewV099PICT(t, "review-v099-cli-explain.tsv") {
+	for _, row := range loadPICTTable(t, "review-v099-cli-explain.tsv", "From", "Stdin", "Cache") {
 		from, stdinKind, cacheState := row[0], row[1], row[2]
 		t.Run(strings.Join(row, "/"), func(t *testing.T) {
 			t.Setenv("TMT_CACHE_DIR", t.TempDir())
@@ -609,7 +594,7 @@ func TestReviewV099ExplainInputPICT(t *testing.T) {
 
 // PICT: verification/pict/review-v099-cli-mdsummary.pict (seed: .seed.tsv).
 func TestReviewV099MarkdownSummaryPICT(t *testing.T) {
-	for _, row := range readReviewV099PICT(t, "review-v099-cli-mdsummary.tsv") {
+	for _, row := range loadPICTTable(t, "review-v099-cli-mdsummary.tsv", "CfgFormat", "CfgSummary", "CliFormat", "CliSummary") {
 		cfgFormat, cfgSummary, cliFormat, cliSummary := row[0], row[1], row[2], row[3]
 		t.Run(strings.Join(row, "/"), func(t *testing.T) {
 			var fc fileConfig

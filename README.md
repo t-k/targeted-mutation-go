@@ -453,6 +453,10 @@ This project is the Go sibling of:
 
 Generating mutants from runtime test observations is known in the literature as *test-aware mutant generation*, alongside related lines of work such as SEMu (symbolic execution for surviving mutants), DSpot (assertion amplification), the W-method (distinguishing sequences for finite state machines), and Meta's ACH. `targeted-mutation-go` occupies the **SMT-solver-free, AI-free** corner of that design space: record compact runtime extrema and compute open boundary intervals directly.
 
+## Development
+
+Run `make test-short` for a quick loop (`go test -short ./...`) and `make test` for the full suite; the full suite needs `-timeout 30m` because fixture campaigns exceed `go test`'s default 10 minutes. `make check-pict`, `make check-mutants` and `make check-tla` run the PICT, self-mutation and TLC checks (`pict` and `tla2tools` must be on `PATH`).
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
