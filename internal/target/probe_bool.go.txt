@@ -13,9 +13,9 @@ func PROBEBool(site int, value bool) bool {
 		case 1:
 			mut = !value
 		case 2:
-			mut = false
+			mut = (0 != 0)
 		case 3:
-			mut = true
+			mut = (0 == 0)
 		}
 		flags := uint64(8)
 		if mut != value {

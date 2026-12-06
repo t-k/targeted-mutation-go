@@ -304,15 +304,14 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 		break
 	}
 	if n.Op == token.LAND || n.Op == token.LOR {
-		leftEdit := e.boolean(n.X, n.Op == token.LAND, "boolean-operand")
-		rightEdit := e.boolean(n.Y, n.Op == token.LAND, "boolean-operand")
-		if site != nil && site.Logic {
-			if leftEdit != nil && site.CanDropLeft && e.separatesBoolean(leftEdit) {
-				leftEdit.Site, leftEdit.ArithOp = site, 2
-			}
-			if rightEdit != nil && site.CanDropRight && e.separatesBoolean(rightEdit) {
-				rightEdit.Site, rightEdit.ArithOp = site, 3
-			}
+		// add() は e.file.Edits の要素ポインタを返す。次の追加で配列が再確保されると古いポインタへの書き込みが失われるので、
+		// 左オペランドの編集は右オペランドの編集を追加する前に仕上げる。
+		logic := site != nil && site.Logic
+		if leftEdit := e.boolean(n.X, n.Op == token.LAND, "boolean-operand"); logic && leftEdit != nil && site.CanDropLeft && e.separatesBoolean(leftEdit) {
+			leftEdit.Site, leftEdit.ArithOp = site, 2
+		}
+		if rightEdit := e.boolean(n.Y, n.Op == token.LAND, "boolean-operand"); logic && rightEdit != nil && site.CanDropRight && e.separatesBoolean(rightEdit) {
+			rightEdit.Site, rightEdit.ArithOp = site, 3
 		}
 	}
 	if n.Op == token.NEQ && (e.errorAndNil(n.X, n.Y) || e.errorAndNil(n.Y, n.X)) {

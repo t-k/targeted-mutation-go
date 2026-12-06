@@ -11,6 +11,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"go/types"
+	"go/version"
 	"math"
 	mathbits "math/bits"
 	"os"
@@ -523,10 +524,15 @@ func declarationOwners(tree *ast.File, positions *token.File, data []byte) []Dec
 	return owners
 }
 
+// versionSupportsProbes は go.mod の go directive（"go" 接頭辞なし）がプローブの runtime（Go 1.18 以上）を許すかを返す。
+// 解釈できない値はプローブを作らない側に倒す。
 func versionSupportsProbes(v string) bool {
-	var major, minor int
-	_, _ = fmt.Sscanf(v, "%d.%d", &major, &minor)
-	return major > 1 || major == 1 && minor >= 18
+	// go 1.18rc1 のようなプレリリースも言語バージョンとしては 1.18 なので、言語バージョンに丸めて比べる。
+	lang := version.Lang("go" + v)
+	if lang == "" {
+		return false
+	}
+	return version.Compare(lang, "go1.18") >= 0
 }
 
 func findSites(file *File, tree *ast.File, positions *token.File, pkg *packages.Package, scope Scope, full bool, testDecls map[string]bool) {
@@ -611,7 +617,8 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 				if ident, ok := expr.(*ast.Ident); ok && (ident.Name == "true" || ident.Name == "false") &&
 					pkg.TypesInfo.Uses[ident] == types.Universe.Lookup(ident.Name) &&
 					types.Identical(pkg.TypesInfo.TypeOf(ident), types.Typ[types.Bool]) &&
-					safeStatement(stack, pkg.TypesInfo, safety) && !inCaseOrKey(ident, stack) {
+					safeStatement(stack, pkg.TypesInfo, safety) && !inCaseOrKey(ident, stack) &&
+					!inConstDecl(stack) {
 					pos := positions.PositionFor(ident.Pos(), false)
 					end := positions.PositionFor(ident.End()-1, false)
 					if scope.Contains(file.Path, pos.Line, end.Line) {
@@ -937,6 +944,19 @@ func makeCompoundAssignSite(lhs, rhs ast.Expr, info *types.Info) bool {
 	return types.Identical(rhsTV.Type, lhsType)
 }
 
+// inConstDecl は祖先に const 宣言があるかを返す。const の初期値をプローブ呼び出しに書き換えると定数でなくなる。
+func inConstDecl(ancestors []ast.Node) bool {
+	for _, node := range ancestors {
+		if decl, ok := node.(*ast.GenDecl); ok && decl.Tok == token.CONST {
+			return true
+		}
+	}
+	return false
+}
+
+// countLocalReads はローカル変数ごとの読み取り回数を数える。
+// 代入先（=、:= の再宣言、range の = 代入、複合代入、++/--）は読み取りに数えない。
+// 複合代入と ++/-- はコンパイラ上は使用に当たるが、数えないほうが canDrop を false に倒すので安全側になる。
 func countLocalReads(fn *ast.FuncDecl, info *types.Info) map[*types.Var]int {
 	locals := make(map[*types.Var]bool)
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -955,13 +975,28 @@ func countLocalReads(fn *ast.FuncDecl, info *types.Info) map[*types.Var]int {
 	}
 	reads := make(map[*types.Var]int, len(locals))
 	assignLHS := make(map[*ast.Ident]bool)
+	markTarget := func(expr ast.Expr) {
+		if id, ok := ast.Unparen(expr).(*ast.Ident); ok {
+			assignLHS[id] = true
+		}
+	}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		if as, ok := n.(*ast.AssignStmt); ok && as.Tok == token.ASSIGN {
-			for _, lhs := range as.Lhs {
-				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
-					assignLHS[id] = true
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range s.Lhs {
+				markTarget(lhs)
+			}
+		case *ast.RangeStmt:
+			if s.Tok == token.ASSIGN {
+				if s.Key != nil {
+					markTarget(s.Key)
+				}
+				if s.Value != nil {
+					markTarget(s.Value)
 				}
 			}
+		case *ast.IncDecStmt:
+			markTarget(s.X)
 		}
 		if id, ok := n.(*ast.Ident); ok && !assignLHS[id] {
 			if v, ok := info.Uses[id].(*types.Var); ok && locals[v] {

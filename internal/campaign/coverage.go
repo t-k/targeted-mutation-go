@@ -15,8 +15,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/t-k/targeted-mutation-go/internal/target"
 )
 
 type coverBlock struct {
@@ -470,6 +468,3 @@ func fileHasSubprocessTest(file *ast.File, isMainPkg, pkgHasExecImport bool) boo
 	})
 	return found
 }
-
-// Keep target import referenced.
-var _ = target.Package{}
