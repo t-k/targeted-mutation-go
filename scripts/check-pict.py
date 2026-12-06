@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Check mandatory PICT rows and pair coverage against the exhaustive model."""
+"""Check mandatory PICT rows, pair coverage against the exhaustive model, and that a Go test reads each table."""
 
 from itertools import combinations
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -14,8 +15,18 @@ def pairs(table):
     return {pair for row in table for pair in combinations(enumerate(row), 2)}
 
 
-root = Path(__file__).resolve().parents[1] / "verification/pict"
+repository = Path(__file__).resolve().parents[1]
+root = repository / "verification/pict"
+test_sources = [
+    path.read_text()
+    for path in repository.glob("**/*_test.go")
+    if not ({".git", "docs.local", ".worktree", "testdata"} & set(path.relative_to(repository).parts))
+]
 for model in sorted(root.glob("*.pict")):
+    # A table that no test reads is not exercised, so its pair coverage proves nothing.
+    reference = re.compile(r'["/]' + re.escape(model.stem) + r'\.tsv"')
+    if not any(reference.search(source) for source in test_sources):
+        raise SystemExit(f"{model.name}: no *_test.go reads {model.stem}.tsv")
     header, *test_rows = rows(model.with_suffix(".tsv").read_text())
     seed_header, *seeds = rows(model.with_suffix(".seed.tsv").read_text())
     full_header, *combinations_found = rows(
