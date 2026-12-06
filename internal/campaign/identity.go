@@ -247,12 +247,22 @@ func parseShard(raw string) (shardSelection, error) {
 }
 
 func (s *session) enabled(f Finding) bool {
+	if !s.ruleEnabled(f) {
+		return false
+	}
+	return s.inShard(f)
+}
+
+// ruleEnabled applies --exclude-rule without the --shard partition.
+func (s *session) ruleEnabled(f Finding) bool {
 	if slices.Contains(s.cfg.ExcludeRules, f.Rule) {
 		return false
 	}
-	if f.RuleCategory != "" && slices.Contains(s.cfg.ExcludeRules, f.Rule+":"+f.RuleCategory) {
-		return false
-	}
+	return f.RuleCategory == "" || !slices.Contains(s.cfg.ExcludeRules, f.Rule+":"+f.RuleCategory)
+}
+
+// inShard reports whether f's ID belongs to this --shard.
+func (s *session) inShard(f Finding) bool {
 	if s.shard.total <= 1 {
 		return true
 	}

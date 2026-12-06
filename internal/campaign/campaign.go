@@ -168,6 +168,10 @@ type session struct {
 	// test process, so child binaries the tests build with go build see the
 	// mutation too. Set only for source runs of subprocess-tested packages.
 	propagateOverlay bool
+	// sourceCandidates counts source candidates per package before the
+	// --shard partition (after --exclude-rule), so package-level "untested"
+	// findings are computed identically in every shard and emitted once.
+	sourceCandidates map[string]*untestedPackage
 	// runCtx is the campaign's context; hooks are skipped once it is done.
 	runCtx          context.Context
 	coverage        coverageIndex
@@ -756,8 +760,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					}
 				}
 			}
-			if len(s.sources) > 0 {
-				s.appendUntestedPackageFindings(&report, s.sources)
+			if len(s.sourceCandidates) > 0 {
+				s.appendUntestedPackageFindings(&report, func(string, *untestedPackage) bool { return true })
 			}
 			if len(previous) != 0 {
 				reached := make([][]*consumer, len(s.sites))
@@ -831,8 +835,12 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				runnable = append(runnable, job)
 			}
 		}
+		// Called even when this shard has no untested job: the finding is
+		// owned by the shard its ID hashes to, which may hold none of them.
+		s.appendUntestedPackageFindings(&report, func(pkg string, info *untestedPackage) bool {
+			return info.hasPath && len(s.relevantTestPackages(pkg, base)) == 0
+		})
 		if len(untested) > 0 {
-			s.appendUntestedPackageFindings(&report, untested)
 			s.untestedSources = append(s.untestedSources, untested...)
 			s.sources = runnable
 		}
@@ -2399,6 +2407,7 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 					Expression: edit.Before, Mutation: edit.After, Rule: edit.Kind, RuleCategory: edit.Category,
 					PkgQualifier: edit.PkgQualifier}
 				s.identify(&finding)
+				s.countSourceCandidate(pkg.Path, finding)
 				if !s.enabled(finding) {
 					continue
 				}
@@ -2474,6 +2483,7 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 				StartLine: entry.Line, EndLine: max(entry.Line, entry.EndLine),
 				Rule: "revert", Mutation: mutation, Detail: detail}
 			s.identify(&finding)
+			s.countSourceCandidate(pkg.Path, finding)
 			if s.enabled(finding) {
 				s.sources = append(s.sources, sourceJob{replacement: entry, finding: finding, pkgPath: pkg.Path})
 			}
@@ -3303,29 +3313,46 @@ func (s *session) runWithInfraRetries(ctx context.Context, label string, run fun
 	return res
 }
 
-func (s *session) appendUntestedPackageFindings(report *Report, jobs []sourceJob) {
-	type pkgSummary struct {
-		file  string
-		count int
+type untestedPackage struct {
+	file    string
+	count   int
+	hasPath bool // keyed by import path rather than a directory fallback
+}
+
+func (s *session) countSourceCandidate(pkgPath string, f Finding) {
+	if !s.ruleEnabled(f) {
+		return
 	}
-	byPkg := make(map[string]*pkgSummary)
-	var order []string
-	for _, job := range jobs {
-		pkg := job.pkgPath
-		if pkg == "" {
-			pkg = filepath.Dir(job.finding.File)
-		}
-		info, ok := byPkg[pkg]
-		if !ok {
-			info = &pkgSummary{file: job.finding.File}
-			byPkg[pkg] = info
-			order = append(order, pkg)
-		}
-		info.count++
+	pkg := pkgPath
+	if pkg == "" {
+		pkg = filepath.Dir(f.File)
+	}
+	if s.sourceCandidates == nil {
+		s.sourceCandidates = make(map[string]*untestedPackage)
+	}
+	info, ok := s.sourceCandidates[pkg]
+	if !ok {
+		info = &untestedPackage{file: f.File, hasPath: pkgPath != ""}
+		s.sourceCandidates[pkg] = info
+	}
+	info.count++
+}
+
+// appendUntestedPackageFindings reports one "untested" finding per package
+// whose source candidates no test package exercises. The package set and
+// counts are computed before the --shard partition and each finding is kept
+// only by the shard owning its ID, so merged shard reports list it once.
+func (s *session) appendUntestedPackageFindings(report *Report, untested func(pkg string, info *untestedPackage) bool) {
+	order := make([]string, 0, len(s.sourceCandidates))
+	for pkg := range s.sourceCandidates {
+		order = append(order, pkg)
 	}
 	slices.Sort(order)
 	for _, pkg := range order {
-		info := byPkg[pkg]
+		info := s.sourceCandidates[pkg]
+		if !untested(pkg, info) {
+			continue
+		}
 		f := Finding{
 			Status:   "untested",
 			File:     info.file,
@@ -3335,6 +3362,9 @@ func (s *session) appendUntestedPackageFindings(report *Report, jobs []sourceJob
 			Detail:   fmt.Sprintf("0 tests ran for %d mutation candidate(s); pass --test-package <PKG> or --test-package importers", info.count),
 		}
 		s.identify(&f)
+		if !s.inShard(f) || s.isIgnored(f) {
+			continue
+		}
 		report.add(f, s.cfg.KilledFindings)
 	}
 }

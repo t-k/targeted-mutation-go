@@ -3,6 +3,7 @@ package campaign
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -447,5 +448,31 @@ func TestReviewV099CacheableResultRejectsEnvironmentKills(t *testing.T) {
 	}
 	if cacheableResult(jobResult{finding: Finding{Status: "timeout"}}, false) {
 		t.Fatal("timeout verdict must not be cached")
+	}
+}
+
+// Notes: package-level untested findings must appear exactly once across all
+// shards, even when the owning shard holds none of the package's candidates.
+func TestReviewV099UntestedFindingOncePerShardSet(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/untestshard\n\ngo 1.26.0\n")
+	fixture(t, dir, "lib.go", "package untestshard\n\nfunc Calc(a, b int) int {\n\tif a > b {\n\t\treturn a - b\n\t}\n\treturn a + b\n}\n")
+	total := 0
+	for i := 0; i < 4; i++ {
+		report, err := Run(t.Context(), Config{Dir: dir, Patterns: []string{"."}, Full: true, Jobs: 1, Timeout: 15 * time.Second, Shard: fmt.Sprintf("%d/4", i), Warn: &bytes.Buffer{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range report.Findings {
+			if f.Status == "untested" {
+				total++
+				if !strings.Contains(f.Detail, "0 tests ran for") {
+					t.Fatalf("detail: %q", f.Detail)
+				}
+			}
+		}
+	}
+	if total != 1 {
+		t.Fatalf("untested finding emitted %d times across 4 shards, want 1", total)
 	}
 }
