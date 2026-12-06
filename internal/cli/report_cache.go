@@ -140,6 +140,19 @@ func writeLastReportCache(dir string, report campaign.Report) error {
 	return nil
 }
 
+// invalidateLastReportCache removes the cached report for dir so explain never
+// serves a report older than the latest analyze run. A missing cache is fine.
+func invalidateLastReportCache(dir string) error {
+	finalPath, err := cachedReportPath(dir)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(finalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil

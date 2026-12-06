@@ -301,6 +301,15 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, filepath.Dir(cachePath))
 		}
 	}
+	refreshesReportCache := !cfg.List && !cfg.ReportOnly
+	if refreshesReportCache {
+		// Drop the previous report before running: if this run fails, is
+		// interrupted before reporting, or cannot be cached, explain must not
+		// fall back to an older run's findings.
+		if cacheErr := invalidateLastReportCache(cfg.Dir); cacheErr != nil && !cfg.Quiet {
+			fmt.Fprintf(safeErr, "warning: could not remove the previous report cache: %v\n", SanitizeInline(cacheErr.Error()))
+		}
+	}
 	report, err := campaign.Run(ctx, cfg)
 	if err != nil {
 		fmt.Fprintln(safeErr, err)
@@ -398,8 +407,13 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			}
 		}
 	}
-	if !cfg.List && !cfg.ReportOnly {
-		_ = writeLastReportCache(cfg.Dir, report)
+	if refreshesReportCache {
+		if cacheErr := writeLastReportCache(cfg.Dir, report); cacheErr != nil {
+			_ = invalidateLastReportCache(cfg.Dir)
+			if !cfg.Quiet {
+				fmt.Fprintf(safeErr, "warning: could not update the report cache (explain needs --from for this run): %v\n", SanitizeInline(cacheErr.Error()))
+			}
+		}
 	}
 	switch *format {
 	case "json", "jsonl":
