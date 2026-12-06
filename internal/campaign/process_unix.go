@@ -22,6 +22,11 @@ var killProcessGroup = func(pid int, sig syscall.Signal) error {
 	return syscall.Kill(-pid, sig)
 }
 
+// processGroupMembers reports whether PGID == pid has members other than the
+// leader, and whether that could be determined. It is a variable so tests can
+// simulate hosts where enumeration is unavailable (e.g. /proc with hidepid).
+var processGroupMembers = processGroupHasNonLeader
+
 func configureProcess(cmd *exec.Cmd) *killGraceOutcome {
 	return configureProcessGrace(cmd, defaultKillGrace)
 }
@@ -32,18 +37,26 @@ func configureProcessGrace(cmd *exec.Cmd, grace time.Duration) *killGraceOutcome
 	return outcome
 }
 
-func processGroupAlive(pid int) bool {
+// processGroupState reports whether the process group led by pid still has a
+// live member, and whether that could be determined. known=false means the
+// leader has exited but the remaining members could not be enumerated.
+func processGroupState(pid int) (alive bool, known bool) {
 	if errors.Is(killProcessGroup(pid, 0), syscall.ESRCH) {
-		return false
+		return false, true
 	}
 	if !isLeaderExitedNoReap(pid) {
-		return true
+		return true, true
 	}
-	hasOther, known := processGroupHasNonLeader(pid)
+	hasOther, known := processGroupMembers(pid)
 	if !known {
-		return true
+		return true, false
 	}
-	return hasOther
+	return hasOther, true
+}
+
+func processGroupAlive(pid int) bool {
+	alive, _ := processGroupState(pid)
+	return alive
 }
 
 func configureProcessGraceWithOutcome(cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) {
@@ -76,7 +89,20 @@ func configureProcessGraceWithOutcome(cmd *exec.Cmd, grace time.Duration, outcom
 		}
 		deadline := time.Now().Add(grace)
 		for time.Now().Before(deadline) {
-			if !processGroupAlive(pid) {
+			alive, known := processGroupState(pid)
+			if !known {
+				// The leader is gone but the rest of the group cannot be
+				// enumerated (e.g. /proc with hidepid). Waiting cannot produce
+				// an answer, so kill the still-pinned PGID now and report it
+				// separately from grace expiry.
+				outcome.graceUnknown = true
+				err = killProcessGroup(pid, syscall.SIGKILL)
+				if errors.Is(err, syscall.ESRCH) {
+					return nil
+				}
+				return err
+			}
+			if !alive {
 				outcome.graceExited = true
 				return nil
 			}
@@ -106,7 +132,7 @@ func cleanupProcessGroupBeforeReap(pid int, grace time.Duration, outcome *killGr
 	if pid <= 1 {
 		return
 	}
-	hasOther, known := processGroupHasNonLeader(pid)
+	hasOther, known := processGroupMembers(pid)
 	if !known {
 		// Enumeration unavailable (e.g. restricted /proc or sysctl failure); send a
 		// single SIGKILL to the still-pinned PGID so no orphan escapes.
@@ -124,7 +150,7 @@ func cleanupProcessGroupBeforeReap(pid int, grace time.Duration, outcome *killGr
 		_ = killProcessGroup(pid, syscall.SIGTERM)
 		deadline := time.Now().Add(grace)
 		for time.Now().Before(deadline) {
-			stillHasOther, ok := processGroupHasNonLeader(pid)
+			stillHasOther, ok := processGroupMembers(pid)
 			if ok && !stillHasOther {
 				if outcome != nil {
 					outcome.graceExited = true
@@ -135,7 +161,7 @@ func cleanupProcessGroupBeforeReap(pid int, grace time.Duration, outcome *killGr
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	stillHasOther, ok := processGroupHasNonLeader(pid)
+	stillHasOther, ok := processGroupMembers(pid)
 	if ok && !stillHasOther {
 		if grace > 0 && outcome != nil {
 			outcome.graceExited = true
@@ -152,7 +178,7 @@ func cleanupProcessGroupBeforeReap(pid int, grace time.Duration, outcome *killGr
 		}
 	}
 	for range 25 {
-		more, ok := processGroupHasNonLeader(pid)
+		more, ok := processGroupMembers(pid)
 		if !ok || !more {
 			return
 		}

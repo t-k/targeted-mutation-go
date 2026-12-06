@@ -16,7 +16,9 @@ const defaultKillGrace = 5 * time.Second
 
 func configureProcess(_ *exec.Cmd) *killGraceOutcome { return &killGraceOutcome{} }
 
-func configureProcessGrace(_ *exec.Cmd, _ time.Duration) *killGraceOutcome { return &killGraceOutcome{} }
+func configureProcessGrace(_ *exec.Cmd, _ time.Duration) *killGraceOutcome {
+	return &killGraceOutcome{}
+}
 
 func configureProcessGraceWithOutcome(_ *exec.Cmd, _ time.Duration, _ *killGraceOutcome) {}
 
@@ -37,3 +39,5 @@ func cleanupProcess(_ *exec.Cmd) {}
 func cleanupProcessGrace(_ *exec.Cmd, _ time.Duration) {}
 
 func cleanupProcessGraceWithOutcome(_ *exec.Cmd, _ time.Duration, _ *killGraceOutcome) {}
+
+func checkProcessEnumeration() error { return nil }

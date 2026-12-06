@@ -85,3 +85,7 @@ func cleanupProcessGraceWithOutcome(cmd *exec.Cmd, _ time.Duration, _ *killGrace
 	}
 	_ = killWindowsProcessTree(cmd.Process)
 }
+
+// checkProcessEnumeration is a no-op on Windows: descendants are tracked with
+// a Job Object instead of process-group enumeration.
+func checkProcessEnumeration() error { return nil }

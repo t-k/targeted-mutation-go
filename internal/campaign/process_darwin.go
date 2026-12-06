@@ -138,3 +138,12 @@ func processGroupHasNonLeader(pid int) (hasNonLeader bool, known bool) {
 	}
 	return pgrpSize > singleSize, true
 }
+
+// checkProcessEnumeration reports whether process-group membership can be
+// enumerated via sysctl(KERN_PROC_PGRP).
+func checkProcessEnumeration() error {
+	if _, known := processGroupHasNonLeader(syscall.Getpid()); !known {
+		return errors.New("sysctl(KERN_PROC_PGRP) failed; kill-grace falls back to immediate SIGKILL after the leader exits")
+	}
+	return nil
+}

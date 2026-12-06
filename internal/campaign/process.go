@@ -30,6 +30,7 @@ type killGraceOutcome struct {
 	cleanupDone     bool
 	graceExited     bool
 	forcedKill      bool
+	graceUnknown    bool
 	leaderExitTime  time.Time
 	leaderCtxErr    error
 	leaderParentErr error
@@ -65,6 +66,7 @@ type commandResult struct {
 	preTestFailed      bool
 	graceExited        bool
 	forcedKill         bool
+	graceUnknown       bool
 	exitCode           int
 	signalKilled       bool
 	abnormalExit       bool
@@ -235,6 +237,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	}
 	graceExited := outcome.graceExited
 	forcedKill := outcome.forcedKill
+	graceUnknown := outcome.graceUnknown
 	outcome.mu.Unlock()
 	elapsed := endTime.Sub(start)
 	if errors.Is(err, exec.ErrWaitDelay) && runCtxErr == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
@@ -259,7 +262,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
 		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflight: inflight, inflightByPkg: inflightByPkg,
 		diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
-		graceExited: graceExited, forcedKill: forcedKill, exitCode: exitCode, signalKilled: (output.signalKilled || exitCode < 0) && !output.crashed}
+		graceExited: graceExited, forcedKill: forcedKill, graceUnknown: graceUnknown, exitCode: exitCode, signalKilled: (output.signalKilled || exitCode < 0) && !output.crashed}
 	classifyCommandResult(&result, err, &output, deadlineExceeded, testTimedOut, runCtxErr, exitCode)
 	return result
 }
