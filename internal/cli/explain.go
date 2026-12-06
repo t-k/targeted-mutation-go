@@ -71,6 +71,17 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "read cached report %q: %v (pass --from <FILE> or re-run analyze)\n", cachePath, err)
 			return 1
 		}
+		if _, isTomb := parseReportCacheTombstone(data); isTomb {
+			// A parent project's report published after this directory's
+			// failed run supersedes the tombstone; older ones stay hidden.
+			if parentPath, ok := newerParentReport(*dir, cachePath); ok {
+				if parentData, readErr := readCachedReport(parentPath); readErr == nil {
+					if _, parentIsTomb := parseReportCacheTombstone(parentData); !parentIsTomb {
+						cachePath, data = parentPath, parentData
+					}
+				}
+			}
+		}
 		if tomb, isTomb := parseReportCacheTombstone(data); isTomb {
 			fmt.Fprintf(errOut, "no cached report: the latest analyze run for %s (%s) left no report (%s); re-run analyze or pass --from <FILE>\n",
 				SanitizeInline(tomb.Dir), SanitizeInline(tomb.At), SanitizeInline(tomb.Invalidated))
@@ -114,6 +125,24 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// newerParentReport returns an enclosing project's cache entry that was
+// written after the tombstone at tombPath.
+func newerParentReport(dir, tombPath string) (string, bool) {
+	parentPath, ok := findParentCachedReportPath(dir)
+	if !ok {
+		return "", false
+	}
+	tombInfo, err := os.Lstat(tombPath)
+	if err != nil {
+		return "", false
+	}
+	parentInfo, err := os.Lstat(parentPath)
+	if err != nil || !parentInfo.ModTime().After(tombInfo.ModTime()) {
+		return "", false
+	}
+	return parentPath, true
 }
 
 // stdinLooksPiped reports whether in is a pipe or regular file, which usually

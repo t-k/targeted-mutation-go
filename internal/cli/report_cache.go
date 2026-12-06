@@ -311,6 +311,16 @@ func findCachedReportPath(dir string) (string, bool) {
 			return path, true
 		}
 	}
+	return findParentCachedReportPath(canon)
+}
+
+// findParentCachedReportPath looks for an eligible enclosing project's cache
+// entry, never crossing repository or workspace boundaries.
+func findParentCachedReportPath(dir string) (string, bool) {
+	canon, err := canonicalProjectDir(dir)
+	if err != nil {
+		return "", false
+	}
 	startGit, startGoWork, startGoMod := hasProjectRootMarker(canon)
 	// Never cross out of an independent repository or workspace root.
 	if startGit || startGoWork {

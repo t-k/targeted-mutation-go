@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/t-k/targeted-mutation-go/internal/campaign"
 )
@@ -347,6 +348,21 @@ func TestReviewV099FailedSubdirRunBlocksParentFallback(t *testing.T) {
 	code := ExecuteWithStdin(context.Background(), []string{"explain", "id-explain-111", "--dir", pkg}, nil, &out, &errOut)
 	if code != 1 || !strings.Contains(errOut.String(), "left no report") {
 		t.Fatalf("expected tombstone to stop fallback, code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	// A later successful run at the module root supersedes the subdirectory tombstone.
+	tombPath, _ := cachedReportPath(pkg)
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(tombPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLastReportCache(root, mustUnmarshalReport(t, reviewV099ExplainReport("fresh.go"))); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "id-explain-111", "--dir", pkg}, nil, &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "fresh.go:10:5") {
+		t.Fatalf("expected newer parent report, code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 }
 
