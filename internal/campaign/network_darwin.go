@@ -50,3 +50,7 @@ func wrapNetworkNone(path string, args []string) (string, []string) {
 // answered from /etc/hosts. Forcing Go's pure resolver would instead send DNS
 // over UDP, which could reach a resolver listening on the shared loopback.
 func networkNoneExtraEnv(env []string, _ bool) []string { return env }
+
+// networkNoneIdentityPreserved is always true on macOS: sandbox-exec does not
+// change the user.
+func networkNoneIdentityPreserved() bool { return true }
