@@ -680,7 +680,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		return sourceResult{jobResult: jobResult{finding: restored}, resumed: true}
 	}
 	result := run()
-	if result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled && !result.timedOutKilled && result.finding.Detail != "killed by timeout" {
+	if cacheableResult(result.jobResult, result.timedOutKilled) {
 		s.annotateFindingLikelyEquivalent(&result.finding)
 		result.err = s.journal.Put(key, checkpointFinding{
 			Finding:              result.finding,
@@ -688,6 +688,14 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		})
 	}
 	return result
+}
+
+// cacheableResult reports whether a verdict may be persisted for reuse by a
+// resumed campaign. Kills caused by an external signal (OOM killer, a parent
+// sending SIGKILL) or by a timeout are environment-dependent and must be
+// re-evaluated, on every path that stores results.
+func cacheableResult(result jobResult, timedOutKilled bool) bool {
+	return result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled && !timedOutKilled && result.finding.Detail != "killed by timeout"
 }
 
 func checkpointVerdict(status string) bool {

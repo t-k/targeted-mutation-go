@@ -89,6 +89,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		return result
 	}
 	result.finding = replayed.finding
+	result.signalKilled = replayed.signalKilled
 	switch result.finding.Status {
 	case "assertion-gap":
 		result.finding.Status = "source-survivor"

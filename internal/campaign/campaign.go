@@ -959,7 +959,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				item.timedOutKilled = true
 			}
 			probeRecheckProgress.record(item.finding.Status)
-			if s.journal != nil && checkpointVerdict(item.finding.Status) && !item.timedOutKilled && item.finding.Detail != "killed by timeout" {
+			if s.journal != nil && cacheableResult(item.jobResult, item.timedOutKilled) {
 				if err := s.storeCachedFinding(probeJobs[i].finding, probeJobs[i].site, probeJobs[i].consumers, item.finding); err != nil {
 					probeRecheckProgress.stop()
 					return report, err
@@ -1050,6 +1050,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					item.finding = rechecked.finding
 					item.deadlineExceeded = rechecked.deadlineExceeded
 					item.timedOutKilled = rechecked.timedOutKilled
+					item.signalKilled = rechecked.signalKilled
 				} else {
 					rechecked := serialSession.runSource(ctx, job, base)
 					if ctx.Err() != nil {
@@ -1064,6 +1065,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					item.runs += rechecked.runs
 					item.finding = rechecked.finding
 					item.deadlineExceeded = rechecked.deadlineExceeded
+					item.signalKilled = rechecked.signalKilled
 				}
 			}
 			if item.finding.Status == "timeout" && item.deadlineExceeded {
@@ -1071,7 +1073,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				item.timedOutKilled = true
 			}
 			sourceRecheckProgress.record(item.finding.Status)
-			if s.journal != nil && checkpointVerdict(item.finding.Status) && !item.timedOutKilled && item.finding.Detail != "killed by timeout" {
+			if s.journal != nil && cacheableResult(item.jobResult, item.timedOutKilled) {
 				var site *target.Site
 				var siteReached []*consumer
 				if job.edit != nil && job.edit.Site != nil {
@@ -2256,6 +2258,7 @@ func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*co
 		slices.SortFunc(trace, func(a, b observation) int { return strings.Compare(a.Package, b.Package) })
 	}
 	key := stableHash(f.ID, s.baselineKey, trace)
+	s.annotateFindingLikelyEquivalent(&result)
 	return s.journal.Put(key, checkpointFinding{
 		Finding:              result,
 		ProvisionalUnchanged: s.isProvisionalUnchanged(result),

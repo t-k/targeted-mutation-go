@@ -427,3 +427,25 @@ func TestReviewV099AbnormalExitHookSkippedOnCancellation(t *testing.T) {
 		t.Fatalf("hook ran after the campaign was cancelled, log %q", data)
 	}
 }
+
+func TestReviewV099CacheableResultRejectsEnvironmentKills(t *testing.T) {
+	killed := jobResult{finding: Finding{Status: "killed"}}
+	if !cacheableResult(killed, false) {
+		t.Fatal("plain kill must be cacheable")
+	}
+	signal := killed
+	signal.signalKilled = true
+	if cacheableResult(signal, false) {
+		t.Fatal("signal kill must not be cached")
+	}
+	if cacheableResult(killed, true) {
+		t.Fatal("timeout kill must not be cached")
+	}
+	byDetail := jobResult{finding: Finding{Status: "killed", Detail: "killed by timeout"}}
+	if cacheableResult(byDetail, false) {
+		t.Fatal("killed-by-timeout detail must not be cached")
+	}
+	if cacheableResult(jobResult{finding: Finding{Status: "timeout"}}, false) {
+		t.Fatal("timeout verdict must not be cached")
+	}
+}
