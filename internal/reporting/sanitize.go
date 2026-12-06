@@ -102,6 +102,8 @@ func skipEscapeSequence(s string, i int) int {
 		for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2F {
 			j++
 		}
+		// tmt:ignore[threshold@25] equivalent: the loop above already consumed 0x20-0x2F, so s[j] is never 0x2F here
+		// tmt:ignore[threshold@41] equivalent: 0x7F (DEL) is dropped as a control character whether or not it is consumed here
 		if j < len(s) && s[j] >= 0x30 && s[j] <= 0x7E {
 			return j + 1
 		}
@@ -124,9 +126,11 @@ func skipCSI(s string, i int) int {
 	for i < len(s) && s[i] >= 0x30 && s[i] <= 0x3F {
 		i++
 	}
+	// tmt:ignore[threshold@41] equivalent: the parameter loop above already consumed 0x30, so s[i] is never 0x30 here
 	for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2F {
 		i++
 	}
+	// tmt:ignore[threshold@40] equivalent: 0x7F (DEL) is dropped as a control character whether or not it is consumed here
 	if i < len(s) && s[i] >= 0x40 && s[i] <= 0x7E {
 		return i + 1
 	}

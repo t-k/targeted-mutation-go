@@ -425,7 +425,7 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		// latest committed generation and was interrupted, so that attempt
 		// did not complete even though maxGen still names a committed one.
 		status.TornTail = tornTail
-		status.Committed = maxGen > 0 && committedGen[maxGen] && !tornTail
+		status.Committed = committedGen[maxGen] && !tornTail // generation 0 is never marked committed
 	}
 	outMeta := maps.Clone(h.Metadata)
 	if latestOnly {
