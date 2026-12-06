@@ -5,12 +5,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestCrossCheckCheckpointNestedFixtureDirsInvalidated(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/nestedfix\n\ngo 1.26.0\n")
 	fixture(t, dir, "rule.go", `package nestedfix
@@ -139,7 +141,6 @@ func TestCrossCheckExcludeFileLiteralBeforeGlob(t *testing.T) {
 }
 
 func TestCrossCheckPICTOutcomeAndReachabilityMatrix(t *testing.T) {
-	// Covers all 11 rows of trial-outcome-reachability.out.tsv (PICT + seed).
 	type pictRow struct {
 		outcomeType    string
 		signalKilled   bool
@@ -149,18 +150,31 @@ func TestCrossCheckPICTOutcomeAndReachabilityMatrix(t *testing.T) {
 		wantKind       string
 		wantReached    bool
 	}
-	rows := []pictRow{
-		{"external_signal", true, false, false, true, "error", false},
-		{"runtime_crash", false, false, false, true, "failed", true},
-		{"normal_pass", false, true, true, false, "passed", false},
-		{"test_fail", false, true, true, false, "failed", true},
-		{"normal_pass", false, true, false, true, "passed", true},
-		{"pre_test_fail", false, false, false, false, "error", false},
-		{"normal_pass", false, false, true, true, "passed", true},
-		{"external_signal", true, true, true, false, "error", false},
-		{"pre_test_fail", true, true, true, true, "error", false},
-		{"test_fail", true, false, false, true, "failed", true},
-		{"runtime_crash", false, true, true, false, "failed", true},
+	var rows []pictRow
+	for _, row := range loadPICTTable(t, "review-v099-infra-outcome-reachability.tsv", "OutcomeType", "SignalKilled", "RequireReached", "SubprocessPkg", "Covered") {
+		flags := make([]bool, 4)
+		for i, cell := range row[1:] {
+			var err error
+			if flags[i], err = strconv.ParseBool(cell); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tc := pictRow{outcomeType: row[0], signalKilled: flags[0], requireReached: flags[1], subprocessPkg: flags[2], covered: flags[3]}
+		// Oracle: an external signal or a failure before any test started is an
+		// infrastructure error and never a verified reach; a failing test or a code
+		// crash is a kill that reached the site; a passing run reached the site only
+		// when coverage says so.
+		switch tc.outcomeType {
+		case "external_signal", "pre_test_fail":
+			tc.wantKind, tc.wantReached = "error", false
+		case "test_fail", "runtime_crash":
+			tc.wantKind, tc.wantReached = "failed", true
+		case "normal_pass":
+			tc.wantKind, tc.wantReached = "passed", tc.covered
+		default:
+			t.Fatalf("unknown OutcomeType %q", tc.outcomeType)
+		}
+		rows = append(rows, tc)
 	}
 
 	for i, tc := range rows {
@@ -267,6 +281,7 @@ func TestCrossCheckPICTOutcomeAndReachabilityMatrix(t *testing.T) {
 }
 
 func TestCrossCheckRequireReachedSubprocessUnreached(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/subreach\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", `package subreach

@@ -12,6 +12,8 @@ import (
 )
 
 func TestSourceWitnessPICT(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	data, err := os.ReadFile("../../verification/pict/source-witness.tsv")
 	if err != nil {
 		t.Fatal(err)
@@ -95,6 +97,7 @@ func exerciseSourceWitness(t *testing.T, family, arguments, mutation string) {
 }
 
 func TestSourceWitnessShadowedIdentifiers(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	originalSource := `package witness
 var testing = 1
@@ -180,6 +183,7 @@ func TestSourceWitnessRejectsSideEffects(t *testing.T) {
 }
 
 func TestSourceWitnessLargeLiteralNeighborsAndTempCwd(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	originalSource := `package fee
 func Fee(cents, bps int) int { return (cents * bps) / 10000 }

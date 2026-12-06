@@ -1,0 +1,4 @@
+RapidEnvState: unset, true, false, empty, lowercase_key
+CaseMode: sensitive, insensitive
+EnvPath: test_env, binary_env, clean_env
+OverrideProvided: none, rapid_false

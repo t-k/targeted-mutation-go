@@ -62,45 +62,9 @@ func TestExplainInputResolutionPICT(t *testing.T) {
 		cacheState  string
 		dirFlag     string
 	}
-	// Generated from docs.local/coverage-ledger/v0.9.5/explain_input.pict
-	// with seed docs.local/coverage-ledger/v0.9.5/explain_input.seed.tsv (36 cases).
-	cases := []pictCase{
-		{"unset", "char_device_devnull", "absent", "default_cwd"},
-		{"unset", "char_device_devnull", "present_exact_dir", "explicit_project_dir"},
-		{"unset", "nil", "present_exact_dir", "explicit_project_dir"},
-		{"unset", "pipe_empty", "present_exact_dir", "explicit_project_dir"},
-		{"unset", "pipe_invalid", "present_exact_dir", "explicit_project_dir"},
-		{"unset", "pipe_valid_json", "present_exact_dir", "explicit_project_dir"},
-		{"unset", "char_device_devnull", "present_parent_root", "explicit_subdir"},
-		{"unset", "char_device_devnull", "corrupt_json", "explicit_project_dir"},
-		{"unset", "char_device_devnull", "symlink_rejected", "explicit_project_dir"},
-		{"set_valid", "pipe_invalid", "corrupt_json", "default_cwd"},
-		{"set_missing", "nil", "present_exact_dir", "default_cwd"},
-		{"unset", "pipe_invalid", "present_parent_root", "explicit_subdir"},
-		{"unset", "pipe_empty", "symlink_rejected", "explicit_subdir"},
-		{"set_valid", "pipe_valid_json", "symlink_rejected", "default_cwd"},
-		{"unset", "pipe_valid_jsonl", "present_exact_dir", "explicit_subdir"},
-		{"unset", "pipe_valid_jsonl", "symlink_rejected", "explicit_project_dir"},
-		{"unset", "pipe_valid_json", "present_parent_root", "explicit_subdir"},
-		{"unset", "nil", "present_parent_root", "explicit_subdir"},
-		{"unset", "pipe_valid_json", "corrupt_json", "explicit_subdir"},
-		{"unset", "nil", "symlink_rejected", "explicit_subdir"},
-		{"set_missing", "pipe_valid_jsonl", "corrupt_json", "default_cwd"},
-		{"unset", "pipe_valid_json", "absent", "explicit_subdir"},
-		{"unset", "pipe_valid_jsonl", "present_parent_root", "explicit_subdir"},
-		{"set_valid", "nil", "absent", "default_cwd"},
-		{"set_missing", "pipe_empty", "absent", "default_cwd"},
-		{"unset", "pipe_empty", "corrupt_json", "explicit_project_dir"},
-		{"set_valid", "pipe_empty", "present_exact_dir", "default_cwd"},
-		{"set_missing", "pipe_invalid", "symlink_rejected", "default_cwd"},
-		{"unset", "pipe_valid_jsonl", "absent", "explicit_project_dir"},
-		{"set_missing", "char_device_devnull", "present_exact_dir", "default_cwd"},
-		{"set_valid", "char_device_devnull", "corrupt_json", "default_cwd"},
-		{"unset", "nil", "corrupt_json", "explicit_project_dir"},
-		{"unset", "pipe_empty", "present_parent_root", "explicit_subdir"},
-		{"set_valid", "pipe_valid_jsonl", "absent", "default_cwd"},
-		{"set_missing", "pipe_valid_json", "symlink_rejected", "default_cwd"},
-		{"set_missing", "pipe_invalid", "absent", "default_cwd"},
+	var cases []pictCase
+	for _, row := range loadPICTTable(t, "review-v099-infra-explain-input.tsv", "FromFlag", "StdinSource", "CacheState", "DirFlag") {
+		cases = append(cases, pictCase{row[0], row[1], row[2], row[3]})
 	}
 
 	makeReport := func(sourceTag string) campaign.Report {

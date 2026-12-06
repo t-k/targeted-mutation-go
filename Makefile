@@ -1,0 +1,56 @@
+# Developer entry points. CI runs the same checks; see .github/workflows/ci.yml.
+# The full suite builds and mutates many fixture modules and takes 10+ minutes,
+# which exceeds go test's default 10-minute timeout, so always pass -timeout.
+
+GO ?= go
+PYTHON ?= python3
+TEST_TIMEOUT ?= 30m
+TLA2TOOLS ?= tla2tools
+
+.PHONY: all test test-short test-race test-timing vet fmt-check check-pict check-mutants check-tla check
+
+all: check
+
+# Full suite, as CI runs it.
+test:
+	$(GO) test -timeout $(TEST_TIMEOUT) -count=1 ./...
+
+# Quick loop: skips fixture campaigns that take 2s or more (testing.Short).
+test-short:
+	$(GO) test -short -timeout 10m ./...
+
+test-race:
+	$(GO) test -race -timeout $(TEST_TIMEOUT) -count=1 ./...
+
+# Full suite with per-package elapsed time and a warning at 60% of the timeout.
+test-timing:
+	GO="$(GO)" $(PYTHON) scripts/go-test-timing.py --timeout $(TEST_TIMEOUT) --warn-ratio 0.6 -count=1 ./...
+
+vet:
+	$(GO) vet ./...
+
+fmt-check:
+	@out="$$(gofmt -l .)" || exit 1; if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
+
+# Needs pict on PATH.
+check-pict:
+	$(PYTHON) scripts/check-pict.py
+
+check-mutants:
+	GO="$(GO)" $(PYTHON) scripts/check-mutants.py
+
+# Needs a tla2tools wrapper (java -jar tla2tools.jar "$$@") on PATH.
+check-tla:
+	@set -e; dir="$$(mktemp -d)"; trap 'rm -rf "$$dir"' EXIT; \
+	for model in Campaign SourceReplay Checkpoint ProcessCleanup Suggestion SourceWitness Weakened; do \
+		$(TLA2TOOLS) -workers 2 -metadir "$$dir/$$model" verification/tla/$$model.tla >"$$dir/$$model.log" 2>&1 || { cat "$$dir/$$model.log"; echo "TLC failed: $$model"; exit 1; }; \
+		echo "$$model: ok"; \
+	done; \
+	for config in ProcessRetry ProcessRetryNoGrace ProcessRetryNoRetry; do \
+		$(TLA2TOOLS) -workers 2 -metadir "$$dir/$$config" -config verification/tla/$$config.cfg verification/tla/ProcessRetry.tla >"$$dir/$$config.log" 2>&1 || { cat "$$dir/$$config.log"; echo "TLC failed: $$config"; exit 1; }; \
+		echo "$$config: ok"; \
+	done; \
+	$(TLA2TOOLS) -workers 2 -metadir "$$dir/baseline" -config internal/reporting/formal/BaselineSnapshot.cfg internal/reporting/formal/BaselineSnapshot.tla >"$$dir/baseline.log" 2>&1 || { cat "$$dir/baseline.log"; echo "TLC failed: BaselineSnapshot"; exit 1; }; \
+	echo "BaselineSnapshot: ok"
+
+check: vet test check-pict check-mutants check-tla

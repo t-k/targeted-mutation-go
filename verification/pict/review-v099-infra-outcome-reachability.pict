@@ -1,0 +1,10 @@
+# Process termination classification (G) and reachability gate (H)
+OutcomeType: normal_pass, test_fail, runtime_crash, external_signal, pre_test_fail
+SignalKilled: false, true
+RequireReached: false, true
+SubprocessPkg: false, true
+Covered: false, true
+
+IF [OutcomeType] = "normal_pass" THEN [SignalKilled] = "false";
+IF [OutcomeType] = "runtime_crash" THEN [SignalKilled] = "false";
+IF [OutcomeType] = "external_signal" THEN [SignalKilled] = "true";

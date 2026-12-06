@@ -12,6 +12,8 @@ import (
 )
 
 func TestFullSchemataNestedLogicShiftAssignAndPruningParity(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, content string) {
 		t.Helper()

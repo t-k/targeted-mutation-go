@@ -13,6 +13,7 @@ import (
 )
 
 func TestDogfoodV081InstrumentedBaselineInventoryMismatch(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/instdiff\n\ngo 1.26.0\n")
 	fixture(t, dir, "calc.go", "package instdiff\n\nfunc Positive(n int) bool { return n > 0 }\n")
@@ -106,6 +107,7 @@ func TestDiff(t *testing.T) {
 }
 
 func TestDogfoodV081InstrumentedBaselineTimeout(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/insttimeout\n\ngo 1.26.0\n")
 	fixture(t, dir, "calc.go", "package insttimeout\n\nfunc Positive(n int) bool { return n > 0 }\n")
@@ -174,6 +176,7 @@ func TestSlowOnTrace(t *testing.T) {
 }
 
 func TestDogfoodV081InstrumentedBaselineUsesBaselineTimeoutFloor(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/instfloor\n\ngo 1.26.0\n")
 	fixture(t, dir, "calc.go", "package instfloor\n\nfunc Positive(n int) bool { return n > 0 }\n")

@@ -29,6 +29,7 @@ func initRepoV096(t *testing.T, dir string, files map[string]string) {
 }
 
 func TestDogfoodV096PrecheckIncompatibleOutsidePatternMoveAndNewTestSideEffect(t *testing.T) {
+	skipSlowInShort(t)
 	// 1. Incompatible signature change in same file: skips unchanged sites before probe/source trials.
 	t.Run("incompatible_same_file_skips_unchanged_before_trials", func(t *testing.T) {
 		dir := t.TempDir()
@@ -334,6 +335,7 @@ func TestExtra(t *testing.T) {
 }
 
 func TestDogfoodV096InterruptMidDispatchAndPartialWeakenedComparison(t *testing.T) {
+	skipSlowInShort(t)
 	// Subtest A: Interrupt during unchanged source dispatch with --checkpoint must never leak unchanged gaps
 	// (neither in the returned partial report nor via --checkpoint --report-only).
 	t.Run("mid_dispatch_interrupt_with_checkpoint_never_leaks_unchanged_gaps", func(t *testing.T) {
@@ -675,6 +677,7 @@ func TestDogfoodV096ProgressBreakdownFormatting(t *testing.T) {
 }
 
 func TestDogfoodV096Round1ReviewRegressions(t *testing.T) {
+	skipSlowInShort(t)
 	// 1. Deferred threshold assertion-gap survivor must be counted once in weakened_checks.evaluated (not double-counted).
 	t.Run("deferred_threshold_survivor_not_double_counted", func(t *testing.T) {
 		dir := t.TempDir()

@@ -1,0 +1,7 @@
+TokenKind: none, uuid, timestamp, hex, num, mixed
+TemplateMatch: paired, unpaired, count_only
+ActionMatch: same_action, diff_action
+OutputChannel: json, stderr
+
+IF [TokenKind] = "none" THEN [TemplateMatch] <> "paired";
+IF [TemplateMatch] = "count_only" THEN [ActionMatch] = "same_action";

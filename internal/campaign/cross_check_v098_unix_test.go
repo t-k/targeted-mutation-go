@@ -97,6 +97,7 @@ func TestCrossCheckUnixCleanupNeverSignalsAfterReap(t *testing.T) {
 }
 
 func TestCrossCheckExternalSignalKillIsIncompleteNotKilled(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "baseline-done")
 	fixture(t, dir, "go.mod", "module example.org/sigkill\n\ngo 1.26.0\n")

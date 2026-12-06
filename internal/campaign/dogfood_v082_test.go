@@ -17,7 +17,6 @@ import (
 )
 
 func TestDogfoodV082InventoryMismatchRunSpecificHintPICT(t *testing.T) {
-	// Generated from docs.local/coverage-ledger/v0.8.2/v082.pict + v082.seed.tsv (20 cases).
 	type pictCase struct {
 		name          string
 		tokenKind     string
@@ -25,27 +24,9 @@ func TestDogfoodV082InventoryMismatchRunSpecificHintPICT(t *testing.T) {
 		actionMatch   string
 		outputChannel string
 	}
-	cases := []pictCase{
-		{"uuid_paired_same_stderr", "uuid", "paired", "same_action", "stderr"},
-		{"uuid_paired_same_json", "uuid", "paired", "same_action", "json"},
-		{"timestamp_paired_same_stderr", "timestamp", "paired", "same_action", "stderr"},
-		{"hex_paired_same_json", "hex", "paired", "same_action", "json"},
-		{"num_paired_same_stderr", "num", "paired", "same_action", "stderr"},
-		{"mixed_paired_same_json", "mixed", "paired", "same_action", "json"},
-		{"none_unpaired_same_stderr", "none", "unpaired", "same_action", "stderr"},
-		{"uuid_paired_diff_stderr", "uuid", "paired", "diff_action", "stderr"},
-		{"uuid_count_only_same_json", "uuid", "count_only", "same_action", "json"},
-		{"timestamp_unpaired_diff_json", "timestamp", "unpaired", "diff_action", "json"},
-		{"num_count_only_same_json", "num", "count_only", "same_action", "json"},
-		{"hex_unpaired_diff_stderr", "hex", "unpaired", "diff_action", "stderr"},
-		{"mixed_count_only_same_stderr", "mixed", "count_only", "same_action", "stderr"},
-		{"uuid_unpaired_same_stderr", "uuid", "unpaired", "same_action", "stderr"},
-		{"hex_count_only_same_stderr", "hex", "count_only", "same_action", "stderr"},
-		{"timestamp_count_only_same_json", "timestamp", "count_only", "same_action", "json"},
-		{"mixed_unpaired_diff_json", "mixed", "unpaired", "diff_action", "json"},
-		{"none_unpaired_diff_json", "none", "unpaired", "diff_action", "json"},
-		{"num_unpaired_diff_json", "num", "unpaired", "diff_action", "json"},
-		{"none_count_only_same_stderr", "none", "count_only", "same_action", "stderr"},
+	var cases []pictCase
+	for _, row := range loadPICTTable(t, "review-v099-infra-token-normalize.tsv", "TokenKind", "TemplateMatch", "ActionMatch", "OutputChannel") {
+		cases = append(cases, pictCase{strings.Join(row, "_"), row[0], row[1], row[2], row[3]})
 	}
 
 	makePair := func(kind string) (baseVal, instVal string, wantKinds []string, wantPlaceholder string) {
@@ -309,6 +290,7 @@ func TestDogfoodV082InventoryMismatchEdgeCases(t *testing.T) {
 }
 
 func TestDogfoodV082ProbeSerialTimeoutRecheckStoredInCheckpoint(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	stateDir := t.TempDir()
 	ckpt := filepath.Join(stateDir, "campaign.ckpt.jsonl")
@@ -388,6 +370,7 @@ func TestPositive(t *testing.T) {
 }
 
 func TestDogfoodV082ProbeSerialTimeoutStillTimedOutNotStoredInCheckpoint(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	stateDir := t.TempDir()
 	ckpt := filepath.Join(stateDir, "campaign.ckpt.jsonl")

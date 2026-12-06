@@ -115,6 +115,10 @@ NoFalseKillBeforeTestStart ==
 GracePrecedesForceKill ==
     (GraceEnabled /\ killSent) => termSent = TRUE
 
+\* When grace is disabled (--kill-grace 0), SIGTERM is never sent; the group gets SIGKILL directly.
+NoTermWithoutGrace ==
+    ~GraceEnabled => termSent = FALSE
+
 \* Retries never exceed MaxRetries + 1 total attempts.
 BoundedRetries ==
     attempts <= MaxRetries + 1

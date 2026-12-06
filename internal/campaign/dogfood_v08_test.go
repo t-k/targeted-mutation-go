@@ -156,6 +156,7 @@ func TestSafeDiv(t *testing.T) {
 }
 
 func TestDogfoodV08BaselineTimeoutSummaryAndReport(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/basetimeout\n\ngo 1.26.0\n")
 	fixture(t, dir, "fast/fast.go", "package fast\n\nfunc Ok(x int) bool { return x > 0 }\n")
@@ -242,6 +243,7 @@ func TestSlowTimeout(t *testing.T) {
 }
 
 func TestDogfoodV08SubprocessDetectionTargetScopeAndConciseNote(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/subscope\n\ngo 1.26.0\n")
 	fixture(t, dir, "targetpkg/target.go", `package targetpkg
@@ -384,6 +386,7 @@ func TestPositiveLogsPanicPrefix(t *testing.T) {
 }
 
 func TestDogfoodV08SubprocessDetectionIgnoresInactiveBuildTagFiles(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/tagsub\n\ngo 1.26.0\n")
 	fixture(t, dir, "lib.go", "package tagsub\n\nfunc Flag(v bool) int {\n\tif v {\n\t\treturn 1\n\t}\n\treturn 0\n}\n")

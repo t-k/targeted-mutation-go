@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -72,28 +73,26 @@ func TestEstimatePhaseDuration(t *testing.T) {
 }
 
 func TestFormatEvaluationETA_PICT(t *testing.T) {
-	// Generated from docs.local/coverage-ledger/feat+eta-and-scope-diagnostics/eta.pict
-	// with seed file eta.seed.tsv (all 13 cases).
-	cases := []struct {
+	type etaCase struct {
 		quiet           bool
 		probeReplays    int
 		sourceMutations int
 		jobs            int
 		baselineMS      int
-	}{
-		{false, 0, 0, 1, 200},
-		{false, 1, 0, 1, 200},
-		{false, 0, 5, 4, 75000},
-		{false, 5, 5, 4, 3000},
-		{true, 5, 5, 4, 3000},
-		{true, 1, 1, 4, 200},
-		{true, 5, 5, 1, 200},
-		{true, 5, 1, 1, 75000},
-		{true, 5, 0, 4, 75000},
-		{false, 1, 1, 1, 3000},
-		{true, 1, 5, 4, 75000},
-		{true, 0, 0, 1, 3000},
-		{true, 0, 1, 4, 3000},
+	}
+	var cases []etaCase
+	for _, row := range loadPICTTable(t, "review-v099-infra-eta.tsv", "quiet", "probe_replays", "source_mutations", "jobs", "baseline_ms") {
+		quiet, err := strconv.ParseBool(row[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		nums := make([]int, 4)
+		for i, cell := range row[1:] {
+			if nums[i], err = strconv.Atoi(cell); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cases = append(cases, etaCase{quiet, nums[0], nums[1], nums[2], nums[3]})
 	}
 	for idx, tc := range cases {
 		base := time.Duration(tc.baselineMS) * time.Millisecond
@@ -150,6 +149,7 @@ func TestFormatEvaluationETA_PICT(t *testing.T) {
 }
 
 func TestRunEmitsInitialETAAndRespectsQuiet(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.com/eta\n\ngo 1.24\n")
 	fixture(t, dir, "calc.go", `package eta
@@ -232,6 +232,8 @@ func TestPositive(t *testing.T) {
 }
 
 func TestValidateExplicitScopeMatches_PICT(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.com/scopediag\n\ngo 1.24\n")
 	fixture(t, dir, "pkga/a.go", "package pkga\n\nfunc A(x int) bool { return x > 1 }\n")
@@ -256,32 +258,23 @@ func TestValidateExplicitScopeMatches_PICT(t *testing.T) {
 	gitRun("add", ".")
 	gitRun("commit", "-m", "initial")
 
-	// Generated from docs.local/coverage-ledger/feat+eta-and-scope-diagnostics/scope.pict
-	// with seed file scope.seed.tsv (all 18 cases).
-	cases := []struct {
+	type scopeCase struct {
 		linesTarget      string
 		includeGenerated bool
 		sinceMode        string
 		listMode         bool
-	}{
-		{"matched", false, "none", false},
-		{"matched", false, "empty_diff", false},
-		{"outside_pkg", false, "none", false},
-		{"outside_pkg", false, "empty_diff", false},
-		{"outside_pkg", false, "none", true},
-		{"generated", false, "none", false},
-		{"generated", true, "none", false},
-		{"build_tag_excluded", false, "none", false},
-		{"exclude_file_matched", false, "none", false},
-		{"generated", true, "matched_diff", true},
-		{"generated", true, "empty_diff", true},
-		{"outside_pkg", false, "matched_diff", false},
-		{"matched", true, "matched_diff", true},
-		{"exclude_file_matched", true, "matched_diff", true},
-		{"exclude_file_matched", false, "empty_diff", true},
-		{"build_tag_excluded", true, "matched_diff", true},
-		{"build_tag_excluded", true, "empty_diff", false},
-		{"outside_pkg", true, "none", false},
+	}
+	var cases []scopeCase
+	for _, row := range loadPICTTable(t, "review-v099-infra-scope.tsv", "lines_target", "include_generated", "since_mode", "list_mode") {
+		includeGenerated, err := strconv.ParseBool(row[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		listMode, err := strconv.ParseBool(row[3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		cases = append(cases, scopeCase{row[0], includeGenerated, row[2], listMode})
 	}
 
 	fileForTarget := func(target string) (string, []string) {
@@ -429,6 +422,7 @@ func TestEstimateVariablePhaseDurationAndWeakenedSuffix(t *testing.T) {
 }
 
 func TestRunCheckpointResumeOmitsFullyCachedETA(t *testing.T) {
+	skipSlowInShort(t)
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.com/ckpteta\n\ngo 1.24\n")
 	fixture(t, dir, "calc.go", "package ckpteta\n\nfunc Positive(n int) bool { return n > 0 }\n")

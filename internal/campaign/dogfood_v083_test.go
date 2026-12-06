@@ -20,26 +20,9 @@ func TestDogfoodV083TestEnvPICT(t *testing.T) {
 		envPath          string
 		overrideProvided string
 	}
-	// Generated from docs.local/coverage-ledger/v0.8.3/v083.pict + v083.seed.tsv (18 rows).
-	rows := []row{
-		{"unset-sensitive-test_env-none", "unset", "sensitive", "test_env", "none"},
-		{"unset-sensitive-binary_env-none", "unset", "sensitive", "binary_env", "none"},
-		{"unset-sensitive-clean_env-none", "unset", "sensitive", "clean_env", "none"},
-		{"false-sensitive-test_env-none", "false", "sensitive", "test_env", "none"},
-		{"empty-sensitive-test_env-none", "empty", "sensitive", "test_env", "none"},
-		{"lowercase-sensitive-test_env-none", "lowercase_key", "sensitive", "test_env", "none"},
-		{"lowercase-insensitive-test_env-none", "lowercase_key", "insensitive", "test_env", "none"},
-		{"unset-sensitive-test_env-rapid_false", "unset", "sensitive", "test_env", "rapid_false"},
-		{"true-insensitive-binary_env-none", "true", "insensitive", "binary_env", "none"},
-		{"empty-insensitive-binary_env-rapid_false", "empty", "insensitive", "binary_env", "rapid_false"},
-		{"false-insensitive-binary_env-rapid_false", "false", "insensitive", "binary_env", "rapid_false"},
-		{"empty-insensitive-clean_env-rapid_false", "empty", "insensitive", "clean_env", "rapid_false"},
-		{"lowercase-insensitive-binary_env-rapid_false", "lowercase_key", "insensitive", "binary_env", "rapid_false"},
-		{"true-sensitive-test_env-rapid_false", "true", "sensitive", "test_env", "rapid_false"},
-		{"false-insensitive-clean_env-none", "false", "insensitive", "clean_env", "none"},
-		{"true-sensitive-clean_env-none", "true", "sensitive", "clean_env", "none"},
-		{"lowercase-insensitive-clean_env-none", "lowercase_key", "insensitive", "clean_env", "none"},
-		{"unset-insensitive-binary_env-rapid_false", "unset", "insensitive", "binary_env", "rapid_false"},
+	var rows []row
+	for _, r := range loadPICTTable(t, "review-v099-infra-rapid-env.tsv", "RapidEnvState", "CaseMode", "EnvPath", "OverrideProvided") {
+		rows = append(rows, row{strings.Join(r, "-"), r[0], r[1], r[2], r[3]})
 	}
 
 	for _, tc := range rows {
@@ -149,6 +132,7 @@ func TestDogfoodV083TestEnvPICT(t *testing.T) {
 }
 
 func TestDogfoodV083RapidNoFailFileDefaultAndOverride(t *testing.T) {
+	skipSlowInShort(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
