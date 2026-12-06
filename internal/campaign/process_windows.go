@@ -55,10 +55,6 @@ type windowsJobBasicLimitInformation struct {
 	Affinity                uintptr
 	PriorityClass           uint32
 	SchedulingClass         uint32
-	// The C struct is 8-byte aligned (LARGE_INTEGER), but Go aligns int64 to
-	// 4 bytes on 386, so add the tail padding Windows expects there (4 bytes
-	// on 386, none on 64-bit targets).
-	_ [8 - unsafe.Sizeof(uintptr(0))]byte
 }
 
 type windowsIOCounters struct {
@@ -68,12 +64,26 @@ type windowsIOCounters struct {
 
 type windowsJobExtendedLimitInformation struct {
 	BasicLimitInformation windowsJobBasicLimitInformation
+	// JOBOBJECT_BASIC_LIMIT_INFORMATION is 8-byte aligned in C (LARGE_INTEGER)
+	// but Go aligns int64 to 4 bytes on 386, where the C struct has 4 bytes of
+	// tail padding that Go omits. Pad here (4 bytes on 386, none on 64-bit);
+	// a trailing zero-size field would instead make Go add padding.
+	_                     [8 - unsafe.Sizeof(uintptr(0))]byte
 	IoInfo                windowsIOCounters
 	ProcessMemoryLimit    uintptr
 	JobMemoryLimit        uintptr
 	PeakProcessMemoryUsed uintptr
 	PeakJobMemoryUsed     uintptr
 }
+
+// Compile-time check that the layout matches the Windows ABI: 112 bytes on
+// 386 and 144 bytes on amd64/arm64 (both array lengths must be non-negative).
+const windowsJobExtendedLimitInformationSize = 80 + 8*unsafe.Sizeof(uintptr(0))
+
+var (
+	_ [unsafe.Sizeof(windowsJobExtendedLimitInformation{}) - windowsJobExtendedLimitInformationSize]struct{}
+	_ [windowsJobExtendedLimitInformationSize - unsafe.Sizeof(windowsJobExtendedLimitInformation{})]struct{}
+)
 
 // windowsJob tracks a started process and every descendant it creates. The
 // job is created with KILL_ON_JOB_CLOSE, so even if this process dies the
