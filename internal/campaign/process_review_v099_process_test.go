@@ -123,3 +123,20 @@ func TestReviewV099AppendGODEBUG(t *testing.T) {
 		t.Fatalf("case-insensitive GODEBUG: %v", got)
 	}
 }
+
+// Review v0.9.9 (process, Codex round 1): helper output capture keeps only a
+// bounded prefix and suffix of stderr, like exec.Cmd.Output does.
+func TestReviewV099BoundedStderrKeepsPrefixAndSuffix(t *testing.T) {
+	w := &boundedStderr{limit: 4}
+	_, _ = w.Write([]byte("abcdef"))
+	_, _ = w.Write([]byte("ghijkl"))
+	got := string(w.Bytes())
+	if !strings.HasPrefix(got, "abcd") || !strings.HasSuffix(got, "ijkl") || !strings.Contains(got, "omitting 4 bytes") {
+		t.Fatalf("unexpected bounded stderr %q", got)
+	}
+	small := &boundedStderr{limit: 4}
+	_, _ = small.Write([]byte("abcdefgh"))
+	if string(small.Bytes()) != "abcdefgh" {
+		t.Fatalf("output within 2*limit must be kept intact, got %q", small.Bytes())
+	}
+}

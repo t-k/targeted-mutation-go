@@ -929,3 +929,40 @@ func KillActiveProcesses() {
 		kill()
 	}
 }
+
+// boundedStderr keeps at most limit bytes from the start and limit bytes from
+// the end of what is written, mirroring how exec.Cmd.Output captures stderr
+// for ExitError, so verbose helper commands cannot grow memory without bound.
+type boundedStderr struct {
+	limit   int
+	prefix  []byte
+	suffix  []byte
+	skipped int64
+}
+
+func (w *boundedStderr) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := w.limit - len(w.prefix); room > 0 {
+		take := min(room, len(p))
+		w.prefix = append(w.prefix, p[:take]...)
+		p = p[take:]
+	}
+	if len(p) == 0 {
+		return n, nil
+	}
+	w.suffix = append(w.suffix, p...)
+	if extra := len(w.suffix) - w.limit; extra > 0 {
+		w.skipped += int64(extra)
+		w.suffix = append(w.suffix[:0], w.suffix[extra:]...)
+	}
+	return n, nil
+}
+
+func (w *boundedStderr) Bytes() []byte {
+	if w.skipped == 0 {
+		return append(append([]byte{}, w.prefix...), w.suffix...)
+	}
+	out := append([]byte{}, w.prefix...)
+	out = fmt.Appendf(out, "\n... omitting %d bytes ...\n", w.skipped)
+	return append(out, w.suffix...)
+}

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -30,16 +31,20 @@ var (
 	procSetInformationJobObject  = modkernel32.NewProc("SetInformationJobObject")
 	procAssignProcessToJobObject = modkernel32.NewProc("AssignProcessToJobObject")
 	procTerminateJobObject       = modkernel32.NewProc("TerminateJobObject")
+	modntdll                     = syscall.NewLazyDLL("ntdll.dll")
+	procNtResumeProcess          = modntdll.NewProc("NtResumeProcess")
 )
 
 const (
+	windowsCreateSuspended                 = 0x00000004
+	windowsProcessSuspendResume            = 0x0800
 	windowsProcessSetQuota                 = 0x0100
 	windowsJobObjectExtendedLimitInfoClass = 9
 	windowsJobObjectLimitKillOnJobClose    = 0x00002000
 )
 
-// Mirrors JOBOBJECT_EXTENDED_LIMIT_INFORMATION (and its members); Go's natural
-// alignment matches the Windows ABI on 386, amd64 and arm64.
+// Mirrors JOBOBJECT_EXTENDED_LIMIT_INFORMATION (and its members): 112 bytes
+// on 386, 144 bytes on amd64 and arm64.
 type windowsJobBasicLimitInformation struct {
 	PerProcessUserTimeLimit int64
 	PerJobUserTimeLimit     int64
@@ -50,6 +55,10 @@ type windowsJobBasicLimitInformation struct {
 	Affinity                uintptr
 	PriorityClass           uint32
 	SchedulingClass         uint32
+	// The C struct is 8-byte aligned (LARGE_INTEGER), but Go aligns int64 to
+	// 4 bytes on 386, so add the tail padding Windows expects there (4 bytes
+	// on 386, none on 64-bit targets).
+	_ [8 - unsafe.Sizeof(uintptr(0))]byte
 }
 
 type windowsIOCounters struct {
@@ -74,7 +83,7 @@ type windowsJob struct {
 	process syscall.Handle
 }
 
-func newWindowsJob(pid int) (*windowsJob, error) {
+func newWindowsJob(process syscall.Handle) (*windowsJob, error) {
 	r, _, err := procCreateJobObjectW.Call(0, 0)
 	if r == 0 {
 		return nil, err
@@ -86,18 +95,21 @@ func newWindowsJob(pid int) (*windowsJob, error) {
 		_ = syscall.CloseHandle(job)
 		return nil, err
 	}
-	// The caller has not waited on the child yet, so pid cannot have been reused.
-	process, err := syscall.OpenProcess(windowsProcessSetQuota|syscall.PROCESS_TERMINATE|syscall.SYNCHRONIZE, false, uint32(pid))
-	if err != nil {
-		_ = syscall.CloseHandle(job)
-		return nil, err
-	}
 	if r, _, err := procAssignProcessToJobObject.Call(uintptr(job), uintptr(process)); r == 0 {
-		_ = syscall.CloseHandle(process)
 		_ = syscall.CloseHandle(job)
 		return nil, err
 	}
 	return &windowsJob{job: job, process: process}, nil
+}
+
+// resumeWindowsProcess resumes a process created with CREATE_SUSPENDED.
+// exec.Cmd does not expose the primary thread handle, so the whole process is
+// resumed through ntdll's NtResumeProcess.
+func resumeWindowsProcess(process syscall.Handle) error {
+	if status, _, _ := procNtResumeProcess.Call(uintptr(process)); status != 0 {
+		return fmt.Errorf("NtResumeProcess failed: NTSTATUS 0x%08x", uint32(status))
+	}
+	return nil
 }
 
 func (j *windowsJob) terminate() error {
@@ -175,11 +187,37 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 	if outcome == nil {
 		outcome = &killGraceOutcome{}
 	}
+	// Start suspended so the process cannot create descendants before it is
+	// in the job (a process created before assignment would escape it).
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windowsCreateSuspended
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	job, jobErr := newWindowsJob(cmd.Process.Pid)
+	// The child has not been waited on yet, so its PID cannot have been reused.
+	process, err := syscall.OpenProcess(windowsProcessSetQuota|windowsProcessSuspendResume|syscall.PROCESS_TERMINATE|syscall.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("open started process: %w", err)
+	}
+	job, jobErr := newWindowsJob(process)
+	if resumeErr := resumeWindowsProcess(process); resumeErr != nil {
+		if job != nil {
+			_ = job.terminate()
+			job.close()
+		} else {
+			_ = syscall.TerminateProcess(process, 1)
+			_ = syscall.CloseHandle(process)
+		}
+		_ = cmd.Wait()
+		return resumeErr
+	}
 	if jobErr != nil {
+		// Job Objects unavailable: fall back to taskkill-based cleanup.
+		_ = syscall.CloseHandle(process)
 		err := cmd.Wait()
 		cleanupProcessGraceWithOutcome(cmd, grace, outcome)
 		return err
@@ -212,9 +250,10 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 }
 
 func outputWithCleanup(ctx context.Context, cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) ([]byte, error) {
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
+	stderr := &boundedStderr{limit: 32 << 10}
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	err := runCmdWithCleanup(ctx, ctx, cmd, grace, outcome)
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {

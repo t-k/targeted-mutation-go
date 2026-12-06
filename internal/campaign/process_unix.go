@@ -226,9 +226,10 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 }
 
 func outputWithCleanup(ctx context.Context, cmd *exec.Cmd, grace time.Duration, outcome *killGraceOutcome) ([]byte, error) {
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
+	stderr := &boundedStderr{limit: 32 << 10}
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	err := runCmdWithCleanup(ctx, ctx, cmd, grace, outcome)
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {

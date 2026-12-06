@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 const reviewV099HelperEnv = "TMT_REVIEW_V099_WINDOWS_HELPER"
@@ -93,5 +94,17 @@ func TestReviewV099WindowsCancelKillsDescendants(t *testing.T) {
 	res := runCommand(t.Context(), 2*time.Second, t.TempDir(), env, os.Args[0], "-test.run=^TestReviewV099WindowsHelperProcess$")
 	if res.kind != "timeout" {
 		t.Fatalf("expected timeout, got %+v", res)
+	}
+}
+
+// The Job Object limit structure must match the Windows ABI on every GOARCH,
+// otherwise SetInformationJobObject rejects it and cleanup silently degrades.
+func TestReviewV099WindowsJobLimitLayout(t *testing.T) {
+	want := uintptr(144)
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		want = 112
+	}
+	if got := unsafe.Sizeof(windowsJobExtendedLimitInformation{}); got != want {
+		t.Fatalf("sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) = %d, want %d", got, want)
 	}
 }
