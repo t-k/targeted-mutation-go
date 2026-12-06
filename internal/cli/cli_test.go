@@ -959,6 +959,7 @@ func TestTextOutputFindingIDAndLikelyEquivalentTally(t *testing.T) {
 			},
 		},
 	}
+	rep.Reconcile()
 	var buf bytes.Buffer
 	if err := writeText(&buf, rep, false); err != nil {
 		t.Fatal(err)

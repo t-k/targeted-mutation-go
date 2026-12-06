@@ -832,18 +832,9 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 	if report.TimedOut > 0 {
 		fmt.Fprintf(&text, " (%d timed out)", report.TimedOut)
 	}
-	weakenedCount := 0
-	likelyEquiv := 0
-	for _, f := range report.Findings {
-		if reporting.IsGap(f.Status) {
-			if f.Status == "weakened-test" {
-				weakenedCount++
-			}
-			if f.LikelyEquivalent != nil {
-				likelyEquiv++
-			}
-		}
-	}
+	// Use the counts aggregated by Report.Reconcile so text output and JSON agree.
+	weakenedCount := report.WeakenedTests
+	likelyEquiv := report.LikelyEquivalent
 	fmt.Fprintf(&text, ", %d survived", report.Survived)
 	var survivedNotes []string
 	if weakenedCount > 0 {
