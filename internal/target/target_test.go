@@ -906,10 +906,10 @@ func TestTargetBoundaryConditions(t *testing.T) {
 	}
 	// Natural aliases: package-qualified names and token-normalized Go expressions.
 	aliases := IgnoreDirective{Rules: map[string]bool{
-		"rounding-mode:math.Ceil":   true,
+		"rounding-mode:math.Ceil":         true,
 		"affix-contains:strings.Contains": true,
-		"boundary:x>=5000":          true,
-		"source-operator:x==nil":    true,
+		"boundary:x>=5000":                true,
+		"source-operator:x==nil":          true,
 	}}
 	if !aliases.MatchesFinding("rounding-mode", "", "Ceil", 10) {
 		t.Fatal("expected rounding-mode:math.Ceil to match Ceil")
