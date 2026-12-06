@@ -372,8 +372,15 @@ func isExternalSignalLine(line string) (string, bool) {
 	if strings.HasPrefix(trimmed, "SIGQUIT:") {
 		return trimmed, true
 	}
+	// The go command prints "signal: killed" on its own line, but when the
+	// killed test binary's last output had no trailing newline the two are
+	// concatenated ("progresssignal: killed"), so a suffix match is needed.
+	// testing's t.Log/t.Error output (and its continuation lines) is always
+	// indented, so an indented line ending with the signal text is the test's
+	// own log message, not the go command's report.
+	indented := line != "" && (line[0] == ' ' || line[0] == '\t')
 	for _, sig := range externalSignalLines {
-		if trimmed == sig || strings.HasSuffix(trimmed, sig) {
+		if trimmed == sig || (!indented && strings.HasSuffix(trimmed, sig)) {
 			return sig, true
 		}
 	}
