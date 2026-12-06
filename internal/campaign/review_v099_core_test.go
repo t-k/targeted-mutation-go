@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -337,6 +339,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -391,5 +394,36 @@ func TestReviewV099OverlayGoFlags(t *testing.T) {
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("overlayGoFlags(%q,%q) = %q,%v; want %q,%v", tc.existing, tc.overlay, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// S9: user cancellation must not run the after-abnormal-exit hook, neither for
+// results classified "cancelled" nor for children killed while the campaign is
+// shutting down.
+func TestReviewV099AbnormalExitHookSkippedOnCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell hook")
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "hook.log")
+	runCtx, cancel := context.WithCancel(context.Background())
+	s := session{
+		cfg:            Config{Dir: dir, BuildTimeout: 10 * time.Second, AfterAbnormalExit: `printf '%s\n' "$TMT_ABNORMAL_EXIT_REASON" >> "` + logPath + `"`, Warn: &bytes.Buffer{}},
+		killGraceStats: &killGraceCounter{},
+		abnormalHookMu: &sync.Mutex{},
+		runCtx:         runCtx,
+	}
+	s.recordTestResult(commandResult{kind: "error", abnormalExit: true, abnormalReason: "cancelled"})
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("hook ran for a cancelled result")
+	}
+	s.recordTestResult(commandResult{kind: "failed", abnormalExit: true, abnormalReason: "crash"})
+	if data, _ := os.ReadFile(logPath); strings.TrimSpace(string(data)) != "crash" {
+		t.Fatalf("hook should still run for a crash before cancellation, got %q", data)
+	}
+	cancel()
+	s.recordTestResult(commandResult{kind: "failed", abnormalExit: true, abnormalReason: "signal"})
+	if data, _ := os.ReadFile(logPath); strings.TrimSpace(string(data)) != "crash" {
+		t.Fatalf("hook ran after the campaign was cancelled, log %q", data)
 	}
 }

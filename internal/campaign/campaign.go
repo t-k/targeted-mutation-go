@@ -168,11 +168,13 @@ type session struct {
 	// test process, so child binaries the tests build with go build see the
 	// mutation too. Set only for source runs of subprocess-tested packages.
 	propagateOverlay bool
-	coverage         coverageIndex
-	workerProcs      int
-	baselineTimeout  time.Duration
-	killGraceStats   *killGraceCounter
-	abnormalHookMu   *sync.Mutex
+	// runCtx is the campaign's context; hooks are skipped once it is done.
+	runCtx          context.Context
+	coverage        coverageIndex
+	workerProcs     int
+	baselineTimeout time.Duration
+	killGraceStats  *killGraceCounter
+	abnormalHookMu  *sync.Mutex
 }
 
 type lockedWriter struct {
@@ -490,7 +492,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Jobs > 1 {
 		workerProcs = max(1, runtime.GOMAXPROCS(0)/cfg.Jobs)
 	}
-	s := session{cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List}
+	s := session{runCtx: ctx, cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List}
 	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
 	if testPackages != nil {
 		s.testPackages = testPackages
@@ -1445,16 +1447,27 @@ func (s *session) recordKillGrace(res commandResult) commandResult {
 
 func (s *session) recordTestResult(res commandResult) commandResult {
 	res = s.recordKillGrace(res)
-	if res.abnormalExit && strings.TrimSpace(s.cfg.AfterAbnormalExit) != "" {
+	if res.abnormalExit && strings.TrimSpace(s.cfg.AfterAbnormalExit) != "" && !s.campaignCancelled(res.abnormalReason) {
 		s.runAfterAbnormalExitHook(res.abnormalReason)
 	}
 	return res
+}
+
+// campaignCancelled reports whether an abnormal exit is just the consequence
+// of the user (or a parent process) stopping the campaign. The hook exists to
+// repair shared state after a test crashed; running it once per worker while
+// shutting down would delay exit by jobs x hook duration.
+func (s *session) campaignCancelled(reason string) bool {
+	return reason == "cancelled" || (s.runCtx != nil && s.runCtx.Err() != nil)
 }
 
 func (s *session) runAfterAbnormalExitHook(reason string) {
 	if s.abnormalHookMu != nil {
 		s.abnormalHookMu.Lock()
 		defer s.abnormalHookMu.Unlock()
+	}
+	if s.campaignCancelled(reason) {
+		return // cancelled while waiting for another hook to finish
 	}
 	hookTimeout := 30 * time.Second
 	if s.cfg.BuildTimeout > 0 && s.cfg.BuildTimeout < hookTimeout {
