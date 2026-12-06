@@ -1,0 +1,4 @@
+lines_target: matched, outside_pkg, generated, build_tag_excluded, exclude_file_matched
+include_generated: false, true
+since_mode: none, matched_diff, empty_diff
+list_mode: false, true

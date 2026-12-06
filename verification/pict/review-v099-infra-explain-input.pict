@@ -1,0 +1,7 @@
+FromFlag: unset, set_valid, set_missing
+StdinSource: nil, char_device_devnull, pipe_valid_json, pipe_valid_jsonl, pipe_empty, pipe_invalid
+CacheState: absent, present_exact_dir, present_parent_root, corrupt_json, symlink_rejected
+DirFlag: default_cwd, explicit_project_dir, explicit_subdir
+
+IF [CacheState] = "present_parent_root" THEN [DirFlag] = "explicit_subdir";
+IF [FromFlag] <> "unset" THEN [DirFlag] = "default_cwd";

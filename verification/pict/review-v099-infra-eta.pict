@@ -1,0 +1,5 @@
+quiet: false, true
+probe_replays: 0, 1, 5
+source_mutations: 0, 1, 5
+jobs: 1, 4
+baseline_ms: 200, 3000, 75000

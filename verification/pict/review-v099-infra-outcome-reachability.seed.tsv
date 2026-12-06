@@ -1,0 +1,7 @@
+OutcomeType	SignalKilled	RequireReached	SubprocessPkg	Covered
+external_signal	true	false	false	true
+runtime_crash	false	false	false	true
+normal_pass	false	true	true	false
+test_fail	false	true	true	false
+normal_pass	false	true	false	true
+pre_test_fail	false	false	false	false
