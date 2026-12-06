@@ -49,3 +49,43 @@ func TestSanitizeEscapeSequenceBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeControlStringsAndBreaks(t *testing.T) {
+	cases := []struct{ name, in, inline, block string }{
+		{"osc_bel", "a\x1b]0;title\x07b", "ab", "ab"},
+		{"osc_st", "a\x1b]8;;http://x\x1b\\b", "ab", "ab"},
+		{"osc_c1_st_byte", "a\x1b]0;t\x9cb", "ab", "ab"},
+		{"osc_c1_st_rune", "a\x1b]0;t\u009cb", "ab", "ab"},
+		{"osc_unterminated", "a\x1b]0;title", "a", "a"},
+		{"osc_esc_without_backslash", "a\x1b]0;t\x1bXb\x07c", "ac", "ac"},
+		{"dcs_sos_pm_apc", "a\x1bPx\x07b\x1bXy\x07c\x1b^z\x07d\x1b_w\x07e", "abcde", "abcde"},
+		{"c1_csi_byte", "a\x9b31mb", "ab", "ab"},
+		{"c1_csi_rune", "a\u009b31mb", "ab", "ab"},
+		{"c1_osc_byte", "a\x9d0;t\x07b", "ab", "ab"},
+		{"c1_dcs_rune", "a\u0090q\u009cb", "ab", "ab"},
+		{"c1_other_byte", "a\x85b", "ab", "ab"},
+		{"c1_lowest_byte", "a\x80b", "ab", "ab"},
+		{"c1_highest_byte_is_apc", "a\x9fb\x07c", "ac", "ac"},
+		{"byte_above_c1", "a\xa0b", "a\ufffdb", "a\ufffdb"},
+		{"osc_esc_at_end", "a\x1b]0;t\x1b", "a", "a"},
+		{"osc_st_at_end", "a\x1b]0;t\x1b\\", "a", "a"},
+		{"invalid_utf8", "a\xffb", "a\ufffdb", "a\ufffdb"},
+		{"crlf", "a\r\nb", "a b", "a\nb"},
+		{"bare_cr", "a\rb", "a b", "a b"},
+		{"cr_at_end", "a\r", "a ", "a "},
+		{"lf", "a\nb", "a b", "a\nb"},
+		{"tab", "a\tb", "a b", "a\tb"},
+		{"nul_and_del", "a\x00\x7fb", "ab", "ab"},
+		{"marks", "a\u061c\u200e\u200fb", "ab", "ab"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SanitizeInline(tc.in); got != tc.inline {
+				t.Errorf("SanitizeInline(%q) = %q, want %q", tc.in, got, tc.inline)
+			}
+			if got := SanitizeBlock(tc.in); got != tc.block {
+				t.Errorf("SanitizeBlock(%q) = %q, want %q", tc.in, got, tc.block)
+			}
+		})
+	}
+}

@@ -31,6 +31,7 @@ func sanitizeTerminal(s string, multiline bool) string {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
 			raw := s[i]
+			// tmt:ignore[threshold@11] equivalent: a one-byte decoding error is never below 0x80
 			if raw >= 0x80 && raw <= 0x9F {
 				if next, handled := skipC1Sequence(s, i, rune(raw), 1); handled {
 					i = next
@@ -142,6 +143,7 @@ func skipControlString(s string, i int) int {
 		if s[i] == '\x07' || s[i] == 0x9C {
 			return i + 1
 		}
+		// tmt:ignore[threshold@28] equivalent: missing ESC \ at the very end still consumes to the end of the string
 		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '\\' {
 			return i + 2
 		}
