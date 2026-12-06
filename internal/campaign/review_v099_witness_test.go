@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/t-k/targeted-mutation-go/internal/target"
 )
 
 // S2: 利用者のgit設定で色付けやprefix変更がされていても、--sinceのハンク解析が黙って空にならないこと。
@@ -194,5 +196,97 @@ func TestReviewV099RestoreTestdataFiltersAndSymlinks(t *testing.T) {
 	joined := strings.Join(notes, "\n")
 	if !strings.Contains(joined, "escape") || !strings.Contains(joined, "pointer.bin") {
 		t.Fatalf("notes must mention escaping symlink and LFS pointer, got %q", joined)
+	}
+}
+
+// S8: source witnessが合成入力で呼ぶ関数は、呼び出し先まで副作用がないと分かる場合だけ対象にする。
+func TestReviewV099SourceWitnessCallPurity(t *testing.T) {
+	const edited = "days > 30"
+	cases := []struct {
+		name   string
+		body   string            // 編集ファイル内の関数本体（editedを含む）
+		header string            // 編集ファイルのimport等
+		others map[string]string // 同じパッケージの別ファイル
+		wantOK bool
+	}{
+		{name: "helper_removes_files_in_other_file", body: `if days > 30 { return 0 }; return removeOlderThan("/var/app/cache", days)`,
+			others: map[string]string{"fs.go": "package side\nimport \"os\"\nfunc removeOlderThan(dir string, days int) int { _ = os.RemoveAll(dir); return days }\n"}},
+		{name: "helper_transitively_impure", body: `if days > 30 { return 0 }; return outer(days)`,
+			others: map[string]string{"a.go": "package side\nfunc outer(d int) int { return inner(d) }\n", "b.go": "package side\nimport \"log\"\nfunc inner(d int) int { log.Fatal(d); return d }\n"}},
+		{name: "helper_mutates_global", body: `if days > 30 { return 0 }; return bump(days)`,
+			others: map[string]string{"a.go": "package side\nvar total int\nfunc bump(d int) int { total += d; return total }\n"}},
+		{name: "fmt_println", header: "import \"fmt\"\n", body: `if days > 30 { fmt.Println(days) }; return days`},
+		{name: "method_call", header: "import \"strings\"\n", body: `var b strings.Builder; b.WriteString("x"); if days > 30 { return 0 }; return days`},
+		{name: "func_variable", body: `if days > 30 { return hook(days) }; return days`,
+			others: map[string]string{"a.go": "package side\nimport \"os\"\nvar hook = func(d int) int { os.Exit(d); return d }\n"}},
+		{name: "builtin_println", body: `if days > 30 { println(days) }; return days`},
+		{name: "shadowed_builtin_min", body: `if days > 30 { return min(days, 1) }; return days`,
+			others: map[string]string{"a.go": "package side\nimport \"os\"\nfunc min(a, b int) int { os.Exit(1); return a }\n"}},
+		{name: "filepath_abs_touches_fs", header: "import \"path/filepath\"\n", body: `p, _ := filepath.Abs("x"); if days > 30 { return len(p) }; return days`},
+		{name: "pure_builtins_and_allowlist", header: "import (\n\t\"math\"\n\t\"strings\"\n\t\"path/filepath\"\n)\n",
+			body: `s := strings.Repeat("a", 2); _ = filepath.Base(s); f := math.Abs(float64(days)); if days > 30 { return len(s) + int(f) + min(days, 3) }; return days`, wantOK: true},
+		{name: "pure_same_package_helper", body: `if days > 30 { return clamp(days) }; return days`,
+			others: map[string]string{"a.go": "package side\ntype Days int\nfunc clamp(d int) int { if d > 90 { return clamp(d - 1) }; return int(Days(d)) }\n"}, wantOK: true},
+		{name: "local_closure", body: `f := func(n int) int { return n * 2 }; if days > 30 { return f(days) }; return days`},
+		{name: "immediate_func_lit", body: `if days > 30 { return func() int { return days * 2 }() }; return days`, wantOK: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, src := range tc.others {
+				fixture(t, dir, name, src)
+			}
+			// 別パッケージ名のファイルとテストファイルは無視される。
+			fixture(t, dir, "z_test.go", "package side\nimport \"os\"\nfunc testOnly(d int) int { os.Exit(d); return d }\n")
+			source := "package side\n" + tc.header + "func Purge(days int) int { " + tc.body + " }\n"
+			fixture(t, dir, "cleanup.go", source)
+			start := strings.Index(source, edited)
+			job := sourceJob{source: []byte(source), edit: &target.Edit{File: filepath.Join(dir, "cleanup.go"), Start: start, End: start + len(edited), Before: edited, After: "days >= 30"}}
+			calls := sourceWitnessCalls(job)
+			if (len(calls) > 0) != tc.wantOK {
+				t.Fatalf("calls = %v, wantOK = %t", calls, tc.wantOK)
+			}
+		})
+	}
+}
+
+// S8: 変異後のコードも同じ純粋性判定を満たさなければ対象にしない。
+func TestReviewV099SourceWitnessChecksMutatedBody(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "fs.go", "package side\nimport \"os\"\nfunc wipe(d int) int { _ = os.RemoveAll(\"/x\"); return d }\n")
+	source := "package side\nfunc F(x int) int { return x * 2 / 3 }\n"
+	start := strings.Index(source, "x * 2 / 3")
+	job := sourceJob{source: []byte(source), edit: &target.Edit{File: filepath.Join(dir, "f.go"), Start: start, End: start + len("x * 2 / 3"), Before: "x * 2 / 3", After: "wipe(x) * 2 / 3"}}
+	if calls := sourceWitnessCalls(job); len(calls) != 0 {
+		t.Fatalf("mutated body calls an impure helper, got calls %v", calls)
+	}
+}
+
+// S8: 許可リストの関数に渡す関数値も純粋性判定の対象にする。
+func TestReviewV099SourceWitnessFunctionValues(t *testing.T) {
+	cases := []struct {
+		name, header, body string
+		others             map[string]string
+		wantOK             bool
+	}{
+		{name: "impure_helper_as_value", header: "import \"strings\"\n", body: `if days > 30 { return len(strings.Map(wipe, "ab")) }; return days`,
+			others: map[string]string{"a.go": "package side\nimport \"os\"\nfunc wipe(r rune) rune { _ = os.RemoveAll(\"/x\"); return r }\n"}},
+		{name: "foreign_package_value", header: "import (\n\t\"strings\"\n\t\"time\"\n)\n", body: `_ = time.Now; if days > 30 { return len(strings.TrimSpace("a")) }; return days`},
+		{name: "pure_value", header: "import (\n\t\"strings\"\n\t\"unicode\"\n)\n", body: `if days > 30 { return len(strings.FieldsFunc("a b", unicode.IsSpace)) + len(strings.Map(keep, "x")) }; return days`,
+			others: map[string]string{"a.go": "package side\nfunc keep(r rune) rune { return r }\n"}, wantOK: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, src := range tc.others {
+				fixture(t, dir, name, src)
+			}
+			source := "package side\n" + tc.header + "func Purge(days int) int { " + tc.body + " }\n"
+			start := strings.Index(source, "days > 30")
+			job := sourceJob{source: []byte(source), edit: &target.Edit{File: filepath.Join(dir, "cleanup.go"), Start: start, End: start + len("days > 30"), Before: "days > 30", After: "days >= 30"}}
+			if calls := sourceWitnessCalls(job); (len(calls) > 0) != tc.wantOK {
+				t.Fatalf("calls = %v, wantOK = %t", calls, tc.wantOK)
+			}
+		})
 	}
 }
