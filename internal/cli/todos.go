@@ -2,8 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/build"
 	"go/format"
 	"go/parser"
@@ -29,12 +32,72 @@ func validateEmitTodosPath(path string) error {
 	return nil
 }
 
+// todoFuncName returns a stub name that depends only on the finding itself, not
+// on its position in the current report, so repeated runs produce the same name
+// for the same gap.
+func todoFuncName(g campaign.Finding) string {
+	key := g.ID
+	if key == "" {
+		key = fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%s\x00%s", g.Status, g.File, g.Line, g.Column, g.Rule, g.Mutation)
+	}
+	sum := sha256.Sum256([]byte(key))
+	return fmt.Sprintf("TestTMTGap_%s_%s_L%d", hex.EncodeToString(sum[:4]), sanitizeGoIdent(filepath.Base(g.File)), g.Line)
+}
+
+// declaredTopLevelNames collects package-level identifiers declared by the Go
+// files in dir (all packages, including external _test packages), so generated
+// stubs never redeclare an existing name.
+func declaredTopLevelNames(dir string) (funcs, others map[string]bool, err error) {
+	funcs = map[string]bool{}
+	others = map[string]bool{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return funcs, others, nil
+		}
+		return nil, nil, err
+	}
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		pf, parseErr := parser.ParseFile(fset, filepath.Join(dir, entry.Name()), nil, parser.SkipObjectResolution)
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("parse %s to avoid --emit-todos name collisions: %w", filepath.Join(dir, entry.Name()), parseErr)
+		}
+		for _, decl := range pf.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name != nil {
+					funcs[d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch sp := spec.(type) {
+					case *ast.ValueSpec:
+						for _, n := range sp.Names {
+							others[n.Name] = true
+						}
+					case *ast.TypeSpec:
+						others[sp.Name.Name] = true
+					}
+				}
+			}
+		}
+	}
+	return funcs, others, nil
+}
+
 // emitTodosFile writes a Go test skeleton with t.Skip("TODO: ...") stubs for each
-// unsuppressed gap. When there are 0 gaps, it skips creating the file and returns (0, nil).
-// It refuses to overwrite any existing file, directory, or symlink.
-func emitTodosFile(path string, report campaign.Report) (int, error) {
+// unsuppressed gap whose stub is not already declared in the target directory.
+// It returns the number of stubs written and the number of gaps skipped because
+// a function with the same stable name already exists. When nothing is left to
+// write, it skips creating the file. It refuses to overwrite any existing file,
+// directory, or symlink.
+func emitTodosFile(path string, report campaign.Report) (int, int, error) {
 	if !strings.HasSuffix(path, "_test.go") {
-		return 0, fmt.Errorf("--emit-todos path %q must end with _test.go", path)
+		return 0, 0, fmt.Errorf("--emit-todos path %q must end with _test.go", path)
 	}
 	var gaps []campaign.Finding
 	for _, f := range report.Findings {
@@ -43,22 +106,56 @@ func emitTodosFile(path string, report campaign.Report) (int, error) {
 		}
 	}
 	if len(gaps) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	if _, err := os.Lstat(path); err == nil {
-		return 0, fmt.Errorf("refusing to overwrite existing path %q", path)
+		return 0, 0, fmt.Errorf("refusing to overwrite existing path %q", path)
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return 0, fmt.Errorf("inspect --emit-todos path %q: %w", path, err)
+		return 0, 0, fmt.Errorf("inspect --emit-todos path %q: %w", path, err)
 	}
 
 	dir := filepath.Dir(path)
+	existingFuncs, existingOthers, err := declaredTopLevelNames(dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	used := make(map[string]bool, len(existingFuncs)+len(existingOthers))
+	for n := range existingFuncs {
+		used[n] = true
+	}
+	for n := range existingOthers {
+		used[n] = true
+	}
+	type todoStub struct {
+		name string
+		gap  campaign.Finding
+	}
+	var stubs []todoStub
+	skipped := 0
+	for _, g := range gaps {
+		base := todoFuncName(g)
+		if existingFuncs[base] {
+			// A previous --emit-todos run already declared this gap's stub.
+			skipped++
+			continue
+		}
+		name := base
+		for n := 2; used[name]; n++ {
+			name = fmt.Sprintf("%s_%d", base, n)
+		}
+		used[name] = true
+		stubs = append(stubs, todoStub{name: name, gap: g})
+	}
+	if len(stubs) == 0 {
+		return 0, skipped, nil
+	}
 	pkgName := inferTestPackageName(dir)
 
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "package %s\n\n", pkgName)
 	buf.WriteString("import \"testing\"\n\n")
-	for i, g := range gaps {
-		fnName := fmt.Sprintf("TestTMTGap_%03d_%s_L%d", i+1, sanitizeGoIdent(filepath.Base(g.File)), g.Line)
+	for _, stub := range stubs {
+		g, fnName := stub.gap, stub.name
 		loc := reporting.FormatLocation(SanitizeInline(g.File), g.Line, g.Column)
 		fmt.Fprintf(&buf, "// %s at %s\n", strings.ToUpper(strings.ReplaceAll(g.Status, "-", " ")), loc)
 		if g.Expression != "" {
@@ -98,25 +195,25 @@ func emitTodosFile(path string, report campaign.Report) (int, error) {
 
 	formatted, err := format.Source(buf.Bytes())
 	if err != nil {
-		return 0, fmt.Errorf("format generated --emit-todos file %q: %w", path, err)
+		return 0, 0, fmt.Errorf("format generated --emit-todos file %q: %w", path, err)
 	}
 
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return 0, fmt.Errorf("create directory for %q: %w", path, err)
+		return 0, 0, fmt.Errorf("create directory for %q: %w", path, err)
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
-		return 0, fmt.Errorf("create --emit-todos file %q: %w", path, err)
+		return 0, 0, fmt.Errorf("create --emit-todos file %q: %w", path, err)
 	}
 	if _, err := f.Write(formatted); err != nil {
 		f.Close()
 		_ = os.Remove(path)
-		return 0, fmt.Errorf("write --emit-todos file %q: %w", path, err)
+		return 0, 0, fmt.Errorf("write --emit-todos file %q: %w", path, err)
 	}
 	if err := f.Close(); err != nil {
-		return 0, fmt.Errorf("close --emit-todos file %q: %w", path, err)
+		return 0, 0, fmt.Errorf("close --emit-todos file %q: %w", path, err)
 	}
-	return len(gaps), nil
+	return len(stubs), skipped, nil
 }
 
 func inferTestPackageName(dir string) string {

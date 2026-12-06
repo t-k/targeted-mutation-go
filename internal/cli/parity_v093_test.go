@@ -149,7 +149,7 @@ func TestCLIOptionalColumnExplainAndInputGapTestsLabel(t *testing.T) {
 
 	// 3. emitTodosFile: includes [id], source tests comment, and omits :0 when Column == 0.
 	todoPath := filepath.Join(t.TempDir(), "gap_todos_test.go")
-	written, err := emitTodosFile(todoPath, report)
+	written, _, err := emitTodosFile(todoPath, report)
 	if err != nil {
 		t.Fatal(err)
 	}

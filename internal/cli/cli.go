@@ -380,15 +380,20 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		report.Reconcile()
 	}
 	if *emitTodosPath != "" {
-		written, todoErr := emitTodosFile(*emitTodosPath, report)
+		written, alreadyDeclared, todoErr := emitTodosFile(*emitTodosPath, report)
 		if todoErr != nil {
 			fmt.Fprintln(safeErr, todoErr)
 			return 1
 		}
 		if !cfg.Quiet {
-			if written == 0 {
+			switch {
+			case written == 0 && alreadyDeclared == 0:
 				fmt.Fprintf(safeErr, "note: no unsuppressed gaps; skipping --emit-todos %s\n", *emitTodosPath)
-			} else {
+			case written == 0:
+				fmt.Fprintf(safeErr, "note: all %d gap stub(s) already exist in the package; skipping --emit-todos %s\n", alreadyDeclared, *emitTodosPath)
+			case alreadyDeclared > 0:
+				fmt.Fprintf(safeErr, "wrote %d TODO test stub(s) to %s (%d already declared)\n", written, *emitTodosPath, alreadyDeclared)
+			default:
 				fmt.Fprintf(safeErr, "wrote %d TODO test stub(s) to %s\n", written, *emitTodosPath)
 			}
 		}
