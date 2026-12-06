@@ -536,8 +536,16 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	if fc.Format != nil && !setFlags["format"] {
 		*format = *fc.Format
 	}
+	// markdown_summary only applies to markdown output. When the effective
+	// format (CLI flags win over the file) is not markdown, a file-provided
+	// value is dropped silently instead of failing the run; an explicit
+	// --markdown-summary on the command line is still validated by the caller.
 	if fc.MarkdownSummary != nil && !setFlags["markdown-summary"] {
-		*markdownSummary = *fc.MarkdownSummary
+		if *format == "markdown" {
+			*markdownSummary = *fc.MarkdownSummary
+		} else {
+			*markdownSummary = false
+		}
 	}
 	if fc.IgnoreLikelyEquivalent != nil && !setFlags["ignore-likely-equivalent"] {
 		*ignoreLikelyEquiv = *fc.IgnoreLikelyEquivalent
