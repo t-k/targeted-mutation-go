@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/t-k/targeted-mutation-go/internal/target"
 )
@@ -411,5 +412,36 @@ func TestReviewV099WitnessGroupErrorOnlyMarksPendingJobs(t *testing.T) {
 	appendFindingDetail(&f, "source witness verification: boom")
 	if f.Detail != "kept; source witness verification: boom" {
 		t.Fatalf("source witness detail must be appended, got %q", f.Detail)
+	}
+}
+
+// --suggest-assertionsの試行を打ち切ったら、その旨をDetailに残す。
+func TestReviewV099SuggestAssertionsRecordsTruncation(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/suggest\n\ngo 1.26.0\n")
+	fixture(t, dir, "limit.go", "package suggest\n\nfunc Limit(n int) bool {\n\treturn n <= 10\n}\n")
+	var b strings.Builder
+	b.WriteString("package suggest\n\nimport (\n\t\"strconv\"\n\t\"testing\"\n)\n\nfunc TestMany(t *testing.T) {\n\tfor i := range 40 {\n\t\tt.Run(strconv.Itoa(i), func(t *testing.T) { _ = Limit(10) })\n\t}\n}\n")
+	fixture(t, dir, "limit_test.go", b.String())
+	report, err := Run(t.Context(), Config{Dir: dir, Patterns: []string{"./..."}, Jobs: 1, SuggestAssertions: true})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for _, f := range report.Findings {
+		if f.Status == "assertion-gap" {
+			if !strings.Contains(f.Detail, "assertion suggestions incomplete") || len(f.Tests) == 0 {
+				t.Fatalf("expected truncation note and suggested tests, got detail %q tests %v", f.Detail, f.Tests)
+			}
+			return
+		}
+	}
+	t.Fatalf("expected an assertion-gap finding, got %+v", report.Findings)
+}
+
+func TestReviewV099SuggestionBudgetExceedsSingleRun(t *testing.T) {
+	for _, timeout := range []time.Duration{time.Second, 10 * time.Second, 5 * time.Minute} {
+		if got := suggestionBudget(timeout); got <= timeout {
+			t.Fatalf("suggestionBudget(%v) = %v, must exceed one run", timeout, got)
+		}
 	}
 }
