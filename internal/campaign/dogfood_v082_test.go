@@ -25,7 +25,7 @@ func TestDogfoodV082InventoryMismatchRunSpecificHintPICT(t *testing.T) {
 		outputChannel string
 	}
 	var cases []pictCase
-	for _, row := range loadPICTTable(t, "review-v099-infra-token-normalize.tsv", "TokenKind", "TemplateMatch", "ActionMatch", "OutputChannel") {
+	for _, row := range loadPICTTable(t, "token-normalize.tsv", "TokenKind", "TemplateMatch", "ActionMatch", "OutputChannel") {
 		cases = append(cases, pictCase{strings.Join(row, "_"), row[0], row[1], row[2], row[3]})
 	}
 

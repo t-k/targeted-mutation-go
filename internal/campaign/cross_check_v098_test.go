@@ -151,7 +151,7 @@ func TestCrossCheckPICTOutcomeAndReachabilityMatrix(t *testing.T) {
 		wantReached    bool
 	}
 	var rows []pictRow
-	for _, row := range loadPICTTable(t, "review-v099-infra-outcome-reachability.tsv", "OutcomeType", "SignalKilled", "RequireReached", "SubprocessPkg", "Covered") {
+	for _, row := range loadPICTTable(t, "outcome-reachability.tsv", "OutcomeType", "SignalKilled", "RequireReached", "SubprocessPkg", "Covered") {
 		flags := make([]bool, 4)
 		for i, cell := range row[1:] {
 			var err error

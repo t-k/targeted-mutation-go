@@ -21,7 +21,7 @@ func TestDogfoodV083TestEnvPICT(t *testing.T) {
 		overrideProvided string
 	}
 	var rows []row
-	for _, r := range loadPICTTable(t, "review-v099-infra-rapid-env.tsv", "RapidEnvState", "CaseMode", "EnvPath", "OverrideProvided") {
+	for _, r := range loadPICTTable(t, "rapid-env.tsv", "RapidEnvState", "CaseMode", "EnvPath", "OverrideProvided") {
 		rows = append(rows, row{strings.Join(r, "-"), r[0], r[1], r[2], r[3]})
 	}
 
