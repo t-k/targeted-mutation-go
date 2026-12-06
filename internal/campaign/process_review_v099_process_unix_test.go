@@ -3,7 +3,9 @@
 package campaign
 
 import (
+	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -96,5 +98,41 @@ func TestReviewV099ProcessEnumerationAvailableOnUnrestrictedHost(t *testing.T) {
 	}
 	if _, known := processGroupHasNonLeader(syscall.Getpid()); !known {
 		t.Fatal("checkProcessEnumeration returned nil but enumeration is unknown")
+	}
+}
+
+// requireNetworkIsolation skips when --network none cannot be set up here,
+// unless TMT_REQUIRE_NETWORK_ISOLATION=1 (CI) makes that a hard failure.
+func requireNetworkIsolation(t *testing.T) {
+	t.Helper()
+	if err := checkNetworkIsolation(t.Context()); err != nil {
+		if os.Getenv("TMT_REQUIRE_NETWORK_ISOLATION") == "1" {
+			t.Fatalf("TMT_REQUIRE_NETWORK_ISOLATION=1 but network isolation is unavailable: %v", err)
+		}
+		t.Skipf("network isolation unavailable in this environment: %v", err)
+	}
+}
+
+// Review v0.9.9 (process, S12): the child started under --network none must not
+// receive proxy or container-daemon variables even when the caller passes them.
+func TestReviewV099NetworkNoneChildDoesNotReceiveProxyEnv(t *testing.T) {
+	requireNetworkIsolation(t)
+	env := append(cleanEnv(),
+		"HTTPS_PROXY=http://127.0.0.1:7890", "http_proxy=http://127.0.0.1:7890",
+		"ALL_PROXY=socks5://127.0.0.1:7891", "NO_PROXY=internal", "DOCKER_HOST=unix:///tmp/docker.sock",
+		"TMT_REVIEW_MARKER=kept")
+	res := runCommandIsolated(t.Context(), 20*time.Second, time.Second, true, t.TempDir(), env, "sh", "-c", "env")
+	if res.kind != "passed" {
+		t.Fatalf("env under --network none failed: %+v", res)
+	}
+	for _, leaked := range []string{"HTTPS_PROXY=", "http_proxy=", "ALL_PROXY=", "NO_PROXY=", "DOCKER_HOST="} {
+		for _, line := range strings.Split(res.detail, "\n") {
+			if strings.HasPrefix(line, leaked) {
+				t.Errorf("child received %q under --network none", line)
+			}
+		}
+	}
+	if !strings.Contains(res.detail, "TMT_REVIEW_MARKER=kept") {
+		t.Fatalf("unrelated variables must be kept, env output:\n%s", res.detail)
 	}
 }

@@ -32,3 +32,12 @@ func wrapNetworkNone(path string, args []string) (string, []string) {
 	wrapped = append(wrapped, args...)
 	return "unshare", wrapped
 }
+
+// networkNoneExtraEnv forces Go's pure resolver inside the network namespace.
+// Socket-path UNIX sockets are not scoped by the network namespace, so the
+// cgo resolver could still reach systemd-resolved (nss-resolve varlink) and
+// leak lookups; the pure resolver only talks to the nameservers in
+// /etc/resolv.conf, which are unreachable from the isolated namespace.
+func networkNoneExtraEnv(env []string, caseInsensitive bool) []string {
+	return appendGODEBUG(env, "netdns=go", caseInsensitive)
+}

@@ -1,7 +1,9 @@
 package campaign
 
 import (
+	"os"
 	"os/exec"
+	"strings"
 	"testing"
 )
 
@@ -54,5 +56,69 @@ func TestReviewV099TestLogSignalSuffixClassifiesAsFailedNotSignal(t *testing.T) 
 	classifyCommandResult(&res, &exec.ExitError{}, &out, false, false, nil, 1)
 	if res.signalKilled || res.abnormalExit || res.kind != "failed" {
 		t.Fatalf("t.Log ending with signal: killed must be a plain failure, got kind=%s signalKilled=%v abnormal=%v(%s)", res.kind, res.signalKilled, res.abnormalExit, res.abnormalReason)
+	}
+}
+
+// Review v0.9.9 (process, S12/S13): under --network none the test process must
+// not inherit proxy variables (a loopback proxy would relay traffic outside on
+// macOS) nor container/bus daemon endpoints. Driven by the PICT table
+// verification/pict/review-v099-process-network-env.tsv.
+func TestReviewV099NetworkNoneEnvScrubPICT(t *testing.T) {
+	data, err := os.ReadFile("../../verification/pict/review-v099-process-network-env.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scrubbed := map[string]bool{
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true, "FTP_PROXY": true,
+		"DOCKER_HOST": true, "CONTAINER_HOST": true, "DBUS_SESSION_BUS_ADDRESS": true,
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 2 {
+		t.Fatal("empty PICT table")
+	}
+	for i, line := range lines[1:] {
+		cols := strings.Split(line, "\t")
+		if len(cols) != 4 {
+			t.Fatalf("row %d: malformed %q", i, line)
+		}
+		variable, letterCase, network, envCase := cols[0], cols[1], cols[2], cols[3]
+		key := variable
+		switch letterCase {
+		case "lower":
+			key = strings.ToLower(variable)
+		case "mixed":
+			key = strings.ToUpper(variable[:1]) + strings.ToLower(variable[1:])
+		}
+		entry := key + "=value-" + strings.ToLower(variable)
+		base := []string{"KEEP_ME=1", entry}
+		env := isolatedCommandEnv(base, network == "none", envCase == "insensitive")
+		has := false
+		for _, e := range env {
+			if e == entry {
+				has = true
+			}
+		}
+		wantRemoved := network == "none" && scrubbed[variable]
+		if has == wantRemoved {
+			t.Errorf("row %d %v: entry %q present=%v, want removed=%v (env=%v)", i, cols, entry, has, wantRemoved, env)
+		}
+		if !strings.Contains(strings.Join(env, "\n"), "KEEP_ME=1") {
+			t.Errorf("row %d: unrelated variable dropped: %v", i, env)
+		}
+	}
+}
+
+func TestReviewV099AppendGODEBUG(t *testing.T) {
+	got := appendGODEBUG([]string{"A=1", "GODEBUG=x=1"}, "netdns=go", false)
+	if strings.Join(got, " ") != "A=1 GODEBUG=x=1,netdns=go" {
+		t.Fatalf("append to existing GODEBUG: %v", got)
+	}
+	got = appendGODEBUG([]string{"A=1"}, "netdns=go", false)
+	if strings.Join(got, " ") != "A=1 GODEBUG=netdns=go" {
+		t.Fatalf("create GODEBUG: %v", got)
+	}
+	got = appendGODEBUG([]string{"godebug=x=1"}, "netdns=go", true)
+	if strings.Join(got, " ") != "GODEBUG=x=1,netdns=go" {
+		t.Fatalf("case-insensitive GODEBUG: %v", got)
 	}
 }

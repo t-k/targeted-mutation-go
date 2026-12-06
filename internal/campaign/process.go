@@ -200,6 +200,41 @@ func binaryEnv(env goEnvironment, trace, mutation string) []string {
 		"TMT_GO_TRACE="+trace, "TMT_GO_MUTATION="+mutation)
 }
 
+// networkNoneScrubbedEnv lists variables removed from a test process's
+// environment under --network none. On macOS the sandbox shares the host
+// loopback, so an inherited proxy variable pointing at a local proxy would
+// relay traffic outside; container-engine and session-bus endpoints let a test
+// ask a host daemon to reach the network on its behalf. Keys are compared
+// case-insensitively because tools read both HTTP_PROXY and http_proxy.
+var networkNoneScrubbedEnv = map[string]bool{
+	"HTTP_PROXY":               true,
+	"HTTPS_PROXY":              true,
+	"ALL_PROXY":                true,
+	"NO_PROXY":                 true,
+	"FTP_PROXY":                true,
+	"DOCKER_HOST":              true,
+	"CONTAINER_HOST":           true,
+	"DBUS_SESSION_BUS_ADDRESS": true,
+}
+
+// isolatedCommandEnv returns the environment for a test command, scrubbed for
+// --network none when isolateNetwork is set. It does not change cleanEnvFrom,
+// so environment fingerprints computed from cleanEnv are unaffected.
+func isolatedCommandEnv(env []string, isolateNetwork, caseInsensitive bool) []string {
+	if !isolateNetwork {
+		return env
+	}
+	values := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if networkNoneScrubbedEnv[strings.ToUpper(key)] {
+			continue
+		}
+		values = append(values, entry)
+	}
+	return networkNoneExtraEnv(values, caseInsensitive)
+}
+
 func runCommand(ctx context.Context, limit time.Duration, dir string, env []string, path string, args ...string) commandResult {
 	return runCommandGrace(ctx, limit, defaultKillGrace, dir, env, path, args...)
 }
@@ -219,7 +254,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	}
 	cmd := exec.CommandContext(ctx, execPath, execArgs...)
 	cmd.Dir = dir
-	cmd.Env = append(env, "PWD="+dir)
+	cmd.Env = append(isolatedCommandEnv(env, isolateNetwork, runtime.GOOS == "windows"), "PWD="+dir)
 	output := commandOutput{direct: direct}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	var outcome killGraceOutcome
@@ -830,3 +865,23 @@ func (o *commandOutput) recordBinary(line string) {
 }
 
 var _ io.Writer = (*commandOutput)(nil)
+
+// appendGODEBUG appends setting to GODEBUG (later settings take precedence),
+// creating the variable when absent.
+func appendGODEBUG(env []string, setting string, caseInsensitive bool) []string {
+	target := envKeyLookup("GODEBUG", caseInsensitive)
+	out := make([]string, 0, len(env)+1)
+	current := ""
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		if envKeyLookup(key, caseInsensitive) == target {
+			current = value
+			continue
+		}
+		out = append(out, entry)
+	}
+	if current != "" {
+		setting = current + "," + setting
+	}
+	return append(out, "GODEBUG="+setting)
+}

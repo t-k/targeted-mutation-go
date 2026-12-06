@@ -14,3 +14,5 @@ func checkNetworkIsolation(_ context.Context) error {
 func wrapNetworkNone(path string, args []string) (string, []string) {
 	return path, args
 }
+
+func networkNoneExtraEnv(env []string, _ bool) []string { return env }
