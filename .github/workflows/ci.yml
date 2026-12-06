@@ -61,6 +61,9 @@ jobs:
           for model in Checkpoint ProcessCleanup Suggestion SourceWitness Weakened; do
             java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-$model" "verification/tla/$model.tla"
           done
+          for config in ProcessRetry ProcessRetryNoGrace ProcessRetryNoRetry; do
+            java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-$config" -config "verification/tla/$config.cfg" verification/tla/ProcessRetry.tla
+          done
           java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-baseline" -config internal/reporting/formal/BaselineSnapshot.cfg internal/reporting/formal/BaselineSnapshot.tla
       - name: Check generated PICT rows
         run: |
