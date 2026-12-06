@@ -302,8 +302,8 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		// Drop the previous report before running: if this run fails, is
 		// interrupted before reporting, or cannot be cached, explain must not
 		// fall back to an older run's findings.
-		if cacheErr := invalidateLastReportCache(cfg.Dir); cacheErr != nil && !cfg.Quiet {
-			fmt.Fprintf(safeErr, "warning: could not remove the previous report cache: %v\n", SanitizeInline(cacheErr.Error()))
+		if cacheErr := invalidateLastReportCache(cfg.Dir, "analyze did not finish with a report"); cacheErr != nil && !cfg.Quiet {
+			fmt.Fprintf(safeErr, "warning: could not invalidate the previous report cache: %v\n", SanitizeInline(cacheErr.Error()))
 		}
 	}
 	report, err := campaign.Run(ctx, cfg)
@@ -405,7 +405,8 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	}
 	if refreshesReportCache {
 		if cacheErr := writeLastReportCache(cfg.Dir, report); cacheErr != nil {
-			_ = invalidateLastReportCache(cfg.Dir)
+			// The tombstone written before the run is still in place unless
+			// another run replaced it; this run's temp file is already removed.
 			if !cfg.Quiet {
 				fmt.Fprintf(safeErr, "warning: could not update the report cache (explain needs --from for this run): %v\n", SanitizeInline(cacheErr.Error()))
 			}

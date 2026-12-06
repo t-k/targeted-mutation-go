@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -285,9 +286,7 @@ func TestReviewV099StaleReportCacheIsInvalidated(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("expected baseline failure, code=%d err=%q", code, errOut.String())
 		}
-		if p, found := findCachedReportPath(dir); found {
-			t.Fatalf("stale cache %s must be removed after baseline failure", p)
-		}
+		assertExplainHasNoStaleReport(t, dir)
 	})
 	t.Run("cache write fails", func(t *testing.T) {
 		t.Setenv("TMT_CACHE_DIR", t.TempDir())
@@ -306,13 +305,77 @@ func TestReviewV099StaleReportCacheIsInvalidated(t *testing.T) {
 		if code == 1 {
 			t.Fatalf("analyze itself must not fail on cache write errors, err=%q", errOut.String())
 		}
-		if p, found := findCachedReportPath(dir); found {
-			t.Fatalf("stale cache %s must be removed when the new report cannot be cached", p)
-		}
+		assertExplainHasNoStaleReport(t, dir)
 		if !strings.Contains(errOut.String(), "report cache") {
 			t.Fatalf("expected a warning about the report cache, got %q", errOut.String())
 		}
 	})
+}
+
+func assertExplainHasNoStaleReport(t *testing.T, dir string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code := ExecuteWithStdin(context.Background(), []string{"explain", "id-explain-111", "--dir", dir}, nil, &out, &errOut)
+	if code != 1 || strings.Contains(out.String(), "a.go:10:5") {
+		t.Fatalf("explain must not return the stale report, code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
+// A failed run in a subdirectory must not let explain fall back to the parent
+// module's older report.
+func TestReviewV099FailedSubdirRunBlocksParentFallback(t *testing.T) {
+	t.Setenv("TMT_CACHE_DIR", t.TempDir())
+	root := t.TempDir()
+	writeV094File(t, root, "go.mod", "module example.org/sub\n\ngo 1.26.0\n")
+	pkg := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(pkg, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLastReportCache(root, mustUnmarshalReport(t, reviewV099ExplainReport("a.go"))); err != nil {
+		t.Fatal(err)
+	}
+	// Precondition: without a run in pkg, explain falls back to the module root.
+	var out, errOut bytes.Buffer
+	if code := ExecuteWithStdin(context.Background(), []string{"explain", "id-explain-111", "--dir", pkg}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("expected parent fallback, code=%d err=%q", code, errOut.String())
+	}
+	if err := invalidateLastReportCache(pkg, "analyze did not finish with a report"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	code := ExecuteWithStdin(context.Background(), []string{"explain", "id-explain-111", "--dir", pkg}, nil, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "left no report") {
+		t.Fatalf("expected tombstone to stop fallback, code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
+// Invalidation must not follow a symlinked reports directory.
+func TestReviewV099InvalidationRejectsSymlinkedCacheDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX cache directory checks")
+	}
+	cacheRoot := t.TempDir()
+	t.Setenv("TMT_CACHE_DIR", cacheRoot)
+	dir := t.TempDir()
+	outside := t.TempDir()
+	p, err := cachedReportPath(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(outside, filepath.Base(p))
+	if err := os.WriteFile(victim, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(cacheRoot, "reports")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if err := invalidateLastReportCache(dir, "test"); err == nil {
+		t.Fatal("expected invalidation through a symlinked reports dir to fail")
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "keep" {
+		t.Fatalf("file outside the cache was touched: %q %v", b, err)
+	}
 }
 
 // TOML basic strings accept only TOML escapes; integers accept underscores.
@@ -356,7 +419,7 @@ func TestReviewV099TOMLIntegers(t *testing.T) {
 		want int
 	}{
 		{"0", 0}, {"+0", 0}, {"-0", 0}, {"42", 42}, {"+4", 4}, {"-17", -17},
-		{"1_000", 1000}, {"1_2_3", 123}, {"0x1F", 31}, {"0xdead_beef", 0xdeadbeef},
+		{"1_000", 1000}, {"1_2_3", 123}, {"0x1F", 31}, {"0x7f_ff", 0x7fff},
 		{"0o17", 15}, {"0b1010", 10}, {"0x00ff", 255},
 	}
 	for _, tc := range ok {
@@ -568,5 +631,26 @@ func TestReviewV099MarkdownSummaryPICT(t *testing.T) {
 				t.Fatalf("format=%q summary=%v err=%v; want %q %v err=%v", format, summary, err, wantFormat, wantSummary, wantErr)
 			}
 		})
+	}
+}
+
+// Stubs written by older versions (sequence-number names) are recognized by
+// their "// id:" marker, and unparsable ignored files do not abort emission.
+func TestReviewV099EmitTodosRecognizesLegacyStubsAndIgnoresBrokenFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeV094File(t, dir, "price.go", "package price\n")
+	writeV094File(t, dir, "old_todo_test.go", "package price\n\nimport \"testing\"\n\n// INPUT GAP at price.go:12:5\n// id: aaaa11112222\nfunc TestTMTGap_001_price_L12(t *testing.T) {\n\tt.Skip(\"TODO\")\n}\n")
+	writeV094File(t, dir, "_scratch.go", "package price\n\nfunc broken( {\n")
+	path := filepath.Join(dir, "new_todo_test.go")
+	written, skipped, err := emitTodosFile(path, reviewV099GapReport())
+	if err != nil || written != 1 || skipped != 1 {
+		t.Fatalf("written=%d skipped=%d err=%v", written, skipped, err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(content), "aaaa11112222") || !strings.Contains(string(content), "bbbb33334444") {
+		t.Fatalf("expected only the new gap, got:\n%s", content)
 	}
 }

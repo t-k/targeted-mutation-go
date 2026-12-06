@@ -71,6 +71,14 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "read cached report %q: %v (pass --from <FILE> or re-run analyze)\n", cachePath, err)
 			return 1
 		}
+		if tomb, isTomb := parseReportCacheTombstone(data); isTomb {
+			fmt.Fprintf(errOut, "no cached report: the latest analyze run for %s (%s) left no report (%s); re-run analyze or pass --from <FILE>\n",
+				SanitizeInline(tomb.Dir), SanitizeInline(tomb.At), SanitizeInline(tomb.Invalidated))
+			return 1
+		}
+		if stdinLooksPiped(in) {
+			fmt.Fprintln(errOut, "note: stdin is ignored without --from -; explaining the cached report from the last analyze run")
+		}
 	default:
 		data, err = os.ReadFile(*fromPath)
 		if err != nil {
@@ -106,6 +114,20 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// stdinLooksPiped reports whether in is a pipe or regular file, which usually
+// means the caller expected explain to read it (the pre-0.9.9 behavior).
+func stdinLooksPiped(in io.Reader) bool {
+	f, ok := in.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice == 0 && (info.Mode()&os.ModeNamedPipe != 0 || info.Mode().IsRegular())
 }
 
 // readExplainStdin reads a report for --from -. It fails instead of blocking

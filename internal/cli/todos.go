@@ -44,49 +44,67 @@ func todoFuncName(g campaign.Finding) string {
 	return fmt.Sprintf("TestTMTGap_%s_%s_L%d", hex.EncodeToString(sum[:4]), sanitizeGoIdent(filepath.Base(g.File)), g.Line)
 }
 
-// declaredTopLevelNames collects package-level identifiers declared by the Go
-// files in dir (all packages, including external _test packages), so generated
-// stubs never redeclare an existing name.
-func declaredTopLevelNames(dir string) (funcs, others map[string]bool, err error) {
-	funcs = map[string]bool{}
-	others = map[string]bool{}
+// existingDeclarations describes what the Go files next to an --emit-todos
+// output already declare.
+type existingDeclarations struct {
+	funcs   map[string]bool // top-level functions
+	others  map[string]bool // top-level vars, consts, and types
+	todoIDs map[string]bool // finding IDs recorded by earlier --emit-todos stubs ("// id: <ID>")
+}
+
+// scanExistingDeclarations collects package-level identifiers and earlier
+// --emit-todos finding IDs from the Go files in dir. Files the go command
+// ignores (leading "_" or ".") and files that do not parse are skipped: they
+// cannot contribute declarations to a package that builds.
+func scanExistingDeclarations(dir string) (existingDeclarations, error) {
+	decls := existingDeclarations{funcs: map[string]bool{}, others: map[string]bool{}, todoIDs: map[string]bool{}}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return funcs, others, nil
+			return decls, nil
 		}
-		return nil, nil, err
+		return decls, err
 	}
 	fset := token.NewFileSet()
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") {
 			continue
 		}
-		pf, parseErr := parser.ParseFile(fset, filepath.Join(dir, entry.Name()), nil, parser.SkipObjectResolution)
+		pf, parseErr := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.SkipObjectResolution|parser.ParseComments)
 		if parseErr != nil {
-			return nil, nil, fmt.Errorf("parse %s to avoid --emit-todos name collisions: %w", filepath.Join(dir, entry.Name()), parseErr)
+			continue
 		}
 		for _, decl := range pf.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
 				if d.Recv == nil && d.Name != nil {
-					funcs[d.Name.Name] = true
+					decls.funcs[d.Name.Name] = true
 				}
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
 					switch sp := spec.(type) {
 					case *ast.ValueSpec:
 						for _, n := range sp.Names {
-							others[n.Name] = true
+							decls.others[n.Name] = true
 						}
 					case *ast.TypeSpec:
-						others[sp.Name.Name] = true
+						decls.others[sp.Name.Name] = true
+					}
+				}
+			}
+		}
+		if strings.HasSuffix(name, "_test.go") {
+			for _, group := range pf.Comments {
+				for _, c := range group.List {
+					if id, ok := strings.CutPrefix(c.Text, "// id: "); ok && strings.TrimSpace(id) != "" {
+						decls.todoIDs[strings.TrimSpace(id)] = true
 					}
 				}
 			}
 		}
 	}
-	return funcs, others, nil
+	return decls, nil
 }
 
 // emitTodosFile writes a Go test skeleton with t.Skip("TODO: ...") stubs for each
@@ -115,15 +133,15 @@ func emitTodosFile(path string, report campaign.Report) (int, int, error) {
 	}
 
 	dir := filepath.Dir(path)
-	existingFuncs, existingOthers, err := declaredTopLevelNames(dir)
+	existing, err := scanExistingDeclarations(dir)
 	if err != nil {
 		return 0, 0, err
 	}
-	used := make(map[string]bool, len(existingFuncs)+len(existingOthers))
-	for n := range existingFuncs {
+	used := make(map[string]bool, len(existing.funcs)+len(existing.others))
+	for n := range existing.funcs {
 		used[n] = true
 	}
-	for n := range existingOthers {
+	for n := range existing.others {
 		used[n] = true
 	}
 	type todoStub struct {
@@ -134,8 +152,9 @@ func emitTodosFile(path string, report campaign.Report) (int, int, error) {
 	skipped := 0
 	for _, g := range gaps {
 		base := todoFuncName(g)
-		if existingFuncs[base] {
-			// A previous --emit-todos run already declared this gap's stub.
+		if existing.funcs[base] || (g.ID != "" && existing.todoIDs[SanitizeInline(g.ID)]) {
+			// A previous --emit-todos run already declared this gap's stub,
+			// possibly under an older name (the stub records "// id: <ID>").
 			skipped++
 			continue
 		}
