@@ -25,7 +25,6 @@ func Allow(n int) bool {
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 )
