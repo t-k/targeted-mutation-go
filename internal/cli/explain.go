@@ -19,7 +19,7 @@ import (
 func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fromPath := fs.String("from", "", "path to a JSON or JSONL report file (defaults to stdin, then cached last report)")
+	fromPath := fs.String("from", "", "path to a JSON or JSONL report file, or - to read the report from stdin (defaults to the cached last report)")
 	dir := fs.String("dir", ".", "project directory used when loading the cached last report")
 	reordered, reorderErr := reorderAnalyzeArgs(fs, args)
 	if reorderErr != nil {
@@ -48,32 +48,34 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 	var data []byte
 	var err error
 	var cachePath string
-	if *fromPath != "" {
-		data, err = os.ReadFile(*fromPath)
-		if err != nil {
-			fmt.Fprintf(errOut, "read report %q: %v\n", *fromPath, err)
-			return 1
-		}
-	} else {
-		stdinData, hasStdin, stdinErr := readExplainStdin(in)
+	switch *fromPath {
+	case "-":
+		stdinData, stdinErr := readExplainStdin(in)
 		if stdinErr != nil {
 			fmt.Fprintf(errOut, "read stdin: %v\n", stdinErr)
 			return 1
 		}
-		if hasStdin {
-			data = stdinData
-		} else {
-			var found bool
-			cachePath, found = findCachedReportPath(*dir)
-			if !found {
-				fmt.Fprintln(errOut, "no report on stdin and no cached report for this project; pass --from <FILE>, pipe a JSON/JSONL report to stdin, or run analyze first")
-				return 1
-			}
-			data, err = readCachedReport(cachePath)
-			if err != nil {
-				fmt.Fprintf(errOut, "read cached report %q: %v (pass --from <FILE> or re-run analyze)\n", cachePath, err)
-				return 1
-			}
+		data = stdinData
+	case "":
+		// Never read stdin implicitly: explain is often called inside
+		// `while read` loops whose stdin belongs to the loop, or with an
+		// inherited pipe that never closes.
+		var found bool
+		cachePath, found = findCachedReportPath(*dir)
+		if !found {
+			fmt.Fprintln(errOut, "no report on stdin (stdin is read only with --from -) and no cached report for this project; pass --from <FILE>, pipe a JSON/JSONL report with --from -, or run analyze first")
+			return 1
+		}
+		data, err = readCachedReport(cachePath)
+		if err != nil {
+			fmt.Fprintf(errOut, "read cached report %q: %v (pass --from <FILE> or re-run analyze)\n", cachePath, err)
+			return 1
+		}
+	default:
+		data, err = os.ReadFile(*fromPath)
+		if err != nil {
+			fmt.Fprintf(errOut, "read report %q: %v\n", *fromPath, err)
+			return 1
 		}
 	}
 
@@ -106,25 +108,25 @@ func runExplain(args []string, in io.Reader, out, errOut io.Writer) int {
 	return 0
 }
 
-func readExplainStdin(in io.Reader) ([]byte, bool, error) {
+// readExplainStdin reads a report for --from -. It fails instead of blocking
+// on an interactive terminal and rejects empty input.
+func readExplainStdin(in io.Reader) ([]byte, error) {
 	if in == nil {
-		return nil, false, nil
+		return nil, errors.New("--from - requires a report on stdin")
 	}
 	if f, ok := in.(*os.File); ok {
 		if info, statErr := f.Stat(); statErr == nil && info.Mode()&os.ModeCharDevice != 0 {
-			// Character devices include interactive terminals and /dev/null;
-			// do not block waiting for interactive input.
-			return nil, false, nil
+			return nil, errors.New("--from - requires a report piped to stdin, but stdin is a character device (terminal or /dev/null)")
 		}
 	}
 	data, err := io.ReadAll(in)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, false, nil
+		return nil, errors.New("--from - received an empty report on stdin")
 	}
-	return data, true, nil
+	return data, nil
 }
 
 func parseReportFindings(data []byte) ([]campaign.Finding, error) {

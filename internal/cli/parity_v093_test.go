@@ -135,7 +135,7 @@ func TestCLIOptionalColumnExplainAndInputGapTestsLabel(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
-	code := ExecuteWithStdin(context.Background(), []string{"explain", "audit-1"}, bytes.NewReader(rawJSON), &out, &errOut)
+	code := ExecuteWithStdin(context.Background(), []string{"explain", "--from", "-", "audit-1"}, bytes.NewReader(rawJSON), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("explain failed: code=%d stderr=%s", code, errOut.String())
 	}

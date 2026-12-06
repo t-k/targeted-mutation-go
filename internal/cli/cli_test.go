@@ -793,7 +793,7 @@ func TestExplainCommandJSONJSONLAndStdin(t *testing.T) {
 	// 2. file:line:col via stdin pipe.
 	out.Reset()
 	errOut.Reset()
-	code = ExecuteWithStdin(context.Background(), []string{"explain", "calc.go:24:11"}, bytes.NewReader(jsonBytes), &out, &errOut)
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "--from", "-", "calc.go:24:11"}, bytes.NewReader(jsonBytes), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("explain stdin location failed (%d): %s", code, errOut.String())
 	}
@@ -808,7 +808,7 @@ func TestExplainCommandJSONJSONLAndStdin(t *testing.T) {
 	}
 	out.Reset()
 	errOut.Reset()
-	code = ExecuteWithStdin(context.Background(), []string{"explain", "abc2"}, bytes.NewReader(jsonlBuf.Bytes()), &out, &errOut)
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "--from", "-", "abc2"}, bytes.NewReader(jsonlBuf.Bytes()), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("explain jsonl prefix failed (%d): %s", code, errOut.String())
 	}
@@ -1035,7 +1035,7 @@ func TestExplainFileLineAndAmbiguousContext(t *testing.T) {
 	dirtyJSON, _ := json.Marshal(dirtyRep)
 	out.Reset()
 	errOut.Reset()
-	code = ExecuteWithStdin(context.Background(), []string{"explain", "ab"}, bytes.NewReader(dirtyJSON), &out, &errOut)
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "--from", "-", "ab"}, bytes.NewReader(dirtyJSON), &out, &errOut)
 	if code != 1 {
 		t.Fatalf("expected exit 1 on dirty ambiguous prefix, got %d", code)
 	}
