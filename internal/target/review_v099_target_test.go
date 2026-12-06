@@ -263,6 +263,7 @@ func cleanProbeEnv() []string {
 func TestReviewV099VersionSupportsProbes(t *testing.T) {
 	for v, want := range map[string]bool{
 		"1.18": true, "1.18.0": true, "1.22.3": true, "1.26.0": true, "2.0": true,
+		"1.18rc1": true, "1.18beta2": true, "1.17rc1": false,
 		"1.17": false, "1.17.13": false, "1.9": false, "1": false,
 		"": false, "garbage": false, "1.x": false, "go1.22": false,
 	} {
@@ -309,4 +310,16 @@ func Flag(x float64) bool {
 	if seen == 0 {
 		t.Fatal("expected probe sites over package-qualified operands")
 	}
+}
+
+// プローブが新しい識別子（<prefix>True など）を増やさず、同じパッケージのテストの宣言と衝突しない。
+func TestReviewV099ProbeBoolsDoNotCollideWithTestDecls(t *testing.T) {
+	dir := t.TempDir()
+	const goMod = "module example.org/collide\n\ngo 1.22\n"
+	write(t, dir, "go.mod", goMod)
+	write(t, dir, "a.go", "package collide\n\nfunc And(a, b bool) bool { return a && b }\nfunc Not(a bool) bool { return !a }\n")
+	pkgs := discoverFull(t, dir)
+	prefix := pkgs[0].Prefix
+	test := fmt.Sprintf("package collide\n\nconst %sTrue, %sFalse = 1, 2\n", prefix, prefix)
+	instrumentAndVet(t, dir, pkgs[0], map[string]string{"a_test.go": test}, goMod)
 }

@@ -527,8 +527,9 @@ func declarationOwners(tree *ast.File, positions *token.File, data []byte) []Dec
 // versionSupportsProbes は go.mod の go directive（"go" 接頭辞なし）がプローブの runtime（Go 1.18 以上）を許すかを返す。
 // 解釈できない値はプローブを作らない側に倒す。
 func versionSupportsProbes(v string) bool {
-	lang := "go" + v
-	if !version.IsValid(lang) {
+	// go 1.18rc1 のようなプレリリースも言語バージョンとしては 1.18 なので、言語バージョンに丸めて比べる。
+	lang := version.Lang("go" + v)
+	if lang == "" {
 		return false
 	}
 	return version.Compare(lang, "go1.18") >= 0
