@@ -366,7 +366,8 @@ func TestEligible(t *testing.T) {
 		t.Fatalf("--list should not have overwritten cached evaluation report: code=%d out=%q err=%q", code, explainOut.String(), explainErr.String())
 	}
 
-	// 4. A baseline-failed run must NOT overwrite the cached evaluation report.
+	// 4. A baseline-failed run leaves no report; explain must not fall back to
+	// the previous run's (now stale) findings.
 	writeV094File(t, dir, "calc_test.go", `package explaincache
 
 import "testing"
@@ -383,8 +384,8 @@ func TestEligible(t *testing.T) {
 	explainOut.Reset()
 	explainErr.Reset()
 	code = ExecuteWithStdin(context.Background(), []string{"explain", extractedID, "--dir", dir}, nil, &explainOut, &explainErr)
-	if code != 0 || !strings.Contains(explainOut.String(), "id: "+extractedID) {
-		t.Fatalf("baseline-failed run should not have overwritten cached evaluation report: code=%d out=%q err=%q", code, explainOut.String(), explainErr.String())
+	if code != 1 || !strings.Contains(explainErr.String(), "left no report") || strings.Contains(explainOut.String(), "id: "+extractedID) {
+		t.Fatalf("explain after a baseline-failed run must not show the stale report: code=%d out=%q err=%q", code, explainOut.String(), explainErr.String())
 	}
 }
 
