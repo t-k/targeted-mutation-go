@@ -1,0 +1,6 @@
+CallKind	Location	Version	CalleePurity
+same_pkg_func	other_file	original	impure
+same_pkg_func	edited_file	mutated	impure
+foreign_pkg	transitive	original	na
+allowlisted_pkg	edited_file	original	na
+same_pkg_func	transitive	original	pure

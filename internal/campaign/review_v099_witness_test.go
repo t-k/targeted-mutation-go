@@ -479,3 +479,74 @@ func TestReviewV099HalfStepRoundingRequiresNonNegativeInteger(t *testing.T) {
 		})
 	}
 }
+
+// S8のPICT: 呼び出しの種類×置き場所×元/変異×呼び出し先の純粋性。
+func TestReviewV099SourceWitnessPurityPICT(t *testing.T) {
+	data, err := os.ReadFile("../../verification/pict/review-v099-witness-purity.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range strings.Split(strings.TrimSpace(string(data)), "\n")[1:] {
+		fields := strings.Split(strings.TrimSuffix(row, "\r"), "\t")
+		kind, location, version, calleePurity := fields[0], fields[1], fields[2], fields[3]
+		t.Run(strings.Join(fields, "/"), func(t *testing.T) {
+			dir := t.TempDir()
+			snippets := map[string][2]string{ // 文, その文に要るimport
+				"builtin_pure":    {`_ = len("ab")`, ""},
+				"builtin_impure":  {`println(1)`, ""},
+				"allowlisted_pkg": {`_ = strings.ToUpper("a")`, "import \"strings\"\n"},
+				"foreign_pkg":     {`_ = fmt.Sprint(1)`, "import \"fmt\"\n"},
+				"same_pkg_func":   {`_ = leaf(1)`, ""},
+				"method":          {`var b strings.Builder; b.WriteString("x")`, "import \"strings\"\n"},
+				"func_value":      {`_ = hook(1)`, ""},
+			}
+			stmt, imports := snippets[kind][0], snippets[kind][1]
+			switch calleePurity {
+			case "pure":
+				fixture(t, dir, "leaf.go", "package side\nfunc leaf(n int) int { return n + 1 }\n")
+			case "impure":
+				fixture(t, dir, "leaf.go", "package side\nvar sink int\nfunc leaf(n int) int { sink = n; return n }\n")
+			}
+			fixture(t, dir, "hook.go", "package side\nvar hook = func(n int) int { return n }\n")
+			body, after := stmt+"; ", "x / 3 * 2"
+			switch location {
+			case "other_file":
+				fixture(t, dir, "h1.go", "package side\n"+imports+"func helper1(n int) int { "+stmt+"; return n }\n")
+				body = "_ = helper1(x); "
+			case "transitive":
+				fixture(t, dir, "h1.go", "package side\nfunc helper1(n int) int { return helper2(n) }\n")
+				fixture(t, dir, "h2.go", "package side\n"+imports+"func helper2(n int) int { "+stmt+"; return n }\n")
+				body = "_ = helper1(x); "
+			}
+			editedImports := ""
+			if location == "edited_file" {
+				editedImports = imports
+			}
+			if version == "mutated" {
+				body, after = "", "func() int { "+stmt+"; return x / 3 * 2 }()"
+			}
+			source := "package side\n" + editedImports + "func F(x int) int { " + body + "return x * 2 / 3 }\n"
+			start := strings.Index(source, "x * 2 / 3")
+			job := sourceJob{source: []byte(source), edit: &target.Edit{File: filepath.Join(dir, "f.go"), Start: start, End: start + len("x * 2 / 3"), Before: "x * 2 / 3", After: after}}
+			wantOK := kind == "builtin_pure" || kind == "allowlisted_pkg" || kind == "same_pkg_func" && calleePurity == "pure"
+			if calls := sourceWitnessCalls(job); (len(calls) > 0) != wantOK {
+				t.Fatalf("calls = %d, wantOK = %t\n%s\nafter: %s", len(calls), wantOK, source, after)
+			}
+		})
+	}
+}
+
+// 復元できなかったtestdataの項目は、前回テストの失敗詳細に上限付きで載る。
+func TestReviewV099AppendVirtualDirNotes(t *testing.T) {
+	if got := appendVirtualDirNotes("detail", nil); got != "detail" {
+		t.Fatalf("no notes must keep detail, got %q", got)
+	}
+	var notes []string
+	for i := range 10 {
+		notes = append(notes, "entry"+strconv.Itoa(i))
+	}
+	got := appendVirtualDirNotes("detail", notes)
+	if !strings.Contains(got, "not reproduced in the previous-test directory:") || !strings.Contains(got, "entry7") || strings.Contains(got, "entry8") || !strings.Contains(got, "... and 2 more") {
+		t.Fatalf("unexpected notes rendering: %q", got)
+	}
+}
