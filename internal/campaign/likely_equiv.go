@@ -56,7 +56,8 @@ func annotateLikelyEquivalent(packages []target.Package, rel func(string) string
 				continue
 			}
 			fset := token.NewFileSet()
-			tree, err := parser.ParseFile(fset, f.Path, f.Data, parser.SkipObjectResolution)
+			// Object resolution lets detectors confirm operand declarations.
+			tree, err := parser.ParseFile(fset, f.Path, f.Data, 0)
 			if err != nil {
 				continue
 			}
@@ -173,7 +174,9 @@ func detectHalfStepRounding(fset *token.FileSet, file *ast.File, data []byte, f 
 		if !isRoundCeilPair {
 			return false
 		}
-		if isHalfStepExpr(call.Args[0]) {
+		// The equivalence only holds for non-negative integers, so the
+		// operand must provably be one; otherwise the gap stays gating.
+		if isHalfStepExpr(call.Args[0]) && halfStepOperandIsNonNegativeInteger(call.Args[0]) {
 			found = "half-step (* 0.5 or / 2) matches between Round and Ceil for non-negative integers"
 		}
 		return false
@@ -194,6 +197,73 @@ func isHalfStepExpr(expr ast.Expr) bool {
 		return isLiteralFloat(bin.X, "0.5") || isLiteralFloat(bin.Y, "0.5")
 	case token.QUO:
 		return isLiteralFloat(bin.Y, "2") || isLiteralFloat(bin.Y, "2.0")
+	}
+	return false
+}
+
+// halfStepOperandIsNonNegativeInteger reports whether the scaled operand of a
+// half-step expression is a float conversion of a provably non-negative
+// integer (unsigned value, len/cap, or non-negative integer literal).
+func halfStepOperandIsNonNegativeInteger(expr ast.Expr) bool {
+	bin, ok := ast.Unparen(expr).(*ast.BinaryExpr)
+	if !ok {
+		return false
+	}
+	switch bin.Op {
+	case token.MUL:
+		if isLiteralFloat(bin.X, "0.5") {
+			return floatOfNonNegativeInteger(bin.Y)
+		}
+		return floatOfNonNegativeInteger(bin.X)
+	case token.QUO:
+		return floatOfNonNegativeInteger(bin.X)
+	}
+	return false
+}
+
+func floatOfNonNegativeInteger(expr ast.Expr) bool {
+	call, ok := ast.Unparen(expr).(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() {
+		return false
+	}
+	fun, ok := ast.Unparen(call.Fun).(*ast.Ident)
+	if !ok || fun.Obj != nil || fun.Name != "float64" && fun.Name != "float32" {
+		return false
+	}
+	return nonNegativeIntegerExpr(call.Args[0])
+}
+
+func nonNegativeIntegerExpr(expr ast.Expr) bool {
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.BasicLit:
+		return e.Kind == token.INT
+	case *ast.CallExpr:
+		fun, ok := ast.Unparen(e.Fun).(*ast.Ident)
+		if !ok || fun.Obj != nil || len(e.Args) != 1 || e.Ellipsis.IsValid() {
+			return false
+		}
+		return fun.Name == "len" || fun.Name == "cap" || unsignedTypeName(fun.Name)
+	case *ast.Ident:
+		if e.Obj == nil || e.Obj.Kind != ast.Var {
+			return false
+		}
+		var typ ast.Expr
+		switch decl := e.Obj.Decl.(type) {
+		case *ast.Field:
+			typ = decl.Type
+		case *ast.ValueSpec:
+			typ = decl.Type
+		}
+		id, ok := typ.(*ast.Ident)
+		return ok && id.Obj == nil && unsignedTypeName(id.Name)
+	}
+	return false
+}
+
+func unsignedTypeName(name string) bool {
+	switch name {
+	case "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "byte":
+		return true
 	}
 	return false
 }

@@ -3,6 +3,8 @@ package campaign
 import (
 	"context"
 	"errors"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -443,5 +445,37 @@ func TestReviewV099SuggestionBudgetExceedsSingleRun(t *testing.T) {
 		if got := suggestionBudget(timeout); got <= timeout {
 			t.Fatalf("suggestionBudget(%v) = %v, must exceed one run", timeout, got)
 		}
+	}
+}
+
+// Round↔Ceilのhalf-step注釈は、オペランドが非負整数由来と構文から確かめられる場合だけ付ける。
+func TestReviewV099HalfStepRoundingRequiresNonNegativeInteger(t *testing.T) {
+	cases := []struct {
+		name, decl, expr string
+		want             bool
+	}{
+		{"float_param", "price float64", "price * 0.5", false},
+		{"signed_int_conversion", "n int", "float64(n) * 0.5", false},
+		{"signed_int_division", "n int", "float64(n) / 2", false},
+		{"unsigned_param", "n uint", "float64(n) * 0.5", true},
+		{"unsigned_param_division", "n uint32", "float64(n) / 2", true},
+		{"len_call", "s string", "0.5 * float64(len(s))", true},
+		{"unsigned_conversion", "n int", "float64(uint(n)) * 0.5", true},
+		{"local_unsigned_var", "n int", "func() float64 { var u uint8 = 3; return float64(u) * 0.5 }()", false},
+		{"shadowed_float64", "n uint", "float64(n) * 0.5", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "package p\n\nimport \"math\"\n\nfunc F(" + tc.decl + ") float64 {\n\treturn math.Round(" + tc.expr + ")\n}\n"
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "p.go", src, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reason, _ := detectHalfStepRounding(fset, file, []byte(src), Finding{Line: 6, Mutation: "Ceil", Rule: "rounding-mode"})
+			if (reason != "") != tc.want {
+				t.Fatalf("reason = %q, want annotation %t", reason, tc.want)
+			}
+		})
 	}
 }
