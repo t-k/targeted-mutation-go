@@ -56,6 +56,25 @@ type Journal[T any] struct {
 	results   map[string]json.RawMessage
 	recordGen map[string]int
 	failure   error
+	// tornTail is set when restore discarded a malformed final line, the
+	// state a power loss can leave when the file length reached the disk but
+	// the record bytes did not.
+	tornTail bool
+}
+
+// RecoveredTornTail reports whether opening the journal discarded a malformed
+// final record (for example zero bytes followed by a newline after a power
+// loss). Malformed records before the last line are still ErrCorrupt.
+func (j *Journal[T]) RecoveredTornTail() bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.tornTail
+}
+
+// isFinalLine reports whether reader has no bytes left after the line just read.
+func isFinalLine(reader *bufio.Reader) bool {
+	_, err := reader.Peek(1)
+	return errors.Is(err, io.EOF)
 }
 
 // Open checks the file format and campaign fingerprint before restoring results.
@@ -179,6 +198,14 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 		}
 		var r record
 		if err := decode(line, &r); err != nil || r.Gen < 0 {
+			if isFinalLine(reader) {
+				j.gen = maxGen + 1
+				j.tornTail = true
+				if err := j.file.Truncate(j.size); err != nil {
+					return err
+				}
+				return j.file.Sync()
+			}
 			return fmt.Errorf("%w: malformed record on line %d", ErrCorrupt, lineNumber)
 		}
 		switch r.Kind {
@@ -327,6 +354,9 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		}
 		var r record
 		if err := decode(line, &r); err != nil || r.Gen < 0 {
+			if isFinalLine(reader) {
+				break // torn final record; Open discards it the same way
+			}
 			return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed record on line %d", path, ErrCorrupt, lineNumber)
 		}
 		switch r.Kind {

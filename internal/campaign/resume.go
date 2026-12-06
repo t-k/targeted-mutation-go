@@ -42,9 +42,11 @@ func (s *session) openCheckpoint(ctx context.Context) error {
 		if reset && s.cfg.Warn != nil {
 			fmt.Fprintf(s.cfg.Warn, "warning: checkpoint fingerprint mismatch for %s; resetting checkpoint\n", path)
 		}
+		s.warnTornCheckpointTail(path)
 		return err
 	}
 	s.journal, err = checkpoint.OpenWithMetadata[checkpointFinding](path, fingerprint, metadata)
+	s.warnTornCheckpointTail(path)
 	return err
 }
 
@@ -696,6 +698,12 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 // re-evaluated, on every path that stores results.
 func cacheableResult(result jobResult, timedOutKilled bool) bool {
 	return result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled && !timedOutKilled && result.finding.Detail != "killed by timeout"
+}
+
+func (s *session) warnTornCheckpointTail(path string) {
+	if s.journal != nil && s.cfg.Warn != nil && s.journal.RecoveredTornTail() {
+		fmt.Fprintf(s.cfg.Warn, "warning: discarded a malformed final record in checkpoint %s (likely an interrupted write); that candidate will be re-evaluated\n", path)
+	}
 }
 
 func checkpointVerdict(status string) bool {

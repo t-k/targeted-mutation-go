@@ -293,7 +293,10 @@ func TestRejectsInvalidCompleteHistory(t *testing.T) {
 	for _, test := range []struct{ name, contents string }{
 		{"incomplete header", `{"version":1,"fingerprint":"campaign"}`},
 		{"unsupported version", "{\"version\":2,\"fingerprint\":\"campaign\"}\n"},
-		{"invalid JSON", "{\"version\":1,\"fingerprint\":\"campaign\"}\n{broken\n"},
+		// A malformed final line is a recoverable torn write (see
+		// TestReviewV099TornFinalLineWithNewlineIsRecovered); corruption
+		// followed by further records is not.
+		{"invalid JSON", "{\"version\":1,\"fingerprint\":\"campaign\"}\n{broken\n{\"key\":\"b\",\"result\":1}\n"},
 		{"invalid result type", "{\"version\":1,\"fingerprint\":\"campaign\"}\n{\"key\":\"a\",\"result\":\"x\"}\n"},
 		{"conflicting results", "{\"version\":1,\"fingerprint\":\"campaign\"}\n{\"key\":\"a\",\"result\":1}\n{\"key\":\"a\",\"result\":2}\n"},
 	} {
