@@ -248,7 +248,8 @@ func (s *session) precheckPreviousTests(ctx context.Context, report *Report, fil
 			return &precheckedPrevious{failedDetail: "could not load previous test packages: " + err.Error()}, false, nil
 		}
 	}
-	if err := prior.setVirtualDirs(ctx, files); err != nil {
+	virtualNotes, err := prior.setVirtualDirs(ctx, files)
+	if err != nil {
 		return nil, false, err
 	}
 	priorBase := prior
@@ -270,7 +271,7 @@ func (s *session) precheckPreviousTests(ctx context.Context, report *Report, fil
 		if hasProdChanges && isIncompatiblePreviousBaseline(base) {
 			return nil, true, nil
 		}
-		return &precheckedPrevious{failedDetail: summarizePreviousTestFailure(base.kind, base.detail)}, false, nil
+		return &precheckedPrevious{failedDetail: appendVirtualDirNotes(summarizePreviousTestFailure(base.kind, base.detail), virtualNotes)}, false, nil
 	}
 	cleanup = false
 	return &precheckedPrevious{
@@ -623,8 +624,11 @@ func isIncompleteVerdict(status string) bool {
 // Go overlays can expose a package whose directory was deleted, and tests may
 // open files under testdata/ relative to the package directory. Give deleted
 // packages and packages with changed testdata/ a private physical execution
-// directory populated with the base revision's Git-tracked testdata/.
-func (s *session) setVirtualDirs(ctx context.Context, files []target.Replacement) error {
+// directory populated with the base revision's Git-tracked testdata/. For a
+// package whose directory still exists, every other entry of the current
+// package directory is mirrored so sibling fixtures stay visible. The returned
+// notes describe entries that could not be reproduced faithfully.
+func (s *session) setVirtualDirs(ctx context.Context, files []target.Replacement) ([]string, error) {
 	changedTestdata := make(map[string]bool)
 	if s.cfg.Since != "" {
 		if root, _, err := gitBase(ctx, s.cfg.Dir, s.cfg.Since); err == nil {
@@ -635,11 +639,12 @@ func (s *session) setVirtualDirs(ctx context.Context, files []target.Replacement
 			}
 		}
 	}
+	var notes []string
 	for _, pkg := range s.testPackages {
 		missingDir := false
 		if _, err := os.Stat(pkg.Dir); err != nil {
 			if !os.IsNotExist(err) {
-				return err
+				return notes, err
 			}
 			missingDir = true
 		}
@@ -648,19 +653,46 @@ func (s *session) setVirtualDirs(ctx context.Context, files []target.Replacement
 		}
 		dir, err := os.MkdirTemp(s.scratch, "virtual-test-package-")
 		if err != nil {
-			return err
+			return notes, err
+		}
+		if !missingDir {
+			mirrored, err := mirrorPackageDir(pkg.Dir, dir)
+			if err != nil {
+				return notes, err
+			}
+			notes = append(notes, mirrored...)
 		}
 		if s.cfg.Since != "" {
-			if _, err := restorePreviousTestdata(ctx, s.cfg.Dir, s.cfg.Since, pkg.Dir, dir); err != nil {
-				return err
+			_, restoreNotes, err := restorePreviousTestdata(ctx, s.cfg.Dir, s.cfg.Since, pkg.Dir, dir)
+			if err != nil {
+				return notes, err
 			}
+			notes = append(notes, restoreNotes...)
 		}
 		if s.virtualDirs == nil {
 			s.virtualDirs = make(map[string]string)
 		}
 		s.virtualDirs[pkg.Path] = dir
 	}
-	return nil
+	return notes, nil
+}
+
+// appendVirtualDirNotes lists testdata entries that could not be restored, at
+// most eight, so a failing previous baseline explains itself.
+func appendVirtualDirNotes(detail string, notes []string) string {
+	if len(notes) == 0 {
+		return detail
+	}
+	var b strings.Builder
+	b.WriteString(detail)
+	b.WriteString("\nnot reproduced in the previous-test directory:")
+	for _, note := range notes[:min(8, len(notes))] {
+		b.WriteString("\n  " + note)
+	}
+	if len(notes) > 8 {
+		fmt.Fprintf(&b, "\n  ... and %d more", len(notes)-8)
+	}
+	return b.String()
 }
 
 func summarizePreviousTestFailure(kind, detail string) string {
@@ -738,7 +770,7 @@ func summarizePreviousTestFailure(kind, detail string) string {
 		}
 	}
 	if missingFixture {
-		b.WriteString("\nhint: previous tests could not open a required file; Git-tracked files under package testdata/ are restored automatically, while untracked or outside-package fixtures must exist on disk")
+		b.WriteString("\nhint: previous tests could not open a required file; when testdata/ changed, previous tests run in a private package directory where testdata/ holds the base revision's Git-tracked files and every other entry links to the current package directory; files outside the package directory must exist on disk")
 	}
 	return b.String()
 }

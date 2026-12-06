@@ -1,9 +1,11 @@
 package campaign
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -161,30 +163,34 @@ func testdataOwnerDir(root, path string) (string, bool) {
 	return "", false
 }
 
-// restorePreviousTestdata materializes all Git-tracked regular files under
-// pkgDir/testdata from revision into destDir/testdata.
-func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, destDir string) (bool, error) {
+// restorePreviousTestdata materializes pkgDir/testdata from revision into
+// destDir/testdata. Regular files go through the checkout filters (smudge,
+// LFS, eol) like a real checkout. A symlink is recreated only when its target
+// stays inside destDir; entries that cannot be restored faithfully are
+// returned as notes so a later failure can explain itself.
+func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, destDir string) (bool, []string, error) {
 	root, commit, err := gitBase(ctx, repoDir, revision)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	relPkg, err := filepath.Rel(root, pkgDir)
 	if err != nil || !filepath.IsLocal(relPkg) && relPkg != "." {
-		return false, nil
+		return false, nil, nil
 	}
 	relTestdata := "testdata"
 	if relPkg != "." {
 		relTestdata = filepath.ToSlash(filepath.Join(relPkg, "testdata"))
 	}
-	tree, err := git(ctx, root, "ls-tree", "-r", "-z", commit, "--", relTestdata)
+	tree, err := git(ctx, root, "ls-tree", "-r", "-z", "--full-tree", commit, "--", relTestdata)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if len(tree) == 0 {
-		return false, nil
+		return false, nil, nil
 	}
 	prefix := relTestdata + "/"
 	restored := false
+	var notes []string
 	for entry := range strings.SplitSeq(strings.TrimSuffix(string(tree), "\x00"), "\x00") {
 		if entry == "" {
 			continue
@@ -194,7 +200,7 @@ func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, des
 			continue
 		}
 		fields := strings.Fields(meta)
-		if len(fields) < 3 || !regularGitFile(fields[0]) {
+		if len(fields) < 3 {
 			continue
 		}
 		sub, ok := strings.CutPrefix(name, prefix)
@@ -203,24 +209,128 @@ func restorePreviousTestdata(ctx context.Context, repoDir, revision, pkgDir, des
 		}
 		subPath := filepath.FromSlash(sub)
 		if !filepath.IsLocal(subPath) || subPath != filepath.Clean(subPath) {
+			notes = append(notes, fmt.Sprintf("%s: unsafe path, not restored", name))
 			continue
 		}
-		data, err := git(ctx, root, "show", commit+":"+name)
-		if err != nil {
-			return false, err
-		}
 		targetPath := filepath.Join(destDir, "testdata", subPath)
+		mode := fields[0]
+		if !regularGitFile(mode) && mode != "120000" {
+			notes = append(notes, fmt.Sprintf("%s: Git mode %s (submodule or special entry), not restored", name, mode))
+			continue
+		}
 		if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
-			return false, err
+			return false, notes, err
 		}
-		mode := os.FileMode(0600)
-		if fields[0] == "100755" {
-			mode = 0700
+		if mode == "120000" {
+			link, err := git(ctx, root, "cat-file", "blob", fields[2])
+			if err != nil {
+				return false, notes, err
+			}
+			linkTarget := string(link)
+			if !symlinkStaysInside(destDir, targetPath, linkTarget) {
+				notes = append(notes, fmt.Sprintf("%s: symlink to %q leaves the package directory, not restored", name, linkTarget))
+				continue
+			}
+			if err := os.Symlink(filepath.FromSlash(linkTarget), targetPath); err != nil {
+				notes = append(notes, fmt.Sprintf("%s: cannot create symlink: %v", name, err))
+				continue
+			}
+			restored = true
+			continue
 		}
-		if err := os.WriteFile(targetPath, data, mode); err != nil {
-			return false, err
+		data, err := git(ctx, root, "cat-file", "--filters", commit+":"+name)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, notes, ctx.Err()
+			}
+			notes = append(notes, fmt.Sprintf("%s: checkout filter failed, not restored: %v", name, err))
+			continue
+		}
+		if bytes.HasPrefix(data, []byte("version https://git-lfs.github.com/spec/")) {
+			notes = append(notes, fmt.Sprintf("%s: restored as a Git LFS pointer; the LFS object was not available", name))
+		}
+		perm := os.FileMode(0600)
+		if mode == "100755" {
+			perm = 0700
+		}
+		if err := os.WriteFile(targetPath, data, perm); err != nil {
+			return false, notes, err
 		}
 		restored = true
 	}
-	return restored, nil
+	return restored, notes, nil
+}
+
+// symlinkStaysInside reports whether a relative symlink at linkPath pointing
+// to target resolves lexically inside root. Absolute targets are rejected.
+func symlinkStaysInside(root, linkPath, target string) bool {
+	if target == "" || strings.ContainsRune(target, 0) || strings.ContainsRune(target, '\\') || path.IsAbs(target) || filepath.IsAbs(filepath.FromSlash(target)) || filepath.VolumeName(filepath.FromSlash(target)) != "" {
+		return false
+	}
+	resolved := filepath.Join(filepath.Dir(linkPath), filepath.FromSlash(target))
+	rel, err := filepath.Rel(root, resolved)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// mirrorPackageDir recreates every entry of the current package directory
+// except testdata/ inside dest, so tests that read sibling fixtures still find
+// them while testdata/ comes from the base revision. Entries are symlinked;
+// this exposes nothing beyond a normal run, whose cwd is the package directory
+// itself. When symlinks are unavailable (e.g. Windows without the privilege)
+// the entry is copied instead.
+func mirrorPackageDir(src, dest string) ([]string, error) {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return nil, err
+	}
+	var notes []string
+	for _, entry := range entries {
+		if entry.Name() == "testdata" {
+			continue
+		}
+		from, to := filepath.Join(src, entry.Name()), filepath.Join(dest, entry.Name())
+		if err := os.Symlink(from, to); err == nil {
+			continue
+		}
+		skipped, err := copyTree(from, to)
+		if err != nil {
+			return notes, err
+		}
+		notes = append(notes, skipped...)
+	}
+	return notes, nil
+}
+
+func copyTree(from, to string) ([]string, error) {
+	info, err := os.Lstat(from)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case info.Mode().IsRegular():
+		data, err := os.ReadFile(from)
+		if err != nil {
+			return nil, err
+		}
+		return nil, os.WriteFile(to, data, info.Mode().Perm()&0700|0600)
+	case info.IsDir():
+		if err := os.MkdirAll(to, 0700); err != nil {
+			return nil, err
+		}
+		entries, err := os.ReadDir(from)
+		if err != nil {
+			return nil, err
+		}
+		var notes []string
+		for _, entry := range entries {
+			skipped, err := copyTree(filepath.Join(from, entry.Name()), filepath.Join(to, entry.Name()))
+			if err != nil {
+				return notes, err
+			}
+			notes = append(notes, skipped...)
+		}
+		return notes, nil
+	default:
+		return []string{fmt.Sprintf("%s: not a regular file or directory, not mirrored", from)}, nil
+	}
 }
