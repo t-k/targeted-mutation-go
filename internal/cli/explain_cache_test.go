@@ -63,7 +63,7 @@ func TestExplainInputResolutionPICT(t *testing.T) {
 		dirFlag     string
 	}
 	var cases []pictCase
-	for _, row := range loadPICTTable(t, "review-v099-infra-explain-input.tsv", "FromFlag", "StdinSource", "CacheState", "DirFlag") {
+	for _, row := range loadPICTTable(t, "explain-input.tsv", "FromFlag", "StdinSource", "CacheState", "DirFlag") {
 		cases = append(cases, pictCase{row[0], row[1], row[2], row[3]})
 	}
 

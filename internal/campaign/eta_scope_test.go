@@ -81,7 +81,7 @@ func TestFormatEvaluationETA_PICT(t *testing.T) {
 		baselineMS      int
 	}
 	var cases []etaCase
-	for _, row := range loadPICTTable(t, "review-v099-infra-eta.tsv", "quiet", "probe_replays", "source_mutations", "jobs", "baseline_ms") {
+	for _, row := range loadPICTTable(t, "eta.tsv", "quiet", "probe_replays", "source_mutations", "jobs", "baseline_ms") {
 		quiet, err := strconv.ParseBool(row[0])
 		if err != nil {
 			t.Fatal(err)
@@ -265,7 +265,7 @@ func TestValidateExplicitScopeMatches_PICT(t *testing.T) {
 		listMode         bool
 	}
 	var cases []scopeCase
-	for _, row := range loadPICTTable(t, "review-v099-infra-scope.tsv", "lines_target", "include_generated", "since_mode", "list_mode") {
+	for _, row := range loadPICTTable(t, "scope.tsv", "lines_target", "include_generated", "since_mode", "list_mode") {
 		includeGenerated, err := strconv.ParseBool(row[1])
 		if err != nil {
 			t.Fatal(err)
