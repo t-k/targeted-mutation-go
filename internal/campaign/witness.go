@@ -275,8 +275,16 @@ func (s *session) runWitnessVerification(ctx context.Context, report *Report, di
 				if srcPkg.Name == "got" || witnessUsesIdent(qualifiedCall, "got") {
 					gotVar = "tmtGot"
 				}
-				f.Witness.Call = qualifiedCall
-				f.Witness.Code = witnessAssertionCode(f.Witness, param, gotVar, false)
+				candidate := *f.Witness
+				candidate.Call = qualifiedCall
+				candidate.Code = witnessAssertionCode(&candidate, param, gotVar, false)
+				ok, err := s.verifyExternalProbeWitness(ctx, dir, targetPkg, srcPkg, job, param, candidate.Code)
+				if err != nil {
+					return err
+				}
+				if ok {
+					f.Witness.Call, f.Witness.Code = candidate.Call, candidate.Code
+				}
 			}
 		}
 	} else {
@@ -352,4 +360,45 @@ func (s *session) externalWitnessTarget(sourceFile string) (target.Package, bool
 		}
 	}
 	return target.Package{}, false
+}
+
+// verifyExternalProbeWitness builds the package-qualified assertion inside the
+// external test package and checks that it passes on the original and fails on
+// the applied mutant, so the code shown as verified compiles where it is meant
+// to be pasted. A build failure or an unexpected outcome returns false.
+func (s *session) verifyExternalProbeWitness(ctx context.Context, rootDir string, ext, src target.Package, job witnessJob, param, code string) (bool, error) {
+	dir, err := os.MkdirTemp(rootDir, "external-")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(ext.Dir, "tmt_external_"+strings.ToLower(src.Prefix)+"_witness_test.go")
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		return false, nil
+	}
+	test := job.test + "External"
+	source := fmt.Sprintf("package %s\nimport (\n\ttmtWitnessTesting \"testing\"\n\t%s %q\n)\nfunc %s(%s *tmtWitnessTesting.T) {\n%s\n}\n",
+		ext.Name, src.Name, src.Path, test, param, code)
+	overlay, err := makeOverlay(dir, append(slices.Clone(s.replacements), target.Replacement{Path: path, Data: []byte(source)}))
+	if err != nil {
+		return false, err
+	}
+	bin := consumer{pkg: ext.Path, dir: ext.Dir, binary: filepath.Join(dir, "external.test")}
+	if err := s.build(ctx, overlay, &bin, 1); err != nil {
+		return false, ctx.Err()
+	}
+	base := s.runBinary(ctx, &bin, "", "", test)
+	if base.kind != "passed" || !slices.Contains(base.tests, test) {
+		return false, ctx.Err()
+	}
+	trace, err := newTrace(dir, len(s.sites))
+	if err != nil {
+		return false, err
+	}
+	mutated := s.runBinary(ctx, &bin, trace, selector(job.probe.site, job.probe.candidate), test)
+	flags, err := readFlags(trace, job.probe.site.ID)
+	if err != nil {
+		return false, err
+	}
+	return mutated.kind == "failed" && flags&24 == 24 && slices.Contains(mutated.failed, test), ctx.Err()
 }

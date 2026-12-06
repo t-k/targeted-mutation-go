@@ -2,9 +2,11 @@ package campaign
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -288,5 +290,98 @@ func TestReviewV099SourceWitnessFunctionValues(t *testing.T) {
 				t.Fatalf("calls = %v, wantOK = %t", calls, tc.wantOK)
 			}
 		})
+	}
+}
+
+func writeReviewV099ExternalWitnessFixture(t *testing.T, shadow bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/extwitness\n\ngo 1.26.0\n")
+	fixture(t, dir, "internal/ingest/policy.go", "package ingest\n\nfunc WithinBatchLimit(records int) bool {\n\treturn records <= 100\n}\n")
+	fixture(t, dir, "integration/policy_test.go", `package integration
+
+import (
+	"testing"
+
+	ing "example.org/extwitness/internal/ingest"
+)
+
+func TestBatch(t *testing.T) {
+	if !ing.WithinBatchLimit(100) || ing.WithinBatchLimit(120) {
+		t.Fatal("limit mismatch")
+	}
+}
+`)
+	if shadow {
+		// 外部テストパッケージのパッケージ変数がimport名と衝突するので、ingest.X(...)を貼るとコンパイルできない。
+		fixture(t, dir, "integration/fixture_test.go", "package integration\n\nvar ingest = struct{}{}\n")
+	}
+	return dir
+}
+
+// external witnessの整形結果は外部パッケージでビルド・実行して確かめ、確かめられなければ内部版に戻す。
+func TestReviewV099ExternalWitnessIsVerifiedOrReverted(t *testing.T) {
+	for _, shadow := range []bool{true, false} {
+		t.Run("shadow="+strconv.FormatBool(shadow), func(t *testing.T) {
+			dir := writeReviewV099ExternalWitnessFixture(t, shadow)
+			report, err := Run(t.Context(), Config{Dir: dir, Patterns: []string{"./..."}, Jobs: 1, Full: true, VerifyWitnesses: true})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			var probeVerified, sourceVerified int
+			for _, f := range report.Findings {
+				if w := f.Witness; w != nil && w.Verified {
+					probeVerified++
+					if qualified := strings.HasPrefix(w.Call, "ingest."); qualified == shadow {
+						t.Fatalf("probe witness call %q (shadow=%t): code %s", w.Call, shadow, w.Code)
+					}
+				}
+				if w := f.SourceWitness; w != nil && w.Verified {
+					sourceVerified++
+					if qualified := strings.HasPrefix(w.Call, "ingest."); qualified == shadow {
+						t.Fatalf("source witness call %q (shadow=%t): code %s", w.Call, shadow, w.Code)
+					}
+				}
+			}
+			if probeVerified == 0 || sourceVerified == 0 {
+				t.Fatalf("expected verified probe and source witnesses, got %d/%d in %+v", probeVerified, sourceVerified, report.Findings)
+			}
+		})
+	}
+}
+
+// 最初に値が食い違った呼び出しの検証に失敗しても次を試し、エラーなら打ち切り、試行には上限がある。
+func TestReviewV099FirstVerifiedSourceWitness(t *testing.T) {
+	calls := []string{"F(0)", "F(1)", "F(2)", "F(3)", "F(4)", "F(5)", "F(6)"}
+	before := []string{"0", "1", "2", "3", "4", "5", "6"}
+	after := []string{"0", "9", "9", "9", "9", "9", "9"}
+	var tried []string
+	failUntil := func(ok string) func(SourceWitness) (*SourceWitness, error) {
+		return func(w SourceWitness) (*SourceWitness, error) {
+			tried = append(tried, w.Call)
+			if w.Call == ok {
+				w.Verified = true
+				return &w, nil
+			}
+			return nil, nil
+		}
+	}
+	got, err := firstVerifiedSourceWitness(calls, before, after, failUntil("F(2)"))
+	if err != nil || got == nil || got.Call != "F(2)" || !slices.Equal(tried, []string{"F(1)", "F(2)"}) {
+		t.Fatalf("got %+v, %v, tried %v", got, err, tried)
+	}
+	tried = nil
+	got, err = firstVerifiedSourceWitness(calls, before, after, failUntil("F(6)"))
+	if err != nil || got != nil || len(tried) != maxSourceWitnessVerifications {
+		t.Fatalf("attempt budget not enforced: got %+v, %v, tried %v", got, err, tried)
+	}
+	tried = nil
+	boom := errors.New("boom")
+	_, err = firstVerifiedSourceWitness(calls, before, after, func(w SourceWitness) (*SourceWitness, error) {
+		tried = append(tried, w.Call)
+		return nil, boom
+	})
+	if !errors.Is(err, boom) || len(tried) != 1 {
+		t.Fatalf("error must stop the search: %v, tried %v", err, tried)
 	}
 }

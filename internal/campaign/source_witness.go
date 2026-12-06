@@ -89,31 +89,63 @@ func (s *session) sourceWitnessWithCalls(ctx context.Context, job sourceJob, cal
 	if err != nil || after == nil {
 		return nil, err
 	}
+	verified, err := firstVerifiedSourceWitness(calls, before, after, func(witness SourceWitness) (*SourceWitness, error) {
+		return s.verifySourceWitness(ctx, dir, trial, original, mutated, witness)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if verified == nil {
+		return nil, ctx.Err()
+	}
+	if err := s.formatSourceWitnessForTarget(ctx, dir, verified, trial, job.edit.File, original, mutated); err != nil {
+		return nil, err
+	}
+	return verified, nil
+}
+
+// firstVerifiedSourceWitness verifies differing calls in order. A call that
+// differs but fails verification (NaN, nondeterminism, literal spelling) does
+// not end the search; only an error does, or exhausting the attempt budget.
+func firstVerifiedSourceWitness(calls, before, after []string, verify func(SourceWitness) (*SourceWitness, error)) (*SourceWitness, error) {
+	attempts := 0
 	for i, call := range calls {
 		if before[i] == after[i] || !sourceWitnessLiteral(before[i]) || !sourceWitnessLiteral(after[i]) {
 			continue
 		}
-		witness := SourceWitness{Call: call, Original: before[i], Mutated: after[i]}
-		verified, err := s.verifySourceWitness(ctx, dir, trial, original, mutated, witness)
-		if err != nil || verified == nil {
-			return verified, err
+		verified, err := verify(SourceWitness{Call: call, Original: before[i], Mutated: after[i]})
+		if err != nil {
+			return nil, err
 		}
-		s.formatSourceWitnessForTarget(verified, trial, job.edit.File)
-		return verified, nil
+		if verified != nil {
+			return verified, nil
+		}
+		attempts++
+		if attempts >= maxSourceWitnessVerifications {
+			break
+		}
 	}
-	return nil, ctx.Err()
+	return nil, nil
 }
 
-func (s *session) formatSourceWitnessForTarget(witness *SourceWitness, trial sourceWitnessTrial, sourceFile string) {
+// maxSourceWitnessVerifications bounds how many differing calls are verified
+// before giving up, since each verification builds and runs twice.
+const maxSourceWitnessVerifications = 4
+
+// formatSourceWitnessForTarget rewrites a verified witness for the external
+// test package when that is where tests live. The rewritten file is built and
+// run there against the original and the mutant; if it does not pass and fail
+// respectively, the internal (already verified) form is kept.
+func (s *session) formatSourceWitnessForTarget(ctx context.Context, dir string, witness *SourceWitness, trial sourceWitnessTrial, sourceFile string, original, mutated target.Replacement) error {
 	baseName := strings.TrimSuffix(filepath.Base(sourceFile), ".go")
 	witness.SuggestedFile = s.rel(filepath.Join(trial.pkg.Dir, baseName+"_witness_test.go"))
 	fnName, _, hasParen := strings.Cut(witness.Call, "(")
 	if !hasParen || !ast.IsExported(fnName) {
-		return
+		return nil
 	}
 	extPkg, ok := s.externalWitnessTarget(sourceFile)
 	if !ok || extPkg.Path == trial.pkg.Path || trial.pkg.Name == "main" {
-		return
+		return nil
 	}
 	pkgName := extPkg.Name
 	if pkgName == "" {
@@ -144,11 +176,34 @@ func (s *session) formatSourceWitnessForTarget(witness *SourceWitness, trial sou
 	fmt.Fprintf(&body, "package %s\n\nimport (\n%s\n%s)\n\n", pkgName, testingImport, pkgImport)
 	fmt.Fprintf(&body, "func %s(%s *%s) {\n\tif %s := %s; %s != %s {\n\t\t%s.Fatalf(%q, %s)\n\t}\n}\n",
 		trial.test, param, testingType, gotVar, qualifiedCall, gotVar, witness.Original, param, "got %v, want "+strings.ReplaceAll(witness.Original, "%", "%%"), gotVar)
-	if formatted, err := format.Source([]byte(body.String())); err == nil {
-		witness.Call = qualifiedCall
-		witness.Code = string(formatted)
-		witness.SuggestedFile = s.rel(filepath.Join(extPkg.Dir, baseName+"_witness_test.go"))
+	formatted, err := format.Source([]byte(body.String()))
+	if err != nil {
+		return nil
 	}
+	external := trial
+	external.pkg = extPkg
+	external.file = filepath.Join(extPkg.Dir, filepath.Base(trial.file))
+	if _, err := os.Lstat(external.file); !os.IsNotExist(err) {
+		return nil
+	}
+	base, _, err := s.runSourceWitness(ctx, dir, external, original, string(formatted))
+	if err != nil {
+		return err
+	}
+	if !sourceWitnessEvent(base, trial.test, "passed", "pass") {
+		return nil
+	}
+	changed, _, err := s.runSourceWitness(ctx, dir, external, mutated, string(formatted))
+	if err != nil {
+		return err
+	}
+	if !sourceWitnessEvent(changed, trial.test, "failed", "fail") {
+		return nil
+	}
+	witness.Call = qualifiedCall
+	witness.Code = string(formatted)
+	witness.SuggestedFile = s.rel(filepath.Join(extPkg.Dir, baseName+"_witness_test.go"))
+	return nil
 }
 
 func (s *session) collectSourceWitness(ctx context.Context, dir string, trial sourceWitnessTrial, src target.Replacement, collector string, count int) ([]string, error) {
