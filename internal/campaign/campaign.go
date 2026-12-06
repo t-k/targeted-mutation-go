@@ -104,6 +104,9 @@ type jobResult struct {
 type killGraceCounter struct {
 	exited  atomic.Int64
 	expired atomic.Int64
+	// unknown counts cleanups that could not observe the process group (for
+	// example /proc mounted with hidepid) and killed it without waiting.
+	unknown atomic.Int64
 }
 
 type ignoreLocation struct {
@@ -393,6 +396,14 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		cancel()
 		if err != nil {
 			return report, err
+		}
+		if !networkNoneIdentityPreserved() && cfg.Warn != nil {
+			fmt.Fprintln(cfg.Warn, "warning: --network none runs tests as uid 0 inside a user namespace (util-linux 2.38+ is needed to keep your uid/gid); tests that skip or behave differently as root may change verdicts")
+		}
+	}
+	if !cfg.List && cfg.Warn != nil {
+		if err := checkProcessEnumeration(); err != nil {
+			fmt.Fprintf(cfg.Warn, "warning: cannot enumerate child processes (%v); leftover process groups are killed immediately instead of after --kill-grace\n", err)
 		}
 	}
 	defaultPatterns := len(cfg.Patterns) == 0
@@ -1507,6 +1518,7 @@ func (s *session) applyKillGraceStats(report *Report) {
 	}
 	report.KillGraceExited = int(s.killGraceStats.exited.Load())
 	report.KillGraceExpired = int(s.killGraceStats.expired.Load())
+	report.KillGraceUnknown = int(s.killGraceStats.unknown.Load())
 }
 
 func (s *session) recordKillGrace(res commandResult) commandResult {
@@ -1514,7 +1526,10 @@ func (s *session) recordKillGrace(res commandResult) commandResult {
 		if res.graceExited {
 			s.killGraceStats.exited.Add(1)
 		}
-		if res.forcedKill {
+		switch {
+		case res.graceUnknown:
+			s.killGraceStats.unknown.Add(1)
+		case res.forcedKill:
 			s.killGraceStats.expired.Add(1)
 		}
 	}

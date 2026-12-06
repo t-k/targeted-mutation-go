@@ -87,6 +87,7 @@ type Report struct {
 	Unevaluated       int                    `json:"unevaluated,omitempty"`
 	KillGraceExited   int                    `json:"kill_grace_exited"`
 	KillGraceExpired  int                    `json:"kill_grace_expired"`
+	KillGraceUnknown  int                    `json:"kill_grace_unknown,omitempty"`
 	WeakenedCheck     *WeakenedCheckPreview  `json:"weakened_check,omitempty"`
 	WeakenedChecks    *WeakenedChecksSummary `json:"weakened_checks,omitempty"`
 	WitnessFiles      []WitnessFile          `json:"witness_files,omitempty"`

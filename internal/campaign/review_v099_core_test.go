@@ -606,3 +606,15 @@ func TestReviewV099GapStatusSingleSource(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewV099KillGraceUnknownCountedSeparately(t *testing.T) {
+	s := session{killGraceStats: &killGraceCounter{}}
+	s.recordKillGrace(commandResult{forcedKill: true, graceUnknown: true})
+	s.recordKillGrace(commandResult{forcedKill: true})
+	s.recordKillGrace(commandResult{graceExited: true})
+	var r Report
+	s.applyKillGraceStats(&r)
+	if r.KillGraceUnknown != 1 || r.KillGraceExpired != 1 || r.KillGraceExited != 1 {
+		t.Fatalf("unknown=%d expired=%d exited=%d", r.KillGraceUnknown, r.KillGraceExpired, r.KillGraceExited)
+	}
+}
