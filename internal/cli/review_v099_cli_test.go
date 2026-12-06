@@ -490,7 +490,6 @@ func TestReviewV099TextUsesReconciledCounts(t *testing.T) {
 	}
 }
 
-
 // PICT: verification/pict/review-v099-cli-explain.pict (seed: .seed.tsv).
 func TestReviewV099ExplainInputPICT(t *testing.T) {
 	for _, row := range loadPICTTable(t, "review-v099-cli-explain.tsv", "From", "Stdin", "Cache") {
