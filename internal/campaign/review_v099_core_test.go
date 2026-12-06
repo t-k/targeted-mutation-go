@@ -1,6 +1,7 @@
 package campaign
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -271,5 +272,37 @@ func TestReviewV099ReportOnlyInterruptedGenerationIsIncomplete(t *testing.T) {
 				t.Fatalf("incomplete=%d interrupted=%v unevaluated=%d evaluation=%q; want incomplete=%v\nwarn: %s", report.Incomplete, report.Interrupted, report.Unevaluated, report.Evaluation, tc.wantIncomplete, warn.String())
 			}
 		})
+	}
+}
+
+// S3: a revert finding in a file without mutation sites must keep its ID when
+// unrelated lines are inserted above it.
+func TestReviewV099RevertIDStableAcrossLineShift(t *testing.T) {
+	revertID := func(t *testing.T, prefix string) string {
+		dir := t.TempDir()
+		fixture(t, dir, "go.mod", "module example.org/revid\n\ngo 1.26.0\n")
+		base := "package revid\n\n" + prefix + "func f(x int) int { return x }\n\nfunc G() int {\n\treturn f(1)\n}\n"
+		fixture(t, dir, "foo.go", base)
+		fixture(t, dir, "foo_test.go", "package revid\n\nimport \"testing\"\n\nfunc TestG(t *testing.T) { _ = G() }\n")
+		runGitV09(t, dir, "init", "-q")
+		runGitV09(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=t", "add", ".")
+		runGitV09(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "base")
+		fixture(t, dir, "foo.go", strings.Replace(base, "return f(1)", "return f(2)", 1))
+		report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"."}, Since: "HEAD", UndoChanges: true, Jobs: 1, Warn: &bytes.Buffer{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range report.Findings {
+			if f.Rule == "revert" {
+				return f.ID
+			}
+		}
+		t.Fatalf("no revert finding: %+v", report.Findings)
+		return ""
+	}
+	a := revertID(t, "")
+	b := revertID(t, "// added comment line\n\n")
+	if a != b {
+		t.Fatalf("revert finding ID changed after inserting lines above: %s vs %s", a, b)
 	}
 }

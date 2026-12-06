@@ -2391,13 +2391,27 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 			if s.isExcludedFile(rel) {
 				continue
 			}
-			if _, loaded := s.ignored[rel]; !loaded {
+			_, ignoresLoaded := s.ignored[rel]
+			_, anchored := s.anchors[rel]
+			if !ignoresLoaded || !anchored {
+				// Files without mutation sites are absent from pkg.Files, so
+				// neither their ignore comments nor their identity anchors were
+				// loaded. Without anchors the revert ID would fall back to the
+				// raw line number and change whenever lines are inserted above.
 				if data, err := os.ReadFile(entry.Path); err == nil {
 					fset := token.NewFileSet()
-					if syntax, err := parser.ParseFile(fset, entry.Path, data, parser.ParseComments|parser.SkipObjectResolution); err == nil {
+					syntax, parseErr := parser.ParseFile(fset, entry.Path, data, parser.ParseComments|parser.SkipObjectResolution)
+					if parseErr == nil && !ignoresLoaded {
 						if ig := target.ParseIgnoreComments(fset, syntax, data); len(ig) != 0 {
 							s.ignored[rel] = ig
 						}
+					}
+					if !anchored {
+						var owners []target.Declaration
+						if parseErr == nil {
+							owners = target.DeclarationOwners(fset, syntax, data)
+						}
+						s.anchors[rel] = sourceAnchors(data, owners)
 					}
 				}
 			}
