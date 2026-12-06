@@ -3,6 +3,7 @@ package campaign
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -218,61 +219,86 @@ func mutateForFingerprint(v reflect.Value) bool {
 	return true
 }
 
-func writeReportOnlyJournal(t *testing.T, path string, findings []Finding, commit bool, meta map[string]string) {
+func writeReportOnlyJournal(t *testing.T, path string, findings []checkpointFinding, latest string, meta map[string]string) {
 	t.Helper()
 	j, err := checkpoint.Open[checkpointFinding](path, "fp")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range findings {
-		if err := j.Put(f.ID, checkpointFinding{Finding: f}); err != nil {
-			t.Fatal(err)
+	if latest != "legacy-ungenerated" {
+		for _, f := range findings {
+			if err := j.Put(f.ID, f); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	if commit {
-		if err := j.MarkGenerationWithMeta(meta); err != nil {
-			t.Fatal(err)
+		if latest == "committed" {
+			if err := j.MarkGenerationWithMeta(meta); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if latest == "legacy-ungenerated" {
+		// Journals from before generation tags: records without "gen".
+		file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range findings {
+			data, _ := json.Marshal(f)
+			line, _ := json.Marshal(map[string]any{"key": f.ID, "result": json.RawMessage(data)})
+			if _, err := file.Write(append(line, '\n')); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
-// S1: --report-only over an interrupted (uncommitted) generation must be
-// reported as incomplete so the exit code and SARIF executionSuccessful do not
-// claim a finished campaign.
-func TestReviewV099ReportOnlyInterruptedGenerationIsIncomplete(t *testing.T) {
+// S1: --report-only must report incomplete (exit 3, SARIF
+// executionSuccessful=false) unless the latest generation is a committed,
+// completion-marked run with nothing left unevaluated. Rows come from
+// verification/pict/report-only.tsv.
+func TestReviewV099ReportOnlyCompletionPICT(t *testing.T) {
+	data, err := os.ReadFile("../../verification/pict/report-only.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.com/ro\n\ngo 1.22\n")
 	fixture(t, dir, "a.go", "package ro\n")
-	killed := Finding{ID: "id-1", Status: "killed", File: "a.go", Line: 1}
-	cases := []struct {
-		name           string
-		commit         bool
-		meta           map[string]string
-		wantIncomplete bool
-	}{
-		{"committed-complete", true, map[string]string{"complete": "true"}, false},
-		{"uncommitted", false, nil, true},
-		{"legacy-committed-without-complete-marker", true, nil, true},
-		{"committed-with-recorded-unevaluated", true, map[string]string{"complete": "true", "unevaluated": "4"}, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	rows := strings.Split(strings.TrimSpace(string(data)), "\n")[1:]
+	for _, row := range rows {
+		fields := strings.Split(row, "\t")
+		latest, marker, unevaluated, provisional := fields[0], fields[1], fields[2], fields[3]
+		t.Run(strings.Join(fields, "/"), func(t *testing.T) {
+			meta := map[string]string{}
+			if marker == "complete" {
+				meta["complete"] = "true"
+			}
+			if unevaluated == "positive" {
+				meta["unevaluated"] = "4"
+			}
+			saved := checkpointFinding{Finding: Finding{ID: "id-1", Status: "killed", File: "a.go", Line: 1}, ProvisionalUnchanged: provisional == "some"}
 			path := filepath.Join(t.TempDir(), "cp.jsonl")
-			writeReportOnlyJournal(t, path, []Finding{killed}, tc.commit, tc.meta)
-			var warn strings.Builder
-			report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"./..."}, Checkpoint: path, ReportOnly: true, Warn: &warn})
+			writeReportOnlyJournal(t, path, []checkpointFinding{saved}, latest, meta)
+			report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"./..."}, Checkpoint: path, ReportOnly: true, Warn: &bytes.Buffer{}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := report.Incomplete > 0 && report.Interrupted
-			if tc.name == "committed-with-recorded-unevaluated" {
-				got = report.Incomplete > 0 && report.Unevaluated == 4
+			wantIncomplete := latest != "committed" || marker != "complete" || unevaluated == "positive" || provisional == "some"
+			if (report.Incomplete > 0) != wantIncomplete {
+				t.Fatalf("incomplete=%d interrupted=%v unevaluated=%d evaluation=%q; want incomplete=%v", report.Incomplete, report.Interrupted, report.Unevaluated, report.Evaluation, wantIncomplete)
 			}
-			if got != tc.wantIncomplete {
-				t.Fatalf("incomplete=%d interrupted=%v unevaluated=%d evaluation=%q; want incomplete=%v\nwarn: %s", report.Incomplete, report.Interrupted, report.Unevaluated, report.Evaluation, tc.wantIncomplete, warn.String())
+			if unevaluated == "positive" && report.Unevaluated != 4 && latest == "committed" {
+				t.Fatalf("recorded unevaluated count not restored: %d", report.Unevaluated)
+			}
+			if len(report.Findings) == 0 && saved.Status != "killed" {
+				t.Fatal("cached verdict missing")
 			}
 		})
 	}

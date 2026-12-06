@@ -1,0 +1,8 @@
+# --report-only completion decision (review v0.9.9 S1)
+Latest: committed, uncommitted, legacy-ungenerated
+Marker: complete, absent
+Unevaluated: zero, positive
+Provisional: none, some
+
+IF [Latest] = "legacy-ungenerated" THEN [Marker] = "absent";
+IF [Latest] = "uncommitted" THEN [Marker] = "absent";
