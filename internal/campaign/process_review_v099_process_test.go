@@ -203,3 +203,47 @@ func TestReviewV099ForcedShutdownSerializesWithStart(t *testing.T) {
 		t.Fatal("removed process must not be killed")
 	}
 }
+
+// Review v0.9.9 (process, Codex round 2): output that merely looks like a
+// t.Log header ("    worker.go:12: waiting...") and is cut off by an external
+// kill is followed by no further event for that test, unlike a real t.Log
+// line, which is followed by the test's own result. Such a line must still be
+// treated as an external signal report.
+func TestReviewV099SourcePrefixedPartialOutputBeforeKill(t *testing.T) {
+	var out commandOutput
+	_, _ = out.Write([]byte(
+		`{"Action":"run","Package":"example.org/p","Test":"TestA"}` + "\n" +
+			`{"Action":"output","Package":"example.org/p","Test":"TestA","Output":"    worker.go:12: waiting...signal: killed\n"}` + "\n" +
+			`{"Action":"output","Package":"example.org/p","Output":"FAIL\texample.org/p\t1.0s\n"}` + "\n" +
+			`{"Action":"fail","Package":"example.org/p"}` + "\n",
+	))
+	out.finish()
+	if !out.signalKilled {
+		t.Fatal("signal report appended to unterminated source-prefixed output must be detected")
+	}
+	res := commandResult{
+		failed:       out.failed,
+		packages:     out.packages,
+		startedPkgs:  out.startedPkgs,
+		inflight:     out.inflightTests(),
+		exitCode:     1,
+		signalKilled: out.signalKilled && !out.crashed,
+	}
+	classifyCommandResult(&res, &exec.ExitError{}, &out, false, false, nil, 1)
+	if res.kind != "error" || res.abnormalReason != "signal" {
+		t.Fatalf("expected external signal (error/signal), got kind=%s reason=%s", res.kind, res.abnormalReason)
+	}
+
+	// Without a package result yet (stream cut off), flushing at the end of
+	// the command must still resolve the pending report.
+	var cut commandOutput
+	_, _ = cut.Write([]byte(
+		`{"Action":"run","Package":"example.org/p","Test":"TestA"}` + "\n" +
+			`{"Action":"output","Package":"example.org/p","Test":"TestA","Output":"    worker.go:12: waiting...signal: killed\n"}` + "\n",
+	))
+	cut.finish()
+	cut.resolvePendingSignals()
+	if !cut.signalKilled {
+		t.Fatal("pending signal report must be resolved at the end of the output")
+	}
+}
