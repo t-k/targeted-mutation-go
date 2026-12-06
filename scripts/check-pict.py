@@ -17,14 +17,19 @@ def pairs(table):
 
 repository = Path(__file__).resolve().parents[1]
 root = repository / "verification/pict"
+# Line comments are dropped so that a comment naming a table does not count as a reader.
 test_sources = [
-    path.read_text()
+    re.sub(r"^\s*//.*$", "", path.read_text(), flags=re.M)
     for path in repository.glob("**/*_test.go")
     if not ({".git", "docs.local", ".worktree", "testdata"} & set(path.relative_to(repository).parts))
 ]
+# A reader is a call to os.ReadFile, os.Open or loadPICTTable whose arguments, on the
+# same line, contain the table's file name as a string literal (possibly inside
+# filepath.Join).
+READER = r'(?:os\.ReadFile|os\.Open|loadPICTTable)\([^\n;]*?"(?:[^"\n]*/)?{}"'
 for model in sorted(root.glob("*.pict")):
     # A table that no test reads is not exercised, so its pair coverage proves nothing.
-    reference = re.compile(r'["/]' + re.escape(model.stem) + r'\.tsv"')
+    reference = re.compile(READER.format(re.escape(model.stem + ".tsv")))
     if not any(reference.search(source) for source in test_sources):
         raise SystemExit(f"{model.name}: no *_test.go reads {model.stem}.tsv")
     header, *test_rows = rows(model.with_suffix(".tsv").read_text())

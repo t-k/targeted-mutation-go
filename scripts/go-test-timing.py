@@ -19,6 +19,8 @@ import sys
 
 def duration_seconds(text):
     units = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    if text == "0":
+        return 0.0
     parts = re.findall(r"(\d+(?:\.\d+)?)(h|ms|m|s)", text)
     if not parts or "".join(number + unit for number, unit in parts) != text:
         raise SystemExit(f"unsupported duration {text!r}")
@@ -47,7 +49,10 @@ for line in process.stdout:
     package = event.get("Package", "")
     key = (package, event.get("Test", ""))
     action = event.get("Action")
-    if action == "output":
+    if action == "build-output":
+        # Compiler diagnostics: print them as they come so a build failure shows its cause.
+        sys.stdout.write(event.get("Output", ""))
+    elif action == "output":
         buffered.setdefault(key, []).append(event.get("Output", ""))
     elif action in ("pass", "fail", "skip"):
         output = buffered.pop(key, [])
@@ -66,9 +71,11 @@ for (package, test), output in buffered.items():
 rows = sorted(elapsed.items(), key=lambda item: -item[1])
 table = ["| package | result | elapsed | share of timeout |", "| --- | --- | ---: | ---: |"]
 for package, seconds in rows:
-    share = seconds / limit
-    table.append(f"| {package} | {results[package]} | {seconds:.1f}s | {share:.0%} |")
-    if share >= options.warn_ratio:
+    # -timeout=0 disables the limit, so there is no share to report or warn about.
+    share = seconds / limit if limit > 0 else None
+    shown = f"{share:.0%}" if share is not None else "n/a"
+    table.append(f"| {package} | {results[package]} | {seconds:.1f}s | {shown} |")
+    if share is not None and share >= options.warn_ratio:
         print(
             f"::warning title=Slow package::{package} took {seconds:.0f}s, "
             f"{share:.0%} of the {options.timeout} timeout (warning at {options.warn_ratio:.0%})",

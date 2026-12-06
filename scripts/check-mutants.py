@@ -88,21 +88,39 @@ def run(name, file, package, pattern, before, after):
         changed = Path(temporary) / source.name
         changed.write_text(original.replace(before, after, 1))
         overlay.write_text(json.dumps({"Replace": {str(source): str(changed)}}))
-        command = ["go", "test", "-count=1", f"-overlay={overlay}"]
-        if pattern:
-            command.append(f"-run={pattern}")
-        command.append(package)
         result = subprocess.run(
-            command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300,
+            go_test_command(package, pattern, overlay), cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300,
         )
         if result.returncode != 1 or "--- FAIL: Test" not in result.stdout or "[build failed]" in result.stdout:
             raise SystemExit(f"{name}: mutant was not killed by a test\n{result.stdout}")
         print(f"{name}: killed")
 
 
+def go_test_command(package, pattern, overlay=None):
+    command = ["go", "test", "-count=1"]
+    if overlay:
+        command.append(f"-overlay={overlay}")
+    if pattern:
+        command.append(f"-run={pattern}")
+    command.append(package)
+    return command
+
+
+def check_baseline(package, pattern):
+    """A mutant only counts as killed when the same tests pass on the unmodified source."""
+    result = subprocess.run(
+        go_test_command(package, pattern), cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=300,
+    )
+    if result.returncode != 0:
+        raise SystemExit(f"baseline failed for {package} -run={pattern}\n{result.stdout}")
+
+
 selected = sys.argv[1:] or list(mutants)
 unknown = [name for name in selected if name not in mutants]
 if unknown:
     raise SystemExit(f"unknown mutants: {unknown}")
+for package, pattern in dict.fromkeys((mutants[name][1], mutants[name][2]) for name in selected):
+    check_baseline(package, pattern)
 for name in selected:
     run(name, *mutants[name])
