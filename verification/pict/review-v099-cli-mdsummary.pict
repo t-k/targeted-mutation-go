@@ -1,0 +1,4 @@
+CfgFormat: none, markdown, json
+CfgSummary: unset, true, false
+CliFormat: unset, markdown, json, text
+CliSummary: unset, true

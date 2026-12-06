@@ -135,7 +135,7 @@ func TestCLIOptionalColumnExplainAndInputGapTestsLabel(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
-	code := ExecuteWithStdin(context.Background(), []string{"explain", "audit-1"}, bytes.NewReader(rawJSON), &out, &errOut)
+	code := ExecuteWithStdin(context.Background(), []string{"explain", "--from", "-", "audit-1"}, bytes.NewReader(rawJSON), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("explain failed: code=%d stderr=%s", code, errOut.String())
 	}
@@ -149,7 +149,7 @@ func TestCLIOptionalColumnExplainAndInputGapTestsLabel(t *testing.T) {
 
 	// 3. emitTodosFile: includes [id], source tests comment, and omits :0 when Column == 0.
 	todoPath := filepath.Join(t.TempDir(), "gap_todos_test.go")
-	written, err := emitTodosFile(todoPath, report)
+	written, _, err := emitTodosFile(todoPath, report)
 	if err != nil {
 		t.Fatal(err)
 	}

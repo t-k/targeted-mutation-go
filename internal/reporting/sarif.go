@@ -41,7 +41,7 @@ var sarifOutcomes = map[string]sarifOutcome{
 	"killed":             {"The tests detected the mutation", "pass", "none"},
 	"non-viable":         {"The mutation could not be compiled", "notApplicable", "none"},
 	"unreached":          {"The tests did not reach the site", "notApplicable", "none"},
-	"untested":           {"No tests executed for this target package", "notApplicable", "note"},
+	"untested":           {"No tests executed for this target package", "fail", "note"},
 	"unstable":           {"The replay produced inconsistent evidence", "fail", "error"},
 	"timeout":            {"The mutation evaluation timed out", "fail", "error"},
 	"build-error":        {"The build could not complete the mutation evaluation", "fail", "error"},

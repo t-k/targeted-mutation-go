@@ -182,12 +182,8 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	if setFlags["kill-grace"] {
 		cfg.KillGraceExplicit = true
 	}
-	if *format != "text" && *format != "json" && *format != "jsonl" && *format != "sarif" && *format != "markdown" {
-		fmt.Fprintf(safeErr, "invalid report format %q\n", *format)
-		return 1
-	}
-	if *markdownSummary && *format != "markdown" {
-		fmt.Fprintln(safeErr, "--markdown-summary requires --format markdown")
+	if err := validateReportFormat(*format, *markdownSummary); err != nil {
+		fmt.Fprintln(safeErr, err)
 		return 1
 	}
 	if cfg.Jobs < 1 || (cfg.TimeoutExplicit && cfg.Timeout <= 0) || cfg.BuildTimeout <= 0 || (cfg.BaselineTimeoutExplicit && cfg.BaselineTimeout <= 0) {
@@ -301,6 +297,15 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, filepath.Dir(cachePath))
 		}
 	}
+	refreshesReportCache := !cfg.List && !cfg.ReportOnly
+	if refreshesReportCache {
+		// Drop the previous report before running: if this run fails, is
+		// interrupted before reporting, or cannot be cached, explain must not
+		// fall back to an older run's findings.
+		if cacheErr := invalidateLastReportCache(cfg.Dir, "analyze did not finish with a report"); cacheErr != nil && !cfg.Quiet {
+			fmt.Fprintf(safeErr, "warning: could not invalidate the previous report cache: %v\n", SanitizeInline(cacheErr.Error()))
+		}
+	}
 	report, err := campaign.Run(ctx, cfg)
 	if err != nil {
 		fmt.Fprintln(safeErr, err)
@@ -380,21 +385,32 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		report.Reconcile()
 	}
 	if *emitTodosPath != "" {
-		written, todoErr := emitTodosFile(*emitTodosPath, report)
+		written, alreadyDeclared, todoErr := emitTodosFile(*emitTodosPath, report)
 		if todoErr != nil {
 			fmt.Fprintln(safeErr, todoErr)
 			return 1
 		}
 		if !cfg.Quiet {
-			if written == 0 {
+			switch {
+			case written == 0 && alreadyDeclared == 0:
 				fmt.Fprintf(safeErr, "note: no unsuppressed gaps; skipping --emit-todos %s\n", *emitTodosPath)
-			} else {
+			case written == 0:
+				fmt.Fprintf(safeErr, "note: all %d gap stub(s) already exist in the package; skipping --emit-todos %s\n", alreadyDeclared, *emitTodosPath)
+			case alreadyDeclared > 0:
+				fmt.Fprintf(safeErr, "wrote %d TODO test stub(s) to %s (%d already declared)\n", written, *emitTodosPath, alreadyDeclared)
+			default:
 				fmt.Fprintf(safeErr, "wrote %d TODO test stub(s) to %s\n", written, *emitTodosPath)
 			}
 		}
 	}
-	if !cfg.List && !cfg.ReportOnly {
-		_ = writeLastReportCache(cfg.Dir, report)
+	if refreshesReportCache {
+		if cacheErr := writeLastReportCache(cfg.Dir, report); cacheErr != nil {
+			// The tombstone written before the run is still in place unless
+			// another run replaced it; this run's temp file is already removed.
+			if !cfg.Quiet {
+				fmt.Fprintf(safeErr, "warning: could not update the report cache (explain needs --from for this run): %v\n", SanitizeInline(cacheErr.Error()))
+			}
+		}
 	}
 	switch *format {
 	case "json", "jsonl":
@@ -415,6 +431,20 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		return 1
 	}
 	return exitCodeForReport(report, isBaselineCmd, *ignoreLikelyEquiv)
+}
+
+// validateReportFormat checks the effective --format and --markdown-summary
+// after .tmt.toml values have been merged.
+func validateReportFormat(format string, markdownSummary bool) error {
+	switch format {
+	case "text", "json", "jsonl", "sarif", "markdown":
+	default:
+		return fmt.Errorf("invalid report format %q", format)
+	}
+	if markdownSummary && format != "markdown" {
+		return errors.New("--markdown-summary requires --format markdown")
+	}
+	return nil
 }
 
 func exitCodeForReport(report campaign.Report, isBaselineCmd, ignoreLikelyEquiv bool) int {
@@ -817,18 +847,9 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 	if report.TimedOut > 0 {
 		fmt.Fprintf(&text, " (%d timed out)", report.TimedOut)
 	}
-	weakenedCount := 0
-	likelyEquiv := 0
-	for _, f := range report.Findings {
-		if reporting.IsGap(f.Status) {
-			if f.Status == "weakened-test" {
-				weakenedCount++
-			}
-			if f.LikelyEquivalent != nil {
-				likelyEquiv++
-			}
-		}
-	}
+	// Use the counts aggregated by Report.Reconcile so text output and JSON agree.
+	weakenedCount := report.WeakenedTests
+	likelyEquiv := report.LikelyEquivalent
 	fmt.Fprintf(&text, ", %d survived", report.Survived)
 	var survivedNotes []string
 	if weakenedCount > 0 {

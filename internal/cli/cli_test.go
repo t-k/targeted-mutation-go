@@ -793,7 +793,7 @@ func TestExplainCommandJSONJSONLAndStdin(t *testing.T) {
 	// 2. file:line:col via stdin pipe.
 	out.Reset()
 	errOut.Reset()
-	code = ExecuteWithStdin(context.Background(), []string{"explain", "calc.go:24:11"}, bytes.NewReader(jsonBytes), &out, &errOut)
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "--from", "-", "calc.go:24:11"}, bytes.NewReader(jsonBytes), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("explain stdin location failed (%d): %s", code, errOut.String())
 	}
@@ -808,7 +808,7 @@ func TestExplainCommandJSONJSONLAndStdin(t *testing.T) {
 	}
 	out.Reset()
 	errOut.Reset()
-	code = ExecuteWithStdin(context.Background(), []string{"explain", "abc2"}, bytes.NewReader(jsonlBuf.Bytes()), &out, &errOut)
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "--from", "-", "abc2"}, bytes.NewReader(jsonlBuf.Bytes()), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("explain jsonl prefix failed (%d): %s", code, errOut.String())
 	}
@@ -841,7 +841,7 @@ func TestEmitTodosSafetyAndGeneration(t *testing.T) {
 
 	// 1. Zero gaps -> must NOT create file.
 	zeroPath := filepath.Join(dir, "zero_todos_test.go")
-	n, err := emitTodosFile(zeroPath, campaign.Report{Findings: []campaign.Finding{{Status: "killed"}}})
+	n, _, err := emitTodosFile(zeroPath, campaign.Report{Findings: []campaign.Finding{{Status: "killed"}}})
 	if err != nil || n != 0 {
 		t.Fatalf("expected (0, nil) for zero gaps, got (%d, %v)", n, err)
 	}
@@ -856,7 +856,7 @@ func TestEmitTodosSafetyAndGeneration(t *testing.T) {
 			{ID: "g1", Status: "input-gap", File: "calc.go", Line: 10, Column: 5, Rule: "boundary", Expression: "x >= 10", Mutation: "x >= 9"},
 		},
 	}
-	n, err = emitTodosFile(outPath, rep)
+	n, _, err = emitTodosFile(outPath, rep)
 	if err != nil || n != 1 {
 		t.Fatalf("expected (1, nil), got (%d, %v)", n, err)
 	}
@@ -869,7 +869,7 @@ func TestEmitTodosSafetyAndGeneration(t *testing.T) {
 	}
 
 	// 3. Refuses to overwrite existing file.
-	if _, err := emitTodosFile(outPath, rep); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+	if _, _, err := emitTodosFile(outPath, rep); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
 		t.Fatalf("expected overwrite refusal for existing file, got %v", err)
 	}
 
@@ -878,20 +878,20 @@ func TestEmitTodosSafetyAndGeneration(t *testing.T) {
 	if err := os.Symlink(filepath.Join(dir, "nonexistent_target.go"), linkPath); err != nil {
 		t.Skipf("symlink not supported: %v", err)
 	}
-	if _, err := emitTodosFile(linkPath, rep); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+	if _, _, err := emitTodosFile(linkPath, rep); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
 		t.Fatalf("expected overwrite refusal for dangling symlink, got %v", err)
 	}
 
 	// 5. Refuses non-_test.go filename so generated stubs cannot pollute production builds.
 	nonTestPath := filepath.Join(dir, "todo.go")
-	if _, err := emitTodosFile(nonTestPath, rep); err == nil || !strings.Contains(err.Error(), "must end with _test.go") {
+	if _, _, err := emitTodosFile(nonTestPath, rep); err == nil || !strings.Contains(err.Error(), "must end with _test.go") {
 		t.Fatalf("expected _test.go filename enforcement, got %v", err)
 	}
 
 	// 6. Reserved Go keyword directory name (e.g. range/) falls back to valid package name.
 	kwDir := filepath.Join(dir, "range")
 	kwPath := filepath.Join(kwDir, "todos_test.go")
-	if n, err := emitTodosFile(kwPath, rep); err != nil || n != 1 {
+	if n, _, err := emitTodosFile(kwPath, rep); err != nil || n != 1 {
 		t.Fatalf("expected valid generation in keyword dir, got (%d, %v)", n, err)
 	}
 	kwContent, err := os.ReadFile(kwPath)
@@ -914,7 +914,7 @@ func TestEmitTodosSafetyAndGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	bcPath := filepath.Join(bcDir, "todos_test.go")
-	if n, err := emitTodosFile(bcPath, rep); err != nil || n != 1 {
+	if n, _, err := emitTodosFile(bcPath, rep); err != nil || n != 1 {
 		t.Fatalf("expected valid generation skipping build-ignored file, got (%d, %v)", n, err)
 	}
 	bcContent, err := os.ReadFile(bcPath)
@@ -959,6 +959,7 @@ func TestTextOutputFindingIDAndLikelyEquivalentTally(t *testing.T) {
 			},
 		},
 	}
+	rep.Reconcile()
 	var buf bytes.Buffer
 	if err := writeText(&buf, rep, false); err != nil {
 		t.Fatal(err)
@@ -1035,7 +1036,7 @@ func TestExplainFileLineAndAmbiguousContext(t *testing.T) {
 	dirtyJSON, _ := json.Marshal(dirtyRep)
 	out.Reset()
 	errOut.Reset()
-	code = ExecuteWithStdin(context.Background(), []string{"explain", "ab"}, bytes.NewReader(dirtyJSON), &out, &errOut)
+	code = ExecuteWithStdin(context.Background(), []string{"explain", "--from", "-", "ab"}, bytes.NewReader(dirtyJSON), &out, &errOut)
 	if code != 1 {
 		t.Fatalf("expected exit 1 on dirty ambiguous prefix, got %d", code)
 	}

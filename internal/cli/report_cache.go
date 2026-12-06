@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/t-k/targeted-mutation-go/internal/campaign"
 )
@@ -101,6 +102,12 @@ func ensureSafeReportsDir(reportsDir string) error {
 }
 
 func writeLastReportCache(dir string, report campaign.Report) error {
+	return writeReportCacheEntry(dir, report)
+}
+
+// writeReportCacheEntry atomically publishes payload as the cache entry for
+// dir after verifying that the cache directories are private to this user.
+func writeReportCacheEntry(dir string, payload any) error {
 	finalPath, err := cachedReportPath(dir)
 	if err != nil {
 		return err
@@ -123,7 +130,7 @@ func writeLastReportCache(dir string, report campaign.Report) error {
 	lw := &limitedWriter{w: tmp, remaining: reportCacheMaxBytes}
 	enc := json.NewEncoder(lw)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(report); err != nil {
+	if err := enc.Encode(payload); err != nil {
 		_ = tmp.Close()
 		if errors.Is(err, errCacheSizeLimitExceeded) {
 			return fmt.Errorf("report exceeds %d-byte cache limit", reportCacheMaxBytes)
@@ -137,6 +144,76 @@ func writeLastReportCache(dir string, report campaign.Report) error {
 		return err
 	}
 	cleanup = false
+	return nil
+}
+
+// reportCacheTombstone marks the cache entry of a directory whose latest
+// analyze run did not leave a cacheable report. Keeping an entry at the exact
+// key (instead of deleting it) also stops explain from falling back to a
+// parent directory's older report.
+type reportCacheTombstone struct {
+	Invalidated string `json:"tmt_cache_invalidated"`
+	At          string `json:"at"`
+	Dir         string `json:"dir"`
+}
+
+// parseReportCacheTombstone reports whether data is a cache tombstone.
+func parseReportCacheTombstone(data []byte) (reportCacheTombstone, bool) {
+	var t reportCacheTombstone
+	if err := json.Unmarshal(data, &t); err != nil || t.Invalidated == "" {
+		return reportCacheTombstone{}, false
+	}
+	return t, true
+}
+
+// invalidateLastReportCache replaces the cached report for dir with a
+// tombstone so explain never serves a report older than the latest analyze
+// run, and never falls back to a parent directory's report instead.
+func invalidateLastReportCache(dir, reason string) error {
+	canon, err := canonicalProjectDir(dir)
+	if err != nil {
+		return err
+	}
+	writeErr := writeReportCacheEntry(dir, reportCacheTombstone{
+		Invalidated: reason,
+		At:          time.Now().UTC().Format(time.RFC3339),
+		Dir:         canon,
+	})
+	if writeErr == nil {
+		return nil
+	}
+	// Could not write the tombstone: at least remove the stale report.
+	if rmErr := removeCachedReport(dir); rmErr != nil {
+		return errors.Join(writeErr, rmErr)
+	}
+	return nil
+}
+
+// removeCachedReport deletes the cache entry for dir through a verified,
+// non-symlinked reports directory so it can never delete files elsewhere.
+func removeCachedReport(dir string) error {
+	finalPath, err := cachedReportPath(dir)
+	if err != nil {
+		return err
+	}
+	reportsDir := filepath.Dir(finalPath)
+	if _, err := os.Lstat(reportsDir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := verifyCacheDirSecurity(filepath.Dir(reportsDir)); err != nil {
+		return err
+	}
+	if err := verifyCacheDirSecurity(reportsDir); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(reportsDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(filepath.Base(finalPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 
@@ -233,6 +310,16 @@ func findCachedReportPath(dir string) (string, bool) {
 		if _, statErr := os.Lstat(path); statErr == nil {
 			return path, true
 		}
+	}
+	return findParentCachedReportPath(canon)
+}
+
+// findParentCachedReportPath looks for an eligible enclosing project's cache
+// entry, never crossing repository or workspace boundaries.
+func findParentCachedReportPath(dir string) (string, bool) {
+	canon, err := canonicalProjectDir(dir)
+	if err != nil {
+		return "", false
 	}
 	startGit, startGoWork, startGoMod := hasProjectRootMarker(canon)
 	// Never cross out of an independent repository or workspace root.

@@ -679,6 +679,7 @@ func TestWriteMarkdownStatesAndCountParity(t *testing.T) {
 			{ID: "id-3", Status: "killed", File: "b.go", Line: 30, Column: 2, Rule: "boundary"},
 		},
 	}
+	rep.Reconcile()
 	var buf bytes.Buffer
 	if err := WriteMarkdown(&buf, rep); err != nil {
 		t.Fatal(err)
@@ -797,6 +798,7 @@ func TestWriteMarkdownSummaryMode(t *testing.T) {
 				LikelyEquivalent: &campaign.LikelyEquivalent{Reason: "half-step matches", IgnoreHint: "// tmt:ignore[rounding-mode@8:Ceil] half-step matches"}},
 		},
 	}
+	rep.Reconcile()
 	var buf bytes.Buffer
 	if err := WriteMarkdownWithOptions(&buf, rep, MarkdownOptions{Summary: true}); err != nil {
 		t.Fatal(err)
@@ -940,7 +942,7 @@ func TestFormatWeakenedChecksAndMarkdownSummary(t *testing.T) {
 
 	// Exact Markdown summary line with 2 weakened-test findings and WeakenedChecks tail.
 	var weakBuf bytes.Buffer
-	if err := WriteMarkdown(&weakBuf, campaign.Report{
+	weakRep := campaign.Report{
 		Schema:     1,
 		Sites:      1,
 		Killed:     2,
@@ -954,7 +956,9 @@ func TestFormatWeakenedChecksAndMarkdownSummary(t *testing.T) {
 			{ID: "w1", Status: "weakened-test", Evidence: "previous-tests", File: "a.go", Line: 2, Column: 5, Rule: "boundary", Expression: "a >= 1", Mutation: "a > 1"},
 			{ID: "w2", Status: "weakened-test", Evidence: "previous-tests", File: "a.go", Line: 5, Column: 5, Rule: "boundary", Expression: "b >= 2", Mutation: "b > 2"},
 		},
-	}); err != nil {
+	}
+	weakRep.Reconcile()
+	if err := WriteMarkdown(&weakBuf, weakRep); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(weakBuf.String(), "**Summary:** 2 gaps (0 suppressed, 2 weakened-test), 2 killed, 0 unreached, 1 sites, 1 incomplete; weakened-test checks: 4 evaluated (2 weakened, 1 incomplete)\n\n") {
@@ -963,14 +967,16 @@ func TestFormatWeakenedChecksAndMarkdownSummary(t *testing.T) {
 
 	// Boundary weakenedCount == 1 kills weakenedCount > 0 -> weakenedCount > 1.
 	var oneWeakBuf bytes.Buffer
-	if err := WriteMarkdown(&oneWeakBuf, campaign.Report{
+	oneWeakRep := campaign.Report{
 		Schema: 1,
 		Sites:  1,
 		Killed: 1,
 		Findings: []campaign.Finding{
 			{ID: "w1", Status: "weakened-test", Evidence: "previous-tests", File: "a.go", Line: 2, Column: 5, Rule: "boundary", Expression: "a >= 1", Mutation: "a > 1"},
 		},
-	}); err != nil {
+	}
+	oneWeakRep.Reconcile()
+	if err := WriteMarkdown(&oneWeakBuf, oneWeakRep); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(oneWeakBuf.String(), "**Summary:** 1 gaps (0 suppressed, 1 weakened-test), 1 killed, 0 unreached, 1 sites, 0 incomplete\n\n") {

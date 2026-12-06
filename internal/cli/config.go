@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/t-k/targeted-mutation-go/internal/campaign"
 )
@@ -536,8 +537,16 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	if fc.Format != nil && !setFlags["format"] {
 		*format = *fc.Format
 	}
+	// markdown_summary only applies to markdown output. When the effective
+	// format (CLI flags win over the file) is not markdown, a file-provided
+	// value is dropped silently instead of failing the run; an explicit
+	// --markdown-summary on the command line is still validated by the caller.
 	if fc.MarkdownSummary != nil && !setFlags["markdown-summary"] {
-		*markdownSummary = *fc.MarkdownSummary
+		if *format == "markdown" {
+			*markdownSummary = *fc.MarkdownSummary
+		} else {
+			*markdownSummary = false
+		}
 	}
 	if fc.IgnoreLikelyEquivalent != nil && !setFlags["ignore-likely-equivalent"] {
 		*ignoreLikelyEquiv = *fc.IgnoreLikelyEquivalent
@@ -633,16 +642,111 @@ func parseTOMLString(val string) (string, error) {
 		if strings.ContainsRune(inner, '\'') {
 			return "", fmt.Errorf("invalid literal string %s", val)
 		}
+		if err := checkTOMLStringChars(inner); err != nil {
+			return "", fmt.Errorf("invalid literal string %q: %w", val, err)
+		}
 		return inner, nil
 	}
 	if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
-		s, err := strconv.Unquote(val)
+		s, err := decodeTOMLBasicString(val[1 : len(val)-1])
 		if err != nil {
-			return "", fmt.Errorf("invalid string %s: %w", val, err)
+			return "", fmt.Errorf("invalid string %q: %w", val, err)
 		}
 		return s, nil
 	}
 	return "", fmt.Errorf("expected string, got %q", val)
+}
+
+// checkTOMLStringChars rejects characters TOML forbids unescaped in single-line
+// strings (control characters other than tab) and invalid UTF-8.
+func checkTOMLStringChars(s string) error {
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("invalid UTF-8")
+	}
+	for _, r := range s {
+		if (r < 0x20 && r != '\t') || r == 0x7f {
+			return fmt.Errorf("control character U+%04X must be escaped", r)
+		}
+	}
+	return nil
+}
+
+// decodeTOMLBasicString decodes the body of a TOML 1.1 basic string. Only the
+// escapes defined by TOML are accepted (\b \t \n \f \r \e \" \\ \xHH
+// \uHHHH \UHHHHHHHH); Go-only escapes such as \a, \v, and octal are rejected.
+// U+0000 is rejected even when escaped so it never reaches campaign settings.
+func decodeTOMLBasicString(body string) (string, error) {
+	if err := checkTOMLStringChars(body); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.Grow(len(body))
+	for i := 0; i < len(body); {
+		c := body[i]
+		if c == '"' {
+			return "", fmt.Errorf("unescaped quote")
+		}
+		if c != '\\' {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if i+1 >= len(body) {
+			return "", fmt.Errorf("trailing backslash")
+		}
+		esc := body[i+1]
+		i += 2
+		var r rune
+		switch esc {
+		case 'b':
+			r = '\b'
+		case 't':
+			r = '\t'
+		case 'n':
+			r = '\n'
+		case 'f':
+			r = '\f'
+		case 'r':
+			r = '\r'
+		case 'e':
+			r = 0x1b
+		case '"':
+			r = '"'
+		case '\\':
+			r = '\\'
+		case 'x', 'u', 'U':
+			width := map[byte]int{'x': 2, 'u': 4, 'U': 8}[esc]
+			if i+width > len(body) {
+				return "", fmt.Errorf("short \\%c escape", esc)
+			}
+			hexDigits := body[i : i+width]
+			for j := 0; j < len(hexDigits); j++ {
+				if !isHexDigit(hexDigits[j]) {
+					return "", fmt.Errorf("invalid \\%c escape %q", esc, hexDigits)
+				}
+			}
+			n, err := strconv.ParseUint(hexDigits, 16, 32)
+			if err != nil {
+				return "", fmt.Errorf("invalid \\%c escape %q", esc, hexDigits)
+			}
+			r = rune(n)
+			if !utf8.ValidRune(r) {
+				return "", fmt.Errorf("escape \\%c%s is not a Unicode scalar value", esc, hexDigits)
+			}
+			i += width
+		default:
+			return "", fmt.Errorf("unsupported escape \\%c", esc)
+		}
+		if r == 0 {
+			return "", fmt.Errorf("NUL character is not allowed")
+		}
+		b.WriteRune(r)
+	}
+	return b.String(), nil
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 func parseTOMLBool(val string) (bool, error) {
@@ -656,12 +760,54 @@ func parseTOMLBool(val string) (bool, error) {
 	}
 }
 
+// parseTOMLInt parses a TOML integer: decimal with an optional sign and no
+// leading zeros, or unsigned 0x/0o/0b forms. Underscores must sit between digits.
 func parseTOMLInt(val string) (int, error) {
-	n, err := strconv.Atoi(val)
-	if err != nil {
-		return 0, fmt.Errorf("expected integer, got %q", val)
+	bad := fmt.Errorf("expected integer, got %q", val)
+	digits := val
+	base := 10
+	if len(val) > 2 && val[0] == '0' && (val[1] == 'x' || val[1] == 'o' || val[1] == 'b') {
+		base = map[byte]int{'x': 16, 'o': 8, 'b': 2}[val[1]]
+		digits = val[2:]
+	} else {
+		unsigned := strings.TrimLeft(val, "+-")
+		if len(val)-len(unsigned) > 1 || unsigned == "" {
+			return 0, bad
+		}
+		if len(unsigned) > 1 && unsigned[0] == '0' {
+			return 0, bad
+		}
+		digits = unsigned
 	}
-	return n, nil
+	if digits == "" || digits[0] == '_' || digits[len(digits)-1] == '_' || strings.Contains(digits, "__") {
+		return 0, bad
+	}
+	clean := strings.ReplaceAll(digits, "_", "")
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		ok := false
+		switch base {
+		case 16:
+			ok = isHexDigit(c)
+		case 10:
+			ok = c >= '0' && c <= '9'
+		case 8:
+			ok = c >= '0' && c <= '7'
+		case 2:
+			ok = c == '0' || c == '1'
+		}
+		if !ok {
+			return 0, bad
+		}
+	}
+	if base == 10 && val[0] == '-' {
+		clean = "-" + clean
+	}
+	n, err := strconv.ParseInt(clean, base, strconv.IntSize)
+	if err != nil {
+		return 0, bad
+	}
+	return int(n), nil
 }
 
 func parseTOMLStringArray(val string) ([]string, error) {

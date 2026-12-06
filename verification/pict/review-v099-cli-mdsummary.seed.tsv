@@ -1,0 +1,7 @@
+CfgFormat	CfgSummary	CliFormat	CliSummary
+markdown	true	json	unset
+markdown	true	unset	unset
+json	true	unset	unset
+none	unset	unset	unset
+markdown	false	json	true
+none	true	markdown	unset

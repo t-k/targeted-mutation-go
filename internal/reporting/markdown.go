@@ -200,17 +200,12 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 
 	var gaps []campaign.Finding
 	var others []campaign.Finding
-	weakenedCount := 0
-	likelyEquiv := 0
+	// Use the counts aggregated by Report.Reconcile so Markdown and JSON agree.
+	weakenedCount := report.WeakenedTests
+	likelyEquiv := report.LikelyEquivalent
 	for _, f := range report.Findings {
 		if IsGap(f.Status) {
 			gaps = append(gaps, f)
-			if f.Status == "weakened-test" {
-				weakenedCount++
-			}
-			if f.LikelyEquivalent != nil {
-				likelyEquiv++
-			}
 		} else if f.Status != "non-viable" {
 			others = append(others, f)
 		}
@@ -302,7 +297,7 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 						mdCode(fmt.Sprintf("%t", f.Witness.Mutant)),
 						verifiedSuffix)
 					if f.Witness.Verified && f.Witness.Code != "" {
-						fmt.Fprintf(&b, "\n<details>\n<summary>Verified test snippet</summary>\n\n```go\n%s\n```\n\n</details>\n", strings.TrimSpace(f.Witness.Code))
+						fmt.Fprintf(&b, "\n<details>\n<summary>Verified test snippet</summary>\n\n%s\n</details>\n", mdFencedCode("go", f.Witness.Code))
 					}
 				} else if f.Witness.Operand != "" {
 					input := f.Witness.Input
@@ -319,7 +314,7 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 				fmt.Fprintf(&b, "- **Verified witness:** %s (original %s, mutant %s)\n",
 					mdCode(f.SourceWitness.Call), mdCode(f.SourceWitness.Original), mdCode(f.SourceWitness.Mutated))
 				if f.SourceWitness.Verified && f.SourceWitness.Code != "" {
-					fmt.Fprintf(&b, "\n<details>\n<summary>Verified test snippet</summary>\n\n```go\n%s\n```\n\n</details>\n", strings.TrimSpace(f.SourceWitness.Code))
+					fmt.Fprintf(&b, "\n<details>\n<summary>Verified test snippet</summary>\n\n%s\n</details>\n", mdFencedCode("go", f.SourceWitness.Code))
 				}
 			}
 			if len(f.Tests) > 0 {
@@ -376,18 +371,15 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 	return err
 }
 
+// mdSingleLine strips terminal escapes, C0/C1 controls, and BiDi controls (the
+// same rules as text output) and folds line breaks into spaces.
 func mdSingleLine(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(SanitizeInline(s))
 }
 
-// mdCode wraps s in a CommonMark code span using a backtick fence longer than
-// any run of backticks inside s so Go raw string literals remain intact.
-func mdCode(s string) string {
-	s = mdSingleLine(s)
-	maxRun := 0
-	run := 0
+// longestBacktickRun returns the length of the longest run of backticks in s.
+func longestBacktickRun(s string) int {
+	maxRun, run := 0, 0
 	for i := 0; i < len(s); i++ {
 		if s[i] == '`' {
 			run++
@@ -398,7 +390,23 @@ func mdCode(s string) string {
 			run = 0
 		}
 	}
-	fence := strings.Repeat("`", maxRun+1)
+	return maxRun
+}
+
+// mdFencedCode renders a fenced code block whose fence is longer than any run
+// of backticks in the sanitized code, so the content cannot close it early.
+// The result ends with a newline followed by a blank line.
+func mdFencedCode(lang, code string) string {
+	code = strings.TrimSpace(SanitizeBlock(code))
+	fence := strings.Repeat("`", max(3, longestBacktickRun(code)+1))
+	return fence + lang + "\n" + code + "\n" + fence + "\n"
+}
+
+// mdCode wraps s in a CommonMark code span using a backtick fence longer than
+// any run of backticks inside s so Go raw string literals remain intact.
+func mdCode(s string) string {
+	s = mdSingleLine(s)
+	fence := strings.Repeat("`", longestBacktickRun(s)+1)
 	if len(s) > 0 && (s[0] == '`' || s[len(s)-1] == '`' || (s[0] == ' ' && s[len(s)-1] == ' ')) {
 		return fence + " " + s + " " + fence
 	}

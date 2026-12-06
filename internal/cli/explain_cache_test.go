@@ -266,26 +266,7 @@ func TestExplainInputResolutionPICT(t *testing.T) {
 				return
 			}
 
-			// --from unset: non-empty stdin takes precedence over cache.
-			switch tc.stdinSource {
-			case "pipe_valid_json":
-				if code != 0 || !strings.Contains(out.String(), "stdin_json.go:10:5") {
-					t.Fatalf("expected stdin json report, got code=%d out=%q err=%q", code, out.String(), errOut.String())
-				}
-				return
-			case "pipe_valid_jsonl":
-				if code != 0 || !strings.Contains(out.String(), "stdin_jsonl.go:10:5") {
-					t.Fatalf("expected stdin jsonl report, got code=%d out=%q err=%q", code, out.String(), errOut.String())
-				}
-				return
-			case "pipe_invalid":
-				if code != 1 || !strings.Contains(errOut.String(), "parse report") {
-					t.Fatalf("expected parse report error for invalid stdin, got code=%d out=%q err=%q", code, out.String(), errOut.String())
-				}
-				return
-			}
-
-			// No report on stdin -> fallback to cache.
+			// --from unset: stdin is never read (v0.9.9); the cache decides.
 			switch tc.cacheState {
 			case "present_exact_dir":
 				if code != 0 || !strings.Contains(out.String(), "cache_exact.go:10:5") {
