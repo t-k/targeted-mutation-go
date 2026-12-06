@@ -10,11 +10,14 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/t-k/targeted-mutation-go/internal/analysis"
 	"github.com/t-k/targeted-mutation-go/internal/checkpoint"
@@ -101,6 +104,86 @@ func canonicalCheckpointPath(raw string) string {
 	return path
 }
 
+// sessionVolatileEnv lists variables that identify a terminal, login or
+// multiplexer session rather than anything a test can meaningfully depend on.
+// They change on every new tab, SSH login or reboot, so hashing them would make
+// crash recovery with --checkpoint impossible (the exact case it exists for).
+var sessionVolatileEnv = map[string]bool{
+	"_": true, "OLDPWD": true, "PWD": true, "SHLVL": true,
+	"TERM_SESSION_ID": true, "ITERM_SESSION_ID": true, "ITERM_PROFILE": true, "SECURITYSESSIONID": true,
+	"TERM_PROGRAM_VERSION": true, "LaunchInstanceID": true, "__CFBundleIdentifier": true, "XPC_SERVICE_NAME": true, "XPC_FLAGS": true,
+	"SSH_AUTH_SOCK": true, "SSH_AGENT_PID": true, "SSH_CLIENT": true, "SSH_CONNECTION": true, "SSH_TTY": true, "GPG_TTY": true,
+	"TMUX": true, "TMUX_PANE": true, "STY": true, "WINDOW": true, "WINDOWID": true,
+	"KITTY_WINDOW_ID": true, "KITTY_PID": true, "KITTY_LISTEN_ON": true, "WEZTERM_PANE": true, "WEZTERM_UNIX_SOCKET": true,
+	"ALACRITTY_WINDOW_ID": true, "ALACRITTY_SOCKET": true, "WT_SESSION": true, "WT_PROFILE_ID": true,
+	"XDG_SESSION_ID": true, "XDG_SESSION_COOKIE": true, "DBUS_SESSION_BUS_ADDRESS": true, "COLUMNS": true, "LINES": true,
+	"SESSIONNAME": true, "CLIENTNAME": true,
+}
+
+// sessionVolatileEnvPrefixes covers editor terminal integrations that export
+// per-window IPC handles.
+var sessionVolatileEnvPrefixes = []string{"VSCODE_GIT_", "VSCODE_IPC_", "VSCODE_INJECTION", "VSCODE_NONCE", "VSCODE_PID", "VSCODE_CWD", "TERMINAL_EMULATOR_"}
+
+// secretLikeEnv reports whether a variable name suggests a credential. Such
+// variables still invalidate the fingerprint, but their per-variable hash is
+// not written to the journal header (low-entropy values could be brute-forced
+// from an unsalted hash); they are combined into env_secret_hash instead.
+func secretLikeEnv(upper string) bool {
+	for _, marker := range []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "KEY", "CREDENTIAL", "AUTH", "COOKIE", "PRIVATE", "SESSION"} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// fingerprintEnv drops session-volatile variables from env and returns the
+// sorted remainder (to be hashed) plus header metadata that lets a mismatch
+// error name the variable that changed without recording raw values.
+func fingerprintEnv(env []string, caseInsensitive bool) ([]string, map[string]string) {
+	volatile := make(map[string]bool, len(sessionVolatileEnv))
+	for name := range sessionVolatileEnv {
+		volatile[envKeyLookup(name, caseInsensitive)] = true
+	}
+	kept := make([]string, 0, len(env))
+	metadata := make(map[string]string)
+	var secrets []string
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		lookup := envKeyLookup(name, caseInsensitive)
+		if name == "" || volatile[lookup] {
+			continue
+		}
+		upper := strings.ToUpper(name)
+		skip := false
+		for _, prefix := range sessionVolatileEnvPrefixes {
+			if strings.HasPrefix(upper, prefix) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		kept = append(kept, entry)
+		if secretLikeEnv(upper) {
+			secrets = append(secrets, entry)
+			continue
+		}
+		if key := "env:" + name + "_hash"; validMetadataKey(key) {
+			metadata[key] = stableHash(entry)[:16]
+		}
+	}
+	slices.Sort(kept)
+	slices.Sort(secrets)
+	metadata["env_secret_hash"] = stableHash(secrets)[:16]
+	return kept, metadata
+}
+
+func validMetadataKey(key string) bool {
+	return len(key) <= 256 && utf8.ValidString(key) && !strings.ContainsFunc(key, func(r rune) bool { return r < 0x20 || r == 0x7f })
+}
+
 func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (string, map[string]string, error) {
 	state := sha256.New()
 	cfg := s.cfg
@@ -125,9 +208,8 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	cfg.RequireTests = false
 	cfg.RequireReached = false
 	cfg.ExcludeCheckpointPaths = nil
-	env := cleanEnv()
-	slices.Sort(env)
-	writeHash(state, stableHash("tmt-go-checkpoint-v3", cfg, s.env, env))
+	env, envMetadata := fingerprintEnv(cleanEnv(), runtime.GOOS == "windows")
+	writeHash(state, stableHash("tmt-go-checkpoint-v4", cfg, s.env, env))
 	metadata := map[string]string{
 		"dir":               cfg.Dir,
 		"patterns":          strings.Join(cfg.Patterns, ","),
@@ -154,7 +236,10 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 		"go_version":        s.env.GOVERSION,
 		"tool_version":      toolVersion(),
 		"env_hash":          stableHash(env),
+		"timeout_explicit":  fmt.Sprintf("%t", cfg.TimeoutExplicit),
+		"list":              fmt.Sprintf("%t", cfg.List),
 	}
+	maps.Copy(metadata, envMetadata)
 	if cfg.Since != "" {
 		revision, err := git(ctx, cfg.Dir, "rev-parse", "--verify", "--end-of-options", cfg.Since+"^{commit}")
 		if err != nil {
