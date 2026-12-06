@@ -22,8 +22,9 @@ func TestReviewV099ExternalSignalSuffixIgnoresTestLogLines(t *testing.T) {
 		{"concatenated unterminated output", "progresssignal: killed\n", true},
 		{"concatenated with colon", "progress: signal: terminated", true},
 		{"t.Log line", "    client_test.go:12: exec: child: signal: killed\n", false},
-		{"t.Log continuation line", "        child: signal: killed\n", false},
-		{"tab indented log", "\tchild: signal: interrupt\n", false},
+		{"t.Error line", "    pkg_test.go:120: wait: exit status: signal: terminated\n", false},
+		{"indented partial output", "    finishing cleanup...signal: killed\n", true},
+		{"tab indented partial output", "\tprogresssignal: interrupt\n", true},
 		{"SIGQUIT dump", "SIGQUIT: quit", true},
 		{"unrelated", "ok example.org/p", false},
 	}

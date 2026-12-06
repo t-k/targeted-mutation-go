@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -405,6 +406,10 @@ var externalSignalLines = []string{
 	"signal: file size limit exceeded",
 }
 
+// testingLogLine matches the header line testing writes for t.Log, t.Error
+// and friends: indentation, a Go source file name, a line number and ": ".
+var testingLogLine = regexp.MustCompile(`^[ \t]+[^ \t:]+\.go:[0-9]+: `)
+
 func isExternalSignalLine(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
@@ -416,12 +421,12 @@ func isExternalSignalLine(line string) (string, bool) {
 	// The go command prints "signal: killed" on its own line, but when the
 	// killed test binary's last output had no trailing newline the two are
 	// concatenated ("progresssignal: killed"), so a suffix match is needed.
-	// testing's t.Log/t.Error output (and its continuation lines) is always
-	// indented, so an indented line ending with the signal text is the test's
-	// own log message, not the go command's report.
-	indented := line != "" && (line[0] == ' ' || line[0] == '\t')
+	// A line in testing's t.Log/t.Error format ("    file_test.go:12: msg")
+	// is the test's own complete log message, so it never carries the go
+	// command's report and is excluded from the suffix match.
+	testLog := testingLogLine.MatchString(line)
 	for _, sig := range externalSignalLines {
-		if trimmed == sig || (!indented && strings.HasSuffix(trimmed, sig)) {
+		if trimmed == sig || (!testLog && strings.HasSuffix(trimmed, sig)) {
 			return sig, true
 		}
 	}
