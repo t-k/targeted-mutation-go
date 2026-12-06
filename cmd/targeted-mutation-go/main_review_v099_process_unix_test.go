@@ -98,9 +98,15 @@ func pidGone(pid int, limit time.Duration) bool {
 
 func startCLI(t *testing.T, bin, dir, pidFile string, extra ...string) (*exec.Cmd, <-chan error) {
 	t.Helper()
+	return startCLIWith(t, nil, bin, dir, pidFile, extra...)
+}
+
+func startCLIWith(t *testing.T, launcher []string, bin, dir, pidFile string, extra ...string) (*exec.Cmd, <-chan error) {
+	t.Helper()
 	args := append([]string{"analyze", "--timeout", "120s", "--build-timeout", "120s", "--jobs", "1"}, extra...)
 	args = append(args, ".")
-	cmd := exec.Command(bin, args...)
+	argv := append(append(append([]string{}, launcher...), bin), args...)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "REVIEW_V099_PID_FILE="+pidFile)
 	if err := cmd.Start(); err != nil {
@@ -187,5 +193,54 @@ func TestReviewV099SecondInterruptForcesExit(t *testing.T) {
 	case <-exited:
 	case <-time.After(5 * time.Second):
 		t.Fatal("second interrupt did not terminate the CLI within 5s")
+	}
+	// The forced exit must not leave the hook's process group behind.
+	raw, err := os.ReadFile(hookPIDFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pidGone(hookPID, 5*time.Second) {
+		t.Fatalf("hook process %d survived the forced exit", hookPID)
+	}
+	if !pidGone(testPID, 5*time.Second) {
+		t.Fatalf("test process %d survived the forced exit", testPID)
+	}
+}
+
+// Review v0.9.9 (process, Codex round 1): a campaign started under nohup
+// (SIGHUP ignored by the launcher) must keep running on a hangup.
+func TestReviewV099NohupKeepsRunningOnSIGHUP(t *testing.T) {
+	nohup, err := exec.LookPath("nohup")
+	if err != nil {
+		t.Skipf("nohup unavailable: %v", err)
+	}
+	bin := buildCLI(t)
+	dir, pidFile := sleepingModule(t)
+	cmd, exited := startCLIWith(t, []string{nohup}, bin, dir, pidFile)
+	testPID := waitForPIDFile(t, pidFile, 90*time.Second, exited)
+	t.Cleanup(func() { _ = syscall.Kill(testPID, syscall.SIGKILL) })
+
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exited:
+		t.Fatal("CLI started under nohup exited on SIGHUP")
+	case <-time.After(3 * time.Second):
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(30 * time.Second):
+		t.Fatal("CLI did not exit within 30s after SIGINT")
+	}
+	if !pidGone(testPID, 10*time.Second) {
+		t.Fatalf("test process %d survived interrupt of the CLI", testPID)
 	}
 }

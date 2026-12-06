@@ -893,3 +893,39 @@ func appendGODEBUG(env []string, setting string, caseInsensitive bool) []string 
 	}
 	return append(out, "GODEBUG="+setting)
 }
+
+// activeProcesses tracks started commands that have not been reaped yet, so a
+// forced shutdown (second interrupt) can kill them before the CLI exits. An
+// entry is removed under outcome.mu before cmd.Wait reaps the leader, so the
+// process group / job a kill function targets cannot have been recycled.
+var activeProcesses struct {
+	sync.Mutex
+	kill map[*killGraceOutcome]func()
+}
+
+func registerActiveProcess(outcome *killGraceOutcome, kill func()) {
+	activeProcesses.Lock()
+	defer activeProcesses.Unlock()
+	if activeProcesses.kill == nil {
+		activeProcesses.kill = make(map[*killGraceOutcome]func())
+	}
+	activeProcesses.kill[outcome] = kill
+}
+
+func unregisterActiveProcess(outcome *killGraceOutcome) {
+	activeProcesses.Lock()
+	defer activeProcesses.Unlock()
+	delete(activeProcesses.kill, outcome)
+}
+
+// KillActiveProcesses immediately kills every running test, build and hook
+// process group (Unix) or job (Windows) started by this package, skipping any
+// remaining kill grace. It is meant for a forced exit after a second shutdown
+// signal; the caller should exit right afterwards.
+func KillActiveProcesses() {
+	activeProcesses.Lock()
+	defer activeProcesses.Unlock()
+	for _, kill := range activeProcesses.kill {
+		kill()
+	}
+}

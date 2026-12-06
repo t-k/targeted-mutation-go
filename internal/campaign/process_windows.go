@@ -188,6 +188,7 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 	outcome.mu.Lock()
 	outcome.platform = job
 	outcome.mu.Unlock()
+	registerActiveProcess(outcome, func() { _ = job.terminate() })
 	waitErr := job.waitLeader()
 	exitTime := time.Now()
 	var ctxErr, parentErr error
@@ -205,6 +206,7 @@ func runCmdWithCleanup(ctx, parentCtx context.Context, cmd *exec.Cmd, grace time
 		_ = job.terminate()
 	}
 	outcome.cleanupDone = true
+	unregisterActiveProcess(outcome)
 	outcome.mu.Unlock()
 	return cmd.Wait()
 }
