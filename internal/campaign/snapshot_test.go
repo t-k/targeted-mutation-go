@@ -1,0 +1,83 @@
+package campaign
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/t-k/targeted-mutation-go/internal/checkpoint"
+	"github.com/t-k/targeted-mutation-go/internal/target"
+)
+
+func TestCheckpointSnapshotPICT(t *testing.T) {
+	for _, row := range loadPICTTable(t, "snapshot.tsv", "Path", "Ignored", "Current", "Show") {
+		t.Run(strings.Join(row, "/"), func(t *testing.T) {
+			dir := t.TempDir()
+			fixture(t, dir, "go.mod", "module example.org/demo\n\ngo 1.26.0\n")
+			if row[2] != "missing" {
+				line := "var value = 1"
+				if row[2] == "ignore" {
+					line += " // tmt:ignore"
+				}
+				fixture(t, dir, "a.go", "package demo\n"+line+"\n")
+			}
+			path := filepath.Join(t.TempDir(), "journal")
+			j, err := checkpoint.Open[checkpointFinding](path, "snapshot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			s := session{journal: j, cfg: Config{Dir: dir}}
+			if row[0] == "final" {
+				s.cfg.Since = "HEAD"
+			}
+			ignored := row[1] == "yes"
+			if ignored {
+				s.ignored = map[string]map[int]target.IgnoreDirective{"a.go": {2: {All: true}}}
+			}
+			var r Report
+			for _, f := range []Finding{{ID: "gap", LegacyID: "legacy", File: "a.go", Line: 2, Status: "input-gap"}, {ID: "kill", File: "a.go", Line: 3, Status: "killed"}} {
+				s.recordFinding(&r, f, false)
+				switch row[0] {
+				case "observed":
+					err = s.storeCachedFinding(f, nil, nil, f)
+				case "replay":
+					err = s.cachedEdit(f, nil, nil, func() sourceResult { return sourceResult{jobResult: jobResult{finding: f}} }).err
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = s.finish(&r, finishOptions{publishFinal: row[0] == "final"}); err != nil {
+				t.Fatal(err)
+			}
+			if err = j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			show := row[3] == "yes"
+			got, err := Run(context.Background(), Config{Dir: dir, Checkpoint: path, ReportOnly: true, KilledFindings: show})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Killed != 1 || got.MutantsRun != 2 || got.Survived != 1 || got.Suppressed != r.Suppressed {
+				t.Errorf("killed=%d run=%d survived=%d suppressed=%d, want 1/2/1/%d", got.Killed, got.MutantsRun, got.Survived, got.Suppressed, r.Suppressed)
+			}
+			var gap, kill bool
+			for _, f := range got.Findings {
+				if f.ID == "gap" {
+					gap = true
+					if f.LegacyID != "legacy" {
+						t.Errorf("legacy ID = %q", f.LegacyID)
+					}
+				}
+				if f.ID == "kill" {
+					kill = true
+				}
+			}
+			if gap == ignored || kill != show {
+				t.Errorf("gap=%v kill=%v", gap, kill)
+			}
+		})
+	}
+}

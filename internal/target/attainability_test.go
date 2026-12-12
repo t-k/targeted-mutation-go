@@ -299,3 +299,35 @@ func hasThreshold(cands []analysis.Candidate, op analysis.Operator, pivot uint64
 	}
 	return false
 }
+
+func TestShiftAttainability(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "go.mod", "module example.org/shift\n\ngo 1.26.0\n")
+	write(t, dir, "shift.go", `package shift
+func Zero(v uint8) bool { return (v & 6) << 0 >= 2 }
+func One(v uint8) bool { return (v & 6) << 1 >= 2 }
+func Last(v uint8) bool { return v << 7 >= 2 }
+func Width(v uint8) bool { return v << 8 >= 2 }
+func Beyond(v int8) bool { return v << 9 >= 2 }
+`)
+	packages, err := Discover(context.Background(), dir, []string{"."}, "", nil, Discovery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites := packages[0].Files[0].Sites
+	if len(sites) != 5 {
+		t.Fatalf("sites=%d", len(sites))
+	}
+	for i, site := range sites {
+		for v := 0; v < 256; v++ {
+			rank := uint64(v)
+			if i == 4 {
+				rank = analysis.RankSigned(int64(int8(v)))
+			}
+			want := []bool{v&6 == v, v&12 == v, v&128 == v, v == 0, v == 0}[i]
+			if !site.Domain.Exact() || site.Domain.Possible(rank) != want {
+				t.Fatalf("%s: operand %d, want possible=%t", site.Expression, v, want)
+			}
+		}
+	}
+}

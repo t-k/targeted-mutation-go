@@ -42,7 +42,7 @@ check-mutants:
 # Needs a tla2tools wrapper (java -jar tla2tools.jar "$$@") on PATH.
 check-tla:
 	@set -e; dir="$$(mktemp -d)"; trap 'rm -rf "$$dir"' EXIT; \
-	for model in Campaign SourceReplay Checkpoint ProcessCleanup ProcessSignals ReviewV099Witness Suggestion SourceWitness Weakened; do \
+	for model in Campaign SourceReplay Checkpoint Snapshot ProcessCleanup ProcessSignals ReviewV099Witness Suggestion SourceWitness Weakened; do \
 		$(TLA2TOOLS) -workers 2 -metadir "$$dir/$$model" verification/tla/$$model.tla >"$$dir/$$model.log" 2>&1 || { cat "$$dir/$$model.log"; echo "TLC failed: $$model"; exit 1; }; \
 		echo "$$model: ok"; \
 	done; \
