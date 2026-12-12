@@ -699,10 +699,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 	result := run()
 	if cacheableResult(result.jobResult, result.timedOutKilled) {
 		s.annotateFindingLikelyEquivalent(&result.finding)
-		result.err = s.journal.Put(key, checkpointFinding{
-			Finding:              result.finding,
-			ProvisionalUnchanged: s.isProvisionalUnchanged(result.finding),
-		})
+		result.err = s.journal.Put(key, s.cachedSnapshot(result.finding))
 	}
 	return result
 }

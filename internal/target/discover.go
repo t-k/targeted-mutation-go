@@ -1933,8 +1933,18 @@ func computeAttainable(domain *analysis.Domain, expr ast.Expr, info *types.Info,
 				return analysis.Attainable{}, false, false
 			}
 			shift, ok := constant.Int64Val(value)
-			if !ok || shift <= 0 || shift >= bits {
+			if !ok || shift < 0 {
 				return analysis.Attainable{}, false, false
+			}
+			if shift == 0 {
+				return computeAttainable(domain, e.X, info, bits)
+			}
+			if shift >= bits {
+				zero := uint64(0)
+				if domain.Signed {
+					zero = analysis.RankSigned(0)
+				}
+				return analysis.Attainable{Low: zero, High: zero, ZeroBits: domain.WidthMask, ExactRanks: []uint64{zero}}, true, true
 			}
 			zeroBits := (uint64(1) << shift) - 1
 			var bounds analysis.Attainable

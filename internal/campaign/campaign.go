@@ -124,10 +124,26 @@ const defaultBaselineTimeout = 2 * time.Minute
 
 type checkpointFinding struct {
 	Finding
-	ProvisionalUnchanged bool `json:"provisional_unchanged,omitempty"`
+	// A missing decision identifies records written before snapshot support.
+	Ignored              *bool  `json:"ignored,omitempty"`
+	SavedLegacyID        string `json:"legacy_id,omitempty"`
+	ProvisionalUnchanged bool   `json:"provisional_unchanged,omitempty"`
+}
+
+func (s *session) snapshot(f Finding) checkpointFinding {
+	ignored := s.isIgnored(f)
+	return checkpointFinding{Finding: f, Ignored: &ignored, SavedLegacyID: f.LegacyID}
+}
+
+func (s *session) cachedSnapshot(f Finding) checkpointFinding {
+	entry := s.snapshot(f)
+	entry.ProvisionalUnchanged = s.isProvisionalUnchanged(f)
+	return entry
 }
 
 type session struct {
+	// Final --since generations also need verdicts hidden from the live report.
+	hiddenFindings       []Finding
 	cfg                  Config
 	env                  goEnvironment
 	scratch              string
@@ -291,7 +307,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		roCfg.Dir = roDir
 		report.ProjectDir = roDir
 		roEnv, _ := environment(ctx, roDir)
-		findings := make([]Finding, len(saved))
+		var legacyFindings []Finding
 		provisionalCount := 0
 		for i, entry := range saved {
 			f := entry.Finding
@@ -299,18 +315,28 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				f = markInterruptedPendingComparison(f)
 				provisionalCount++
 			}
-			findings[i] = f
+			f.LegacyID = entry.SavedLegacyID
+			saved[i].Finding = f
+			if entry.Ignored == nil {
+				legacyFindings = append(legacyFindings, f)
+			}
 		}
 		roSession := session{
 			cfg:     roCfg,
 			idRoot:  resolveIdentityRoot(ctx, roDir, roEnv),
-			ignored: loadIgnoreDirectivesForFindings(roDir, findings),
+			ignored: loadIgnoreDirectivesForFindings(roDir, legacyFindings),
 		}
 		report.Evaluation = "checkpoint-report"
-		report.Resumed = len(findings)
-		for _, f := range findings {
+		report.Resumed = len(saved)
+		for _, entry := range saved {
+			f := entry.Finding
 			f.IdentityFile = roSession.identityPath(f.File)
-			roSession.recordFinding(&report, f, f.Detail == "killed by timeout")
+			ignored := entry.Ignored
+			if ignored == nil {
+				roSession.recordFinding(&report, f, false)
+			} else {
+				roSession.recordVerdict(&report, f, false, *ignored)
+			}
 		}
 		if report.Unreached == 0 {
 			if rawUnreached := meta["unreached"]; rawUnreached != "" {
@@ -2329,8 +2355,8 @@ func (s *session) publishFinalCheckpoint(report *Report) error {
 	items := make([]struct {
 		Key    string
 		Result checkpointFinding
-	}, 0, len(report.Findings))
-	for i, f := range report.Findings {
+	}, 0, len(report.Findings)+len(s.hiddenFindings))
+	for i, f := range append(report.Findings, s.hiddenFindings...) {
 		key := f.ID
 		if key == "" {
 			key = fmt.Sprintf("finding-%d", i)
@@ -2338,7 +2364,7 @@ func (s *session) publishFinalCheckpoint(report *Report) error {
 		items = append(items, struct {
 			Key    string
 			Result checkpointFinding
-		}{Key: key, Result: checkpointFinding{Finding: f}})
+		}{Key: key, Result: s.snapshot(f)})
 	}
 	return s.journal.PublishFinalWithMeta(items, checkpointReportMeta(report))
 }
@@ -2364,10 +2390,7 @@ func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*co
 	}
 	key := stableHash(f.ID, s.baselineKey, trace)
 	s.annotateFindingLikelyEquivalent(&result)
-	return s.journal.Put(key, checkpointFinding{
-		Finding:              result,
-		ProvisionalUnchanged: s.isProvisionalUnchanged(result),
-	})
+	return s.journal.Put(key, s.cachedSnapshot(result))
 }
 
 func (s *session) validateSnapshots() error {
@@ -3951,8 +3974,15 @@ func (s *session) recordFinding(r *Report, f Finding, timedOutKilled bool) {
 		return
 	}
 	s.recordIgnoreObservation(f)
+	s.recordVerdict(r, f, timedOutKilled, s.isIgnored(f))
+}
+
+func (s *session) recordVerdict(r *Report, f Finding, timedOutKilled, ignored bool) {
+	if s.journal != nil && s.cfg.Since != "" && ((f.Status == "killed" && !s.cfg.KilledFindings) || (ignored && isGapStatus(f.Status))) {
+		s.hiddenFindings = append(s.hiddenFindings, f)
+	}
 	if f.Status == "unreached" {
-		if s.isIgnored(f) {
+		if ignored {
 			return
 		}
 		r.Unreached++
@@ -3961,11 +3991,11 @@ func (s *session) recordFinding(r *Report, f Finding, timedOutKilled bool) {
 		}
 		return
 	}
-	if isGapStatus(f.Status) && s.isIgnored(f) {
+	if isGapStatus(f.Status) && ignored {
 		r.Suppressed++
 		return
 	}
-	if f.Status == "killed" && s.isIgnored(f) {
+	if f.Status == "killed" && ignored {
 		if s.killedIgnored == nil {
 			s.killedIgnored = make(map[ignoreLocation]int)
 		}

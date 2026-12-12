@@ -668,6 +668,7 @@ func (s *session) resetReportToScope(report *Report, changed target.Scope, reach
 	report.Incomplete = 0
 	report.Suppressed = 0
 	report.Findings = report.Findings[:0]
+	s.hiddenFindings = nil
 	report.EvaluatedIDs = nil
 	for _, site := range s.sites {
 		if site.IsSchemata() {
