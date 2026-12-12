@@ -3,6 +3,7 @@ package campaign
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -95,5 +96,47 @@ func TestCheckpointSnapshotLegacy(t *testing.T) {
 	got, err := Run(context.Background(), Config{Dir: dir, Checkpoint: path, ReportOnly: true})
 	if err != nil || got.Suppressed != 1 || len(got.Findings) != 0 {
 		t.Fatalf("legacy record: suppressed=%d findings=%v err=%v", got.Suppressed, got.Findings, err)
+	}
+}
+
+// Only the final generation needs a second copy of hidden verdicts.
+// Retaining visible results would duplicate records in the journal.
+func TestCheckpointSnapshotRetention(t *testing.T) {
+	for _, row := range loadPICTTable(t, "snapshot.tsv", "Path", "Ignored", "Current", "Show") {
+		for _, withJournal := range []bool{true, false} {
+			s := session{}
+			if withJournal {
+				s.journal = &checkpoint.Journal[checkpointFinding]{}
+			}
+			if row[0] == "final" {
+				s.cfg.Since = "HEAD"
+			}
+			s.cfg.KilledFindings = row[3] == "yes"
+			ignored := row[1] == "yes"
+			var report Report
+			for _, status := range []string{"input-gap", "killed", "non-viable", "unreached", "source-survivor", "weakened-test"} {
+				f := Finding{Status: status, ID: status}
+				s.recordVerdict(&report, f, false, ignored)
+			}
+			var want []string
+			if row[0] == "final" && withJournal {
+				if ignored {
+					want = append(want, "input-gap")
+				}
+				if row[3] == "no" {
+					want = append(want, "killed")
+				}
+				if ignored {
+					want = append(want, "source-survivor", "weakened-test")
+				}
+			}
+			var got []string
+			for _, f := range s.hiddenFindings {
+				got = append(got, f.ID)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%v journal=%t: retained %v, want %v", row, withJournal, got, want)
+			}
+		}
 	}
 }
