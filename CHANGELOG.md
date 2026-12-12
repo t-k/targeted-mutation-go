@@ -1,0 +1,121 @@
+# Changelog
+
+## [0.10.0] - 2026-12-12
+
+### Changed
+
+- New checkpoints record the original `// tmt:ignore` decision for each saved verdict. Editing or deleting a source file after a run no longer changes which of those gaps `--report-only` suppresses. This can change the exit code between 0 and 2 for workflows that edit comments before rendering a report.
+- To apply changed directives, run `analyze` again with a fresh checkpoint path. Older records still use the available source for suppression and cannot recover omitted IDs or verdicts. Keep the original checkout when rendering an older checkpoint.
+
+### Fixed
+
+- `--report-only --baseline` now matches legacy directory-relative finding IDs recorded by new campaigns. Pass the same baseline file when rendering the report.
+- When `--since` compares previous tests, the final checkpoint retains killed mutations and suppressed gaps. Counts survive rendering, and `--report-only --show-killed` can display kills even when the original run hid them.
+- A zero-bit left shift preserves the operand's reachable values. For example, `(v & 6) << 0 >= 2` no longer suggests the impossible operand 1. A constant left shift by the integer width or more yields only zero.
+
+## [0.9.9] - 2026-12-07
+
+- Use `explain --from -` to read from a pipe. Older checkpoints require a new campaign. Interrupted checkpoints report incomplete results.
+
+## [0.9.8] - 2026-12-06
+
+- Improved checkpoint invalidation, process cleanup and reachability checks.
+
+## [0.9.7] - 2026-12-05
+
+- Added evaluation time estimates and earlier diagnostics for invalid line selections.
+
+## [0.9.6] - 2026-12-05
+
+- Added `--no-weakened-tests` and a compatibility check before running previous tests.
+
+## [0.9.5] - 2026-12-03
+
+- Cached the last report for `explain`.
+
+## [0.9.4] - 2026-12-02
+
+- Improved checkpoint generation handling and preservation of baseline entries.
+
+## [0.9.3] - 2026-12-02
+
+- Improved baseline matching across directories and Windows paths.
+
+## [0.9.2] - 2026-12-01
+
+- Improved boundary diagnostics for Go durations and HTTP informational status codes.
+
+## [0.9.1] - 2026-12-01
+
+- Expanded reporting and command-line diagnostics.
+
+## [0.9.0] - 2026-12-01
+
+- Extended inline suppression rules for `// tmt:ignore`.
+
+## [0.8.3] - 2026-11-30
+
+- Set `RAPID_NOFAILFILE=true` by default when the variable is unset.
+
+## [0.8.2] - 2026-11-30
+
+- Improved diagnostics for subtests with names that change between runs.
+
+## [0.8.1] - 2026-11-30
+
+- Added structured reports for instrumented baseline failures.
+
+## [0.8.0] - 2026-11-29
+
+- Included termination grace counters in JSON reports even when zero.
+
+## [0.7.0] - 2026-11-29
+
+- Improved reachability reporting for tests that launch subprocesses.
+
+## [0.6.0] - 2026-11-29
+
+- Extended weakened-test detection to changes that delete all current tests.
+
+## [0.5.0] - 2026-11-29
+
+- Added file exclusion globs with `--exclude-file`.
+
+## [0.4.0] - 2026-11-28
+
+- Added `--network none` for loopback-only testing on Linux and macOS.
+
+## [0.3.0] - 2026-11-27
+
+- Added the baseline command, zero-test checks and restoration of tracked test data for change analysis.
+
+## [0.2.0] - 2026-11-27
+
+- Expanded instrumentation and replay pruning for `--full`.
+
+## [0.1.0] - 2026-11-26
+
+- Initial release of targeted mutation testing for Go.
+
+[0.10.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.10.0
+[0.9.9]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.9
+[0.9.8]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.8
+[0.9.7]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.7
+[0.9.6]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.6
+[0.9.5]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.5
+[0.9.4]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.4
+[0.9.3]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.3
+[0.9.2]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.2
+[0.9.1]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.1
+[0.9.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.0
+[0.8.3]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.8.3
+[0.8.2]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.8.2
+[0.8.1]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.8.1
+[0.8.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.8.0
+[0.7.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.7.0
+[0.6.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.6.0
+[0.5.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.5.0
+[0.4.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.4.0
+[0.3.0]: https://github.com/t-k/targeted-mutation-go/tree/v0.3.0
+[0.2.0]: https://github.com/t-k/targeted-mutation-go/tree/v0.2.0
+[0.1.0]: https://github.com/t-k/targeted-mutation-go/tree/v0.1.0
