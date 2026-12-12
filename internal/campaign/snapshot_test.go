@@ -37,6 +37,10 @@ func TestCheckpointSnapshotPICT(t *testing.T) {
 				s.ignored = map[string]map[int]target.IgnoreDirective{"a.go": {2: {All: true}}}
 			}
 			var r Report
+			if row[0] == "final" {
+				s.recordFinding(&r, Finding{ID: "outside", Status: "killed"}, false)
+				s.resetReportToScope(&r, s.productionScope, nil, nil, nil)
+			}
 			for _, f := range []Finding{{ID: "gap", LegacyID: "legacy", File: "a.go", Line: 2, Status: "input-gap"}, {ID: "kill", File: "a.go", Line: 3, Status: "killed"}} {
 				s.recordFinding(&r, f, false)
 				switch row[0] {
@@ -79,5 +83,17 @@ func TestCheckpointSnapshotPICT(t *testing.T) {
 				t.Errorf("gap=%v kill=%v", gap, kill)
 			}
 		})
+	}
+}
+
+func TestCheckpointSnapshotLegacy(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/demo\n\ngo 1.26.0\n")
+	fixture(t, dir, "a.go", "package demo\nvar value = 1 // tmt:ignore\n")
+	path := filepath.Join(t.TempDir(), "journal")
+	writeReportOnlyJournal(t, path, []checkpointFinding{{Finding: Finding{ID: "old", File: "a.go", Line: 2, Status: "input-gap"}}}, "committed", map[string]string{"complete": "true"})
+	got, err := Run(context.Background(), Config{Dir: dir, Checkpoint: path, ReportOnly: true})
+	if err != nil || got.Suppressed != 1 || len(got.Findings) != 0 {
+		t.Fatalf("legacy record: suppressed=%d findings=%v err=%v", got.Suppressed, got.Findings, err)
 	}
 }

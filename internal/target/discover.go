@@ -1932,14 +1932,14 @@ func computeAttainable(domain *analysis.Domain, expr ast.Expr, info *types.Info,
 			if value == nil || value.Kind() != constant.Int {
 				return analysis.Attainable{}, false, false
 			}
-			shift, ok := constant.Int64Val(value)
-			if !ok || shift < 0 {
+			shift, ok := constant.Uint64Val(value)
+			if !ok {
 				return analysis.Attainable{}, false, false
 			}
 			if shift == 0 {
 				return computeAttainable(domain, e.X, info, bits)
 			}
-			if shift >= bits {
+			if shift >= uint64(bits) {
 				zero := uint64(0)
 				if domain.Signed {
 					zero = analysis.RankSigned(0)
