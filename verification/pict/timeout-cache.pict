@@ -1,0 +1,9 @@
+# Which verdicts a second run may reuse (F-05)
+Verdict: killed, timeout, survived
+Cause: assertion, deadline, signal
+Confirmed: yes, no
+Saved: worker, recheck
+
+IF [Verdict] = "timeout" THEN [Cause] = "deadline" AND [Confirmed] = "no";
+IF [Verdict] = "survived" THEN [Cause] = "assertion";
+IF [Cause] <> "deadline" THEN [Confirmed] = "no";

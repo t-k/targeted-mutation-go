@@ -190,7 +190,7 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 			for _, f := range report.Findings {
 				loc := FormatLocation(f.File, f.Line, f.Column)
 				fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
-					mdCellCode(loc), mdCellCode(f.Rule), mdCellCode(f.Expression), mdCellCode(f.Mutation))
+					mdCellCode(loc), mdCellCode(f.Rule), mdCellCode(f.Expression), mdCellCode(f.MutationText()))
 			}
 			b.WriteByte('\n')
 		}
@@ -277,11 +277,11 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 			if f.Expression != "" {
 				fmt.Fprintf(&b, "- **Expression:** %s\n", mdCode(f.Expression))
 			}
-			if f.Mutation != "" {
+			if mutation := f.MutationText(); mutation != "" {
 				if f.Evidence != "" {
-					fmt.Fprintf(&b, "- **Mutation:** %s (%s)\n", mdCode(f.Mutation), mdText(f.Evidence))
+					fmt.Fprintf(&b, "- **Mutation:** %s (%s)\n", mdCode(mutation), mdText(f.Evidence))
 				} else {
-					fmt.Fprintf(&b, "- **Mutation:** %s\n", mdCode(f.Mutation))
+					fmt.Fprintf(&b, "- **Mutation:** %s\n", mdCode(mutation))
 				}
 			}
 			if len(f.Interval) == 2 {
@@ -343,9 +343,9 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 				for _, sub := range subs {
 					subLoc := FormatLocation(sub.File, sub.Line, sub.Column)
 					if sub.ID != "" {
-						fmt.Fprintf(&b, "  - %s: %s (ID: %s)\n", mdCode(subLoc), mdCode(sub.Mutation), mdCode(sub.ID))
+						fmt.Fprintf(&b, "  - %s: %s (ID: %s)\n", mdCode(subLoc), mdCode(sub.MutationText()), mdCode(sub.ID))
 					} else {
-						fmt.Fprintf(&b, "  - %s: %s\n", mdCode(subLoc), mdCode(sub.Mutation))
+						fmt.Fprintf(&b, "  - %s: %s\n", mdCode(subLoc), mdCode(sub.MutationText()))
 					}
 				}
 			}

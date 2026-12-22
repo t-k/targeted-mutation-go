@@ -369,7 +369,7 @@ func TestPositive(t *testing.T) {
 	}
 }
 
-func TestDogfoodV082ProbeSerialTimeoutStillTimedOutNotStoredInCheckpoint(t *testing.T) {
+func TestDogfoodV082ProbeTimeoutConfirmedSeriallyIsStoredInCheckpoint(t *testing.T) {
 	skipSlowInShort(t)
 	dir := t.TempDir()
 	stateDir := t.TempDir()
@@ -413,7 +413,7 @@ func TestPositive(t *testing.T) {
 		t.Fatalf("expected timed-out killed mutations in first run, got %+v", report1)
 	}
 
-	// Second run: killed-by-timeout verdicts must NOT be cached in checkpoint.
+	// Second run: the serial recheck confirmed these timeouts, so they are reused.
 	report2, err := Run(context.Background(), Config{
 		Dir:                     dir,
 		Patterns:                []string{"."},
@@ -427,8 +427,8 @@ func TestPositive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second run failed: %v", err)
 	}
-	if report2.Resumed != 0 {
-		t.Fatalf("expected killed-by-timeout verdicts not to be resumed from checkpoint, got Resumed=%d", report2.Resumed)
+	if report2.Resumed == 0 || report2.Replays != 0 || report2.TimedOut != report1.TimedOut {
+		t.Fatalf("expected confirmed timeout kills to be resumed, got %+v", report2)
 	}
 }
 

@@ -1,10 +1,11 @@
 package campaign
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-
-	"github.com/t-k/targeted-mutation-go/internal/target"
+	"slices"
+	"strings"
 )
 
 func auditVerdict(status string) string {
@@ -17,26 +18,103 @@ func auditVerdict(status string) string {
 	return ""
 }
 
-func (s *session) auditProbes(ctx context.Context, report *Report, probes []probeJob, completed []sourceResult, sourceCompleted []sourceResult, baseline commandResult) error {
-	snapshots := make(map[string][]byte)
-	for _, pkg := range s.packages {
-		for _, file := range pkg.Files {
-			snapshots[file.Path] = file.Data
+// auditCandidate is a probe verdict that a source edit can check.
+type auditCandidate struct {
+	finding Finding
+	job     sourceJob
+}
+
+// auditSample picks n candidates in a reproducible order that alternates
+// between files and, within a file, between rules, so a small sample does not
+// stop in the first file. Ties are broken by a hash of the finding ID, which
+// does not favor any position in a file.
+func auditSample(candidates []auditCandidate, n int) []auditCandidate {
+	if len(candidates) <= n {
+		return candidates
+	}
+	type ranked struct {
+		index                int
+		fileRound, ruleRound int
+		hash                 string
+	}
+	order := make([]ranked, len(candidates))
+	for i, c := range candidates {
+		order[i] = ranked{index: i, hash: stableHash(c.finding.ID)}
+	}
+	byHash := func(a, b ranked) int { return strings.Compare(a.hash, b.hash) }
+	slices.SortStableFunc(order, byHash)
+	ruleRounds := make(map[[2]string]int)
+	for i := range order {
+		f := candidates[order[i].index].finding
+		key := [2]string{f.File, f.Rule}
+		order[i].ruleRound = ruleRounds[key]
+		ruleRounds[key]++
+	}
+	slices.SortStableFunc(order, func(a, b ranked) int { return a.ruleRound - b.ruleRound })
+	fileRounds := make(map[string]int)
+	for i := range order {
+		file := candidates[order[i].index].finding.File
+		order[i].fileRound = fileRounds[file]
+		fileRounds[file]++
+	}
+	slices.SortStableFunc(order, func(a, b ranked) int { return cmp.Or(a.fileRound-b.fileRound, byHash(a, b)) })
+	order = order[:n]
+	slices.SortFunc(order, func(a, b ranked) int { return a.index - b.index })
+	sample := make([]auditCandidate, n)
+	for i, r := range order {
+		sample[i] = candidates[r.index]
+	}
+	return sample
+}
+
+// auditCandidates lists every completed probe verdict that has a source form.
+func (s *session) auditCandidates(probes []probeJob, completed []sourceResult, sourceCompleted []sourceResult) []auditCandidate {
+	var candidates []auditCandidate
+	for i, probe := range probes {
+		f := completed[i].finding
+		if f.Status == "" && probe.predicted && len(probe.consumers) == 0 {
+			f = probe.finding
+		}
+		if auditVerdict(f.Status) == "" {
+			continue
+		}
+		if job, ok := s.probeSourceJob(probe, f); ok {
+			candidates = append(candidates, auditCandidate{finding: f, job: job})
 		}
 	}
-	recordAudit := func(f Finding, job sourceJob) error {
-		result := s.runSource(ctx, job, baseline)
+	for i, job := range s.sources {
+		if job.edit == nil || job.edit.Site == nil || !job.edit.Site.IsSchemata() {
+			continue
+		}
+		f := sourceCompleted[i].finding
+		if auditVerdict(f.Status) == "" || (f.Evidence != "replayed" && f.Evidence != "observed") {
+			continue
+		}
+		candidates = append(candidates, auditCandidate{finding: f, job: job})
+	}
+	return candidates
+}
+
+// auditProbes checks a sample of the probe verdicts with real source edits.
+func (s *session) auditProbes(ctx context.Context, report *Report, probes []probeJob, completed []sourceResult, sourceCompleted []sourceResult, baseline commandResult) error {
+	for _, candidate := range auditSample(s.auditCandidates(probes, completed, sourceCompleted), s.cfg.Audit) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f := candidate.finding
+		result := s.runSource(ctx, candidate.job, baseline)
 		if result.err != nil {
 			return result.err
 		}
 		report.SourceRuns += result.runs
 		report.Audited++
+		report.AuditedIDs = append(report.AuditedIDs, f.ID)
 		got := result.finding.Status
 		if got == "timeout" && result.deadlineExceeded && s.cfg.TimeoutRecheck == "serial" {
 			got = "killed"
 		}
 		if auditVerdict(f.Status) == auditVerdict(got) {
-			return nil
+			continue
 		}
 		f.Rule, f.Evidence = "audit", "source-replay"
 		f.Detail = fmt.Sprintf("probe verdict %s, source verdict %s", f.Status, got)
@@ -51,49 +129,6 @@ func (s *session) auditProbes(ctx context.Context, report *Report, probes []prob
 		}
 		s.identify(&f)
 		report.add(f, s.cfg.KilledFindings)
-		return nil
-	}
-	for i, probe := range probes {
-		if report.Audited == s.cfg.Audit {
-			break
-		}
-		if probe.candidate.Kind == "margin" {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		f := completed[i].finding
-		if f.Status == "" && probe.predicted && len(probe.consumers) == 0 {
-			f = probe.finding
-		}
-		if auditVerdict(f.Status) == "" {
-			continue
-		}
-		site := probe.site
-		edit := target.Edit{File: site.File, Start: site.Start, End: site.End, Before: site.Expression, After: "(" + f.Mutation + ")"}
-		job := sourceJob{source: snapshots[site.File], edit: &edit, finding: f, pkgPath: s.sitePkgs[site.ID]}
-		if err := recordAudit(f, job); err != nil {
-			return err
-		}
-	}
-	for i, srcJob := range s.sources {
-		if report.Audited == s.cfg.Audit {
-			break
-		}
-		if srcJob.edit == nil || srcJob.edit.Site == nil || !srcJob.edit.Site.IsSchemata() {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		f := sourceCompleted[i].finding
-		if auditVerdict(f.Status) == "" || (f.Evidence != "replayed" && f.Evidence != "observed") {
-			continue
-		}
-		if err := recordAudit(f, srcJob); err != nil {
-			return err
-		}
 	}
 	return nil
 }

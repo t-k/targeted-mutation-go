@@ -8,9 +8,18 @@ These fixes can change exit codes: gaps that were missed before now exit with `2
 
 - The default mode no longer reports a module that declares a Go version below 1.18 as clean. Probes cannot evaluate it, so every format says that its comparison sites were not evaluated and points to `--full` and `--source-only`, JSON has `"evaluation": "unsupported-go-version"` and `unsupported_go_version`, and the exit code is `3`. `--full`, `--source-only` and `--list` are unchanged.
 - With `--jobs` above 1, verdicts that a collision between parallel test processes can explain are rechecked serially. If a verdict changes, a warning on `stderr` names the tests and suggests `--jobs 1`.
+- `--checkpoint` reuses `killed by timeout` verdicts that a run without other workers confirmed, so a resumed campaign does not wait for the same timeouts again. Unconfirmed timeouts and external signal kills are still evaluated again.
+- Checkpoint fingerprints (v6) ignore file permissions except the executable bit, and a mismatch names up to five changed files. Existing checkpoints require `--checkpoint-reset-on-mismatch` or a fresh path.
+- `--audit N` samples reproducibly across files and rules instead of taking the first candidates, and JSON lists the checked IDs in `audited_ids`.
+- JSON findings always have the `mutation` key. It is empty for rules that delete code; finding IDs and baselines are unchanged.
 
 ### Fixed
 
+- Text, Markdown, SARIF, `explain` and `--emit-todos` describe mutations that delete code as `(delete statement)`, `(empty block)` or `(empty case)` instead of leaving them out.
+- `--report-only` shows the number of sites of the saved run instead of 0.
+- A failed baseline now has its failure messages in JSON (`failure_lines`), and a panic summary shows locations in the user's code instead of `testing.go`.
+- Source runs that confirm a survivor in packages with subprocess tests count in `source_runs` instead of `mutation_replays`, and the time estimate includes the ones that are certain.
+- The warning about an interrupted run also shows the number of incomplete candidates, such as timeouts that were not rechecked yet.
 - Fixed false `killed` and `unstable` verdicts when tests share a fixed port, file or directory and run in several workers at once.
 - `unstable` findings now list the tests that failed.
 - Fixed missing `ASSERTION GAP` reports for adjacent `threshold` and `margin` candidates when a test passes a distinguishing value but does not check the result. `--list` already counted these candidates.

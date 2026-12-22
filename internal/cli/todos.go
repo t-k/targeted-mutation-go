@@ -180,8 +180,8 @@ func emitTodosFile(path string, report campaign.Report) (int, int, error) {
 		if g.Expression != "" {
 			fmt.Fprintf(&buf, "// expression: %s\n", SanitizeInline(g.Expression))
 		}
-		if g.Mutation != "" {
-			fmt.Fprintf(&buf, "// mutation: %s\n", SanitizeInline(g.Mutation))
+		if mutation := g.MutationText(); mutation != "" {
+			fmt.Fprintf(&buf, "// mutation: %s\n", SanitizeInline(mutation))
 		}
 		if len(g.Packages) > 0 {
 			pkgs := make([]string, len(g.Packages))

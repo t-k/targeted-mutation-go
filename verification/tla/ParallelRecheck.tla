@@ -1,17 +1,20 @@
 ---- MODULE ParallelRecheck ----
 \* Verdicts of a parallel phase and their serial recheck. A test of another
-\* worker can make a surviving mutant look killed (collision). The phase may be
-\* interrupted at any point and resumed from the checkpoint.
+\* worker can make a surviving mutant look killed (collision), and the load of the
+\* other workers can make any mutant exceed its deadline. The phase may be
+\* interrupted at any point and resumed from the checkpoint. A mutant that times
+\* out serially as well counts as killed, and that kill is saved.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Mutants,
     ConfirmKills,      \* TRUE: kills are confirmed serially before they are final
-    ProvisionalSave    \* TRUE: a parallel kill is saved as provisional
+    ProvisionalSave,   \* TRUE: a parallel kill is saved as provisional
+    SaveOnlyConfirmedTimeouts  \* TRUE: a parallel timeout is not saved
 
 VARIABLES
     truth,      \* what a serial run decides: "killed" or "survived"
-    verdict,    \* "none", "killed", "survived" or "unstable"
+    verdict,    \* "none", "killed", "survived", "unstable" or "timeout"
     serial,     \* mutants whose verdict was settled without other workers
     record,     \* checkpoint: "none", "provisional", "killed" or "survived"
     phase,      \* "parallel", "recheck" or "done"
@@ -30,6 +33,7 @@ Init ==
 Saved(v) ==
     CASE v = "killed" /\ ProvisionalSave -> "provisional"
       [] v = "killed" /\ ~ProvisionalSave -> "killed"
+      [] v = "timeout" /\ ~SaveOnlyConfirmedTimeouts -> "killed"
       [] v = "survived" -> "survived"
       [] OTHER -> "none"
 
@@ -38,7 +42,7 @@ Evaluate(m) ==
     /\ phase = "parallel"
     /\ verdict[m] = "none"
     /\ record[m] = "none"
-    /\ \E v \in {truth[m], "killed", "unstable"} :
+    /\ \E v \in {truth[m], "killed", "unstable", "timeout"} :
         /\ verdict' = [verdict EXCEPT ![m] = v]
         /\ record' = [record EXCEPT ![m] = Saved(v)]
     /\ UNCHANGED <<truth, serial, phase, restarts>>
@@ -59,7 +63,7 @@ StartRecheck ==
 
 NeedsRecheck(m) ==
     /\ m \notin serial
-    /\ \/ verdict[m] = "unstable"
+    /\ \/ verdict[m] \in {"unstable", "timeout"}
        \/ verdict[m] = "killed" /\ ConfirmKills
 
 Recheck(m) ==
@@ -97,7 +101,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 TypeInvariant ==
-    /\ verdict \in [Mutants -> {"none", "killed", "survived", "unstable"}]
+    /\ verdict \in [Mutants -> {"none", "killed", "survived", "unstable", "timeout"}]
     /\ record \in [Mutants -> {"none", "provisional", "killed", "survived"}]
     /\ phase \in {"parallel", "recheck", "done"}
 

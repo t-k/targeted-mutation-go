@@ -46,7 +46,7 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		return res
 	}
 	checked := s.runSource(ctx, srcJob, baseline)
-	res.replays += checked.runs
+	res.runs += checked.runs
 	if checked.err != nil {
 		res.err = checked.err
 		return res
@@ -87,6 +87,12 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		res.activatedChanged = checked.finding.Status == "timeout" && checked.deadlineExceeded
 	}
 	return res
+}
+
+// confirmsWithSource reports whether a survivor of job is checked with a source
+// run, which the time estimate has to include.
+func (s *session) confirmsWithSource(job probeJob) bool {
+	return job.candidate.Kind != "margin" && s.siteSubprocessTested(job.site)
 }
 
 // probeSourceJob returns the source edit equivalent to a comparison probe.

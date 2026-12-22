@@ -243,12 +243,10 @@ func (s *session) confirmPreviousSubprocessKill(ctx context.Context, job probeJo
 	}
 	switch checked.finding.Status {
 	case "input-gap", "assertion-gap", "source-survivor":
-		res.runs += checked.replays
+		res.runs = checked.runs
 		return res
 	}
-	out := checked.jobResult
-	out.runs = res.runs + checked.replays
-	return out
+	return checked.jobResult
 }
 
 // withPreviousSubprocessPackages extends the subprocess-tested packages with
@@ -664,7 +662,7 @@ func (s *session) resetReportToScope(report *Report, changed target.Scope, reach
 	}
 	for _, f := range allObserved {
 		if isIncompleteVerdict(f.Status) || s.findingInScope(changed, f) {
-			s.recordFinding(report, f, f.Detail == "killed by timeout")
+			s.recordFinding(report, f, isTimeoutKill(f))
 		} else if (f.Status == "killed" || f.Status == "non-viable") && !s.isIgnored(f) {
 			// Record newly killed/non-viable unchanged IDs so --since --write-baseline prunes
 			// fixed baseline entries while preserving still-surviving unchanged gaps.

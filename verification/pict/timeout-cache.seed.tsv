@@ -1,0 +1,7 @@
+Verdict	Cause	Confirmed	Saved
+killed	assertion	no	worker
+killed	deadline	yes	recheck
+killed	deadline	yes	worker
+killed	deadline	no	recheck
+killed	signal	no	worker
+timeout	deadline	no	worker

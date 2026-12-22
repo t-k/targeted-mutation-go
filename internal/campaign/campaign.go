@@ -806,6 +806,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		if fallbackProbe <= 0 {
 			fallbackProbe = base.elapsed
 		}
+		sourcePerJob := base.elapsed
+		if sourcePerJob <= 0 {
+			sourcePerJob = baselineTestElapsed
+		}
 		var probeCosts []time.Duration
 		for _, job := range probeJobs {
 			if len(job.consumers) == 0 || s.hasCachedEdit(job.finding, job.site, job.consumers) {
@@ -818,6 +822,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				} else {
 					cost += fallbackProbe
 				}
+			}
+			if job.predicted && s.confirmsWithSource(job) {
+				cost += sourcePerJob
 			}
 			probeCosts = append(probeCosts, cost)
 		}
@@ -834,10 +841,6 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			}
 			remainingSources++
 		}
-		sourcePerJob := base.elapsed
-		if sourcePerJob <= 0 {
-			sourcePerJob = baselineTestElapsed
-		}
 		est := estimateVariablePhaseDuration(probeCosts, s.cfg.Jobs) +
 			estimatePhaseDuration(remainingSources, s.cfg.Jobs, sourcePerJob)
 		if line := formatEvaluationETALine(len(probeCosts), remainingSources, s.cfg.Jobs, est, base.elapsed, len(previous) != 0); line != "" {
@@ -853,8 +856,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		inScope := len(previous) == 0 || s.findingInScope(productionScope, job.finding)
 		res := s.cachedEdit(job.finding, job.site, job.consumers, func() sourceResult {
-			result := s.replay(ctx, job)
-			return s.confirmSubprocessSurvivor(ctx, job, sourceResult{jobResult: result, replays: result.runs}, base)
+			return s.confirmSubprocessSurvivor(ctx, job, probeResult(s.replay(ctx, job)), base)
 		})
 		probeProgress.recordScoped(res.finding.Status, inScope)
 		return res
@@ -894,10 +896,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				serialSession := s
 				serialSession.cfg.Jobs = 1
 				serialSession.workerProcs = 0
-				replayed := serialSession.replay(ctx, probeJobs[i])
-				confirmed := serialSession.confirmSubprocessSurvivor(ctx, probeJobs[i], sourceResult{jobResult: replayed, replays: replayed.runs}, base)
+				confirmed := serialSession.confirmSubprocessSurvivor(ctx, probeJobs[i], probeResult(serialSession.replay(ctx, probeJobs[i])), base)
 				rechecked := confirmed.jobResult
 				item.replays += confirmed.replays
+				item.runs += confirmed.runs
+				rechecked.runs = item.runs
 				if ctx.Err() != nil {
 					probeRecheckProgress.stop()
 					s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, probeJobs: probeJobs[i:], probeResults: results[i:], sourcesPending: true})
@@ -910,7 +913,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				item.jobResult = rechecked
 			}
 			if probeTimeoutIsKill(item.jobResult) {
-				item.finding.Status, item.finding.Detail = "killed", "killed by timeout"
+				item.finding.Status, item.finding.Detail = "killed", timeoutKillDetail
 				item.timedOutKilled = true
 			}
 			probeRecheckProgress.record(item.finding.Status)
@@ -922,6 +925,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			}
 		}
 		report.Replays += item.replays
+		report.SourceRuns += item.runs
 		if item.resumed {
 			report.Resumed++
 			item.finding.StartLine, item.finding.EndLine = probeJobs[i].finding.StartLine, probeJobs[i].finding.EndLine
@@ -1030,7 +1034,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				}
 			}
 			if sourceTimeoutIsKill(item.jobResult) {
-				item.finding.Status, item.finding.Detail = "killed", "killed by timeout"
+				item.finding.Status, item.finding.Detail = "killed", timeoutKillDetail
 				item.timedOutKilled = true
 			}
 			sourceRecheckProgress.record(item.finding.Status)
@@ -1171,7 +1175,7 @@ func reportFromCheckpoint(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Warn != nil {
 		switch {
 		case !latest.Committed:
-			fmt.Fprintf(cfg.Warn, "warning: the latest checkpoint run was interrupted; showing %d cached verdict(s), remaining candidates are unevaluated (report marked incomplete)\n", len(saved))
+			fmt.Fprintf(cfg.Warn, "warning: the latest checkpoint run was interrupted; showing %d cached verdict(s), remaining candidates have no saved verdict (report marked incomplete)\n", len(saved))
 		case !completeRun:
 			fmt.Fprintln(cfg.Warn, "warning: checkpoint was written by an older version without a completion marker; report marked incomplete (rerun without --report-only to refresh it)")
 		default:
@@ -1214,6 +1218,9 @@ func reportFromCheckpoint(ctx context.Context, cfg Config) (Report, error) {
 		ignored: loadIgnoreDirectivesForFindings(roDir, legacyFindings),
 	}
 	report.Evaluation = "checkpoint-report"
+	if n, parseErr := strconv.Atoi(meta["sites"]); parseErr == nil && n > 0 {
+		report.Sites = n
+	}
 	for _, entry := range saved {
 		f := entry.Finding
 		if f.Status != "unreached" { // No test ran for it, so nothing was resumed.
@@ -1327,6 +1334,7 @@ func (s *session) finalizePartial(report *Report, st partialState) {
 		}
 		item := probeResults[i]
 		report.Replays += item.replays
+		report.SourceRuns += item.runs
 		if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
 			if item.resumed {
 				report.Resumed++
@@ -1384,6 +1392,7 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 			}
 			item := probeResults[i]
 			report.Replays += item.replays
+			report.SourceRuns += item.runs
 			if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
 				if item.resumed {
 					item.finding.StartLine, item.finding.EndLine = job.finding.StartLine, job.finding.EndLine
@@ -1726,11 +1735,12 @@ func (s *session) buildBaselineFailure(base commandResult, pkgLimit, buildLimit 
 			elapsedSec = float64(d.Round(10*time.Millisecond)) / float64(time.Second)
 		}
 		ps := BaselinePackageStatus{
-			Package:     pkg,
-			Status:      status,
-			ElapsedSec:  elapsedSec,
-			FailedTests: slices.Clone(base.pkgFailedTests[pkg]),
-			PanicLines:  slices.Clone(base.pkgPanicLines[pkg]),
+			Package:      pkg,
+			Status:       status,
+			ElapsedSec:   elapsedSec,
+			FailedTests:  slices.Clone(base.pkgFailedTests[pkg]),
+			PanicLines:   slices.Clone(base.pkgPanicLines[pkg]),
+			FailureLines: slices.Clone(base.pkgFailureLines[pkg]),
 		}
 		if status == "timed-out" || status == "interrupted" {
 			ps.TimedOutTests = slices.Clone(base.inflightByPkg[pkg])
@@ -1806,10 +1816,7 @@ func (s *session) buildBaselineFailure(base commandResult, pkgLimit, buildLimit 
 				sb.WriteString("\n    ")
 				sb.WriteString(line)
 			}
-			for _, line := range base.pkgFailureLines[ps.Package] {
-				if slices.Contains(ps.PanicLines, line) {
-					continue
-				}
+			for _, line := range ps.FailureLines {
 				sb.WriteString("\n    ")
 				sb.WriteString(line)
 			}
@@ -2403,6 +2410,9 @@ func checkpointReportMeta(report *Report) map[string]string {
 		if raw, err := json.Marshal(UnsupportedGoVersion{Message: report.UnsupportedGo.Message, Sites: report.UnsupportedGo.Sites}); err == nil && len(raw) < 2048 {
 			out["unsupported_go_version"] = string(raw)
 		}
+	}
+	if report.Sites > 0 {
+		out["sites"] = strconv.Itoa(report.Sites)
 	}
 	if report.Unreached > 0 {
 		out["unreached"] = strconv.Itoa(report.Unreached)
@@ -4062,7 +4072,7 @@ func (s *session) recordVerdict(r *Report, f Finding, timedOutKilled, ignored bo
 		}
 		s.killedIgnored[ignoreLocation{file: f.File, line: f.Line}]++
 	}
-	if (timedOutKilled || f.Detail == "killed by timeout") && f.Status == "killed" {
+	if f.Status == "killed" && (timedOutKilled || isTimeoutKill(f)) {
 		r.TimedOut++
 	}
 	r.add(f, s.cfg.KilledFindings)

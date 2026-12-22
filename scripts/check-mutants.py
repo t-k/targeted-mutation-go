@@ -116,6 +116,26 @@ mutants = {
         "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckFindsCollidersBeyondBudget$",
         "\t\t\tskipped = append(skipped, &results[i])\n", "",
     ),
+    "unconfirmed timeout kills are not saved": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestTimeoutCachePICT$",
+        "if isTimeoutKill(result.finding) && !timedOutKilled {", "if false {",
+    ),
+    "confirmed timeout kills are saved": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestTimeoutCachePICT$",
+        "if isTimeoutKill(result.finding) && !timedOutKilled {", "if isTimeoutKill(result.finding) {",
+    ),
+    "executable bit is part of the fingerprint": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestBatch2CheckpointNamesChangedFiles$",
+        "info.Mode().Perm()&0o111 != 0", "false",
+    ),
+    "audit sample alternates files": (
+        "internal/campaign/audit.go", "./internal/campaign", "^TestBatch2AuditSample",
+        "cmp.Or(a.fileRound-b.fileRound, byHash(a, b))", "cmp.Or(a.index-b.index, byHash(a, b))",
+    ),
+    "subprocess confirmation counts as a source run": (
+        "internal/campaign/subprocess_verify.go", "./internal/campaign", "^TestBatch2SubprocessConfirmationsAreSourceRuns$",
+        "\tres.runs += checked.runs\n", "\tres.replays += checked.runs\n",
+    ),
     "init panic needs a frame of the target module": (
         "internal/campaign/process.go", "./internal/campaign", "^TestBatch1InitPanicAttribution$",
         "!slices.ContainsFunc(res.initPanics, s.inTargetModule)", "len(res.initPanics) == 0",

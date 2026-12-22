@@ -31,8 +31,8 @@ Hidden ==
             \cup (IF ignored THEN {"gap"} ELSE {})
        ELSE {}
 
-\* Resume cache stores only cacheable verdicts (excludes timeout_kill, untested, unreached).
-ResumeCache == {"gap", "kill"}
+\* Resume cache stores only cacheable verdicts (excludes untested, unreached).
+ResumeCache == {"gap", "kill", "timeout_kill"}
 
 SavedIds ==
     IF KeepWithoutSince \/ since

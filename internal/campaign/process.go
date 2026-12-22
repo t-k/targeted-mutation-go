@@ -577,6 +577,7 @@ type commandOutput struct {
 	pkgFailedTests   map[string][]string
 	pkgFailureLines  map[string][]string
 	testOutputLines  map[string][]string
+	testStackFrames  map[string]*stackFrames
 	startedTests     []string
 	startedByPkg     map[string][]string
 	finishedTests    map[string]bool
@@ -911,6 +912,9 @@ func (o *commandOutput) finish() {
 		switch event.Action {
 		case "output":
 			trimmed := strings.TrimSpace(event.Output)
+			if o.noteStackLine(event.Package, event.Test, event.Output) {
+				break // Frames must not push out the test's own messages.
+			}
 			if trimmed != "" && !strings.HasPrefix(trimmed, "=== ") && !strings.HasPrefix(trimmed, "--- ") && !strings.HasPrefix(trimmed, "PASS") && !strings.HasPrefix(trimmed, "FAIL") {
 				key := event.Package + "\x00" + event.Test
 				if o.testOutputLines == nil {
@@ -950,9 +954,16 @@ func (o *commandOutput) finish() {
 						o.pkgFailedTests[event.Package] = append(o.pkgFailedTests[event.Package], event.Test)
 					}
 					key := event.Package + "\x00" + event.Test
-					for _, msg := range o.testOutputLines[key] {
+					var frames []string
+					if stack := o.testStackFrames[key]; stack != nil {
+						frames = stack.user
+					}
+					for _, msg := range slices.Concat(frames, o.testOutputLines[key]) {
 						if o.pkgFailureLines == nil {
 							o.pkgFailureLines = make(map[string][]string)
+						}
+						if slices.Contains(o.pkgPanicLines[event.Package], msg) {
+							continue // The summary prints panics separately.
 						}
 						if len(o.pkgFailureLines[event.Package]) < 5 && !slices.Contains(o.pkgFailureLines[event.Package], msg) {
 							o.pkgFailureLines[event.Package] = append(o.pkgFailureLines[event.Package], msg)
@@ -962,6 +973,7 @@ func (o *commandOutput) finish() {
 			}
 			if event.Action == "pass" || event.Action == "skip" || event.Action == "fail" {
 				delete(o.testOutputLines, event.Package+"\x00"+event.Test)
+				delete(o.testStackFrames, event.Package+"\x00"+event.Test)
 			}
 		}
 	}
@@ -986,6 +998,22 @@ func (o *commandOutput) finish() {
 			o.noteInitFrame(event.Package, event.Output)
 		}
 	}
+}
+
+// noteStackLine reports whether output is part of a goroutine dump printed
+// while test was running.
+func (o *commandOutput) noteStackLine(pkg, test, output string) bool {
+	key := pkg + "\x00" + test
+	if o.testStackFrames[key] == nil {
+		if !strings.HasPrefix(output, "goroutine ") {
+			return false
+		}
+		if o.testStackFrames == nil {
+			o.testStackFrames = make(map[string]*stackFrames)
+		}
+		o.testStackFrames[key] = &stackFrames{}
+	}
+	return o.testStackFrames[key].consume(pkg, output)
 }
 
 func (o *commandOutput) recordBinary(line string) {

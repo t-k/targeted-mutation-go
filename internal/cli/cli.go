@@ -362,7 +362,7 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		return 1
 	}
 	if report.Interrupted {
-		fmt.Fprintf(safeErr, "warning: interrupted; wrote partial report (%d unevaluated)\n", report.Unevaluated)
+		fmt.Fprintf(safeErr, "warning: interrupted; wrote partial report (%s)\n", unfinishedCounts(report))
 	}
 	if report.KillGraceExpired > 0 && !cfg.Quiet {
 		fmt.Fprintf(safeErr, "warning: %d process(es) exceeded --kill-grace (%s) and required SIGKILL (raise --kill-grace or handle SIGTERM in TestMain)\n",
@@ -494,6 +494,17 @@ func validateReportFormat(format string, markdownSummary bool) error {
 	return nil
 }
 
+// unfinishedCounts names both counts, because candidates can lack a verdict
+// although all of them ran: a timeout still waiting for its serial recheck is
+// incomplete, not unevaluated.
+func unfinishedCounts(report campaign.Report) string {
+	counts := fmt.Sprintf("%d unevaluated", report.Unevaluated)
+	if report.Incomplete > 0 {
+		counts += fmt.Sprintf(", %d incomplete", report.Incomplete)
+	}
+	return counts
+}
+
 func exitCodeForReport(report campaign.Report, isBaselineCmd, ignoreLikelyEquiv bool) int {
 	if report.Incomplete != 0 {
 		return 3
@@ -601,11 +612,11 @@ func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix st
 	if finding.Expression != "" {
 		fmt.Fprintf(text, "  expression: %s\n", SanitizeInline(finding.Expression))
 	}
-	if finding.Mutation != "" {
+	if mutation := finding.MutationText(); mutation != "" {
 		if finding.Evidence != "" {
-			fmt.Fprintf(text, "  mutation: %s [%s]\n", SanitizeInline(finding.Mutation), SanitizeInline(finding.Evidence))
+			fmt.Fprintf(text, "  mutation: %s [%s]\n", SanitizeInline(mutation), SanitizeInline(finding.Evidence))
 		} else {
-			fmt.Fprintf(text, "  mutation: %s\n", SanitizeInline(finding.Mutation))
+			fmt.Fprintf(text, "  mutation: %s\n", SanitizeInline(mutation))
 		}
 	}
 	if len(finding.Interval) == 2 {
@@ -747,9 +758,9 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 				for _, sub := range subs {
 					subLoc := reporting.FormatLocation(SanitizeInline(sub.File), sub.Line, sub.Column)
 					if sub.ID != "" {
-						fmt.Fprintf(&text, "    - %s: %s (id: %s)\n", subLoc, SanitizeInline(sub.Mutation), SanitizeInline(sub.ID))
+						fmt.Fprintf(&text, "    - %s: %s (id: %s)\n", subLoc, SanitizeInline(sub.MutationText()), SanitizeInline(sub.ID))
 					} else {
-						fmt.Fprintf(&text, "    - %s: %s\n", subLoc, SanitizeInline(sub.Mutation))
+						fmt.Fprintf(&text, "    - %s: %s\n", subLoc, SanitizeInline(sub.MutationText()))
 					}
 				}
 			}

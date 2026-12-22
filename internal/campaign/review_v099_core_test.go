@@ -505,12 +505,16 @@ func TestReviewV099CacheableResultRejectsEnvironmentKills(t *testing.T) {
 	if cacheableResult(signal, false) {
 		t.Fatal("signal kill must not be cached")
 	}
-	if cacheableResult(killed, true) {
-		t.Fatal("timeout kill must not be cached")
+	timedOut := jobResult{finding: Finding{Status: "killed", Detail: timeoutKillDetail}}
+	if !cacheableResult(timedOut, true) {
+		t.Fatal("a timeout kill confirmed without other workers must be cacheable")
 	}
-	byDetail := jobResult{finding: Finding{Status: "killed", Detail: "killed by timeout"}}
-	if cacheableResult(byDetail, false) {
-		t.Fatal("killed-by-timeout detail must not be cached")
+	if cacheableResult(timedOut, false) {
+		t.Fatal("a timeout kill without confirmation must not be cached")
+	}
+	timedOut.signalKilled = true
+	if cacheableResult(timedOut, true) {
+		t.Fatal("a signal kill must not be cached, whatever its detail says")
 	}
 	if cacheableResult(jobResult{finding: Finding{Status: "timeout"}}, false) {
 		t.Fatal("timeout verdict must not be cached")

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -184,7 +185,7 @@ func validMetadataKey(key string) bool {
 	return len(key) <= 256 && utf8.ValidString(key) && !strings.ContainsFunc(key, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
-const checkpointFingerprintVersion = "tmt-go-checkpoint-v5"
+const checkpointFingerprintVersion = "tmt-go-checkpoint-v6"
 
 func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (string, map[string]string, error) {
 	state := sha256.New()
@@ -278,22 +279,24 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	toolSum := hex.EncodeToString(toolState.Sum(nil))
 	writeHash(state, toolSum)
 	metadata["tool_hash"] = toolSum[:16]
-	filesSum, err := s.fingerprintInputs(ctx, filepath.Clean(journalPath), realWorkspace, cfg.CheckpointInclude)
+	filesSum, fileDigests, err := s.fingerprintInputs(ctx, filepath.Clean(journalPath), realWorkspace, cfg.CheckpointInclude)
 	if err != nil {
 		return "", nil, err
 	}
 	writeHash(state, filesSum)
 	metadata["files_hash"] = filesSum[:16]
+	metadata[checkpoint.FileDigestsKey] = fileDigests
 	return hex.EncodeToString(state.Sum(nil)), metadata, nil
 }
 
 // fingerprintInputs hashes every file whose change can alter a verdict: the
 // dependency inputs go list names, the other files of the local modules, and
-// the --checkpoint-include paths.
-func (s *session) fingerprintInputs(ctx context.Context, journal, realWorkspace string, includes []string) (string, error) {
+// the --checkpoint-include paths. It also returns short digests of the project's
+// own files, which only serve to name the changed ones in an error.
+func (s *session) fingerprintInputs(ctx context.Context, journal, realWorkspace string, includes []string) (string, string, error) {
 	listed, err := s.dependencyInputs(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	required := listed.required
 	for _, path := range []string{s.env.GOWORK, s.env.GOMOD} {
@@ -303,12 +306,12 @@ func (s *session) fingerprintInputs(ctx context.Context, journal, realWorkspace 
 	}
 	roots, err := s.localModuleRoots(ctx, listed.roots, realWorkspace)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	collector := s.newFixtureCollector(journal, realWorkspace, roots, listed.packageDirs)
 	for _, root := range roots {
 		if err := collector.collectModule(ctx, root); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	for _, path := range listed.ignored {
@@ -318,15 +321,16 @@ func (s *session) fingerprintInputs(ctx context.Context, journal, realWorkspace 
 	}
 	for _, path := range includes {
 		if err := collector.collectInclude(ctx, path); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	state := sha256.New()
-	if err := collector.writeTo(ctx, state, required); err != nil {
-		return "", err
+	digests, err := collector.writeTo(ctx, state, required)
+	if err != nil {
+		return "", "", err
 	}
 	collector.warn(s.cfg.Warn)
-	return hex.EncodeToString(state.Sum(nil)), nil
+	return hex.EncodeToString(state.Sum(nil)), digests, nil
 }
 
 func hashFile(state hash.Hash, path string) error {
@@ -393,7 +397,9 @@ func hashRegularFile(state hash.Hash, path string) error {
 		return err
 	}
 	writeHash(state, path)
-	writeHash(state, info.Mode().String())
+	// The other permission bits follow the umask of whoever wrote the file and
+	// do not change what a test reads or runs.
+	writeHash(state, strconv.FormatBool(info.Mode().Perm()&0o111 != 0))
 	writeHash(state, string(contents.Sum(nil)))
 	return nil
 }
@@ -448,7 +454,7 @@ func provisionalKillKey(key string) string { return key + ":parallel-kill" }
 func (s *session) lookupCachedEdit(f Finding, key string) (checkpointFinding, string, bool) {
 	for _, candidate := range []string{key, provisionalKillKey(key)} {
 		saved, ok := s.journal.Get(candidate)
-		if ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout" {
+		if ok && saved.ID == f.ID && checkpointVerdict(saved.Status) {
 			return saved, candidate, true
 		}
 	}
@@ -480,7 +486,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		if restored.EndLine == 0 {
 			restored.EndLine = f.EndLine
 		}
-		return sourceResult{jobResult: jobResult{finding: restored}, resumed: true, provisional: saved.ParallelKill}
+		return sourceResult{jobResult: jobResult{finding: restored}, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
 	}
 	result := run()
 	if cacheableResult(result.jobResult, result.timedOutKilled) {
@@ -496,11 +502,23 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 }
 
 // cacheableResult reports whether a verdict may be persisted for reuse by a
-// resumed campaign. Kills caused by an external signal (OOM killer, a parent
-// sending SIGKILL) or by a timeout are environment-dependent and must be
-// re-evaluated, on every path that stores results.
+// resumed campaign, on every path that stores results. A kill caused by an
+// external signal (OOM killer, a parent sending SIGKILL) depends on the
+// environment and must be evaluated again. So must a timeout, unless a run
+// without other workers exceeded the deadline as well: timedOutKilled is set
+// only by that confirmation. --timeout and --timeout-recheck are part of the
+// fingerprint, so a confirmed timeout is never reused under other limits.
 func cacheableResult(result jobResult, timedOutKilled bool) bool {
-	return result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled && !timedOutKilled && result.finding.Detail != "killed by timeout"
+	if isTimeoutKill(result.finding) && !timedOutKilled {
+		return false
+	}
+	return result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled
+}
+
+const timeoutKillDetail = "killed by timeout"
+
+func isTimeoutKill(f Finding) bool {
+	return f.Status == "killed" && f.Detail == timeoutKillDetail
 }
 
 func (s *session) warnTornCheckpointTail(path string) {

@@ -32,6 +32,14 @@ type sourceResult struct {
 	provisional bool
 }
 
+// probeResult counts the runs of a probe replay as replays, which leaves runs
+// for source edits.
+func probeResult(replayed jobResult) sourceResult {
+	result := sourceResult{jobResult: replayed, replays: replayed.runs}
+	result.runs = 0
+	return result
+}
+
 func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reached []*consumer, baseline commandResult) sourceResult {
 	site := job.edit.Site
 	if len(reached) == 0 {
@@ -42,7 +50,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		}
 		res := sourceResult{jobResult: s.runSource(ctx, job, baseline)}
 		if res.finding.Status == "timeout" && res.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			res.finding.Status, res.finding.Detail = "killed", "killed by timeout"
+			res.finding.Status, res.finding.Detail = "killed", timeoutKillDetail
 			res.timedOutKilled = true
 		}
 		return res
@@ -110,7 +118,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		result.jobResult = s.runSource(ctx, job, baseline)
 		result.replays = replays
 		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
+			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
 			result.timedOutKilled = true
 		}
 		return result
@@ -122,7 +130,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 			return result
 		}
 		if replayed.activatedChanged && replayed.deadlineExceeded && s.cfg.Jobs == 1 {
-			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
+			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
 			result.timedOutKilled = true
 			return result
 		}
@@ -131,14 +139,14 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		}
 		result.jobResult = s.runSource(ctx, job, baseline)
 		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 {
-			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
+			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
 			result.timedOutKilled = true
 		}
 	default:
 		// An unconfirmed probe verdict must be resolved using the actual edit.
 		result.jobResult = s.runSource(ctx, job, baseline)
 		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
+			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
 			result.timedOutKilled = true
 		}
 	}

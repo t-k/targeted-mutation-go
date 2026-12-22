@@ -189,8 +189,8 @@ func WriteSARIF(w io.Writer, report campaign.Report, id func(campaign.Finding) s
 
 func sarifText(title string, finding campaign.Finding) string {
 	parts := []string{title}
-	if finding.Expression != "" || finding.Mutation != "" {
-		parts = append(parts, "Original expression\n"+finding.Expression+"\nMutation\n"+finding.Mutation)
+	if mutation := finding.MutationText(); finding.Expression != "" || mutation != "" {
+		parts = append(parts, "Original expression\n"+finding.Expression+"\nMutation\n"+mutation)
 	}
 	if len(finding.Interval) == 2 {
 		lo, hi := finding.Interval[0], finding.Interval[1]

@@ -410,8 +410,7 @@ func (s *session) withTestPackage(targetPkg, testPkg string) *session {
 
 func (s *session) probeRecheck(ctx context.Context, job probeJob, result sourceResult, base commandResult) recheckJob {
 	replay := func(s *session, job probeJob) sourceResult {
-		replayed := s.replay(ctx, job)
-		return s.confirmSubprocessSurvivor(ctx, job, sourceResult{jobResult: replayed, replays: replayed.runs}, base)
+		return s.confirmSubprocessSurvivor(ctx, job, probeResult(s.replay(ctx, job)), base)
 	}
 	recheck := recheckJob{finding: job.finding, site: job.site, reached: job.consumers,
 		rerun: func(s *session) sourceResult { return replay(s, job) }}

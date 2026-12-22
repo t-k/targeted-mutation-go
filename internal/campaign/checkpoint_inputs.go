@@ -3,6 +3,8 @@ package campaign
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/t-k/targeted-mutation-go/internal/checkpoint"
 )
 
 // ValidateCheckpointInputs checks --checkpoint-include and --checkpoint-exclude
@@ -472,19 +476,31 @@ func (c *fixtureCollector) noteUnreadable(path string, cause error) {
 	c.unreadable = append(c.unreadable, path)
 }
 
-// writeTo hashes required files and everything collected, in path order.
-func (c *fixtureCollector) writeTo(ctx context.Context, state hash.Hash, required []string) error {
+// writeTo hashes required files and everything collected, in path order. It
+// returns the digests of the project's own files for the journal header.
+func (c *fixtureCollector) writeTo(ctx context.Context, state hash.Hash, required []string) (string, error) {
+	digests := c.newFileDigests()
+	add := func(path string, write func(hash.Hash) error) error {
+		file := sha256.New()
+		if err := write(file); err != nil {
+			return err
+		}
+		sum := hex.EncodeToString(file.Sum(nil))
+		writeHash(state, sum)
+		digests.add(path, sum)
+		return nil
+	}
 	hashed := make(map[string]bool, len(required))
 	for _, path := range sortedUnique(required) {
 		if err := ctx.Err(); err != nil {
-			return err
+			return "", err
 		}
 		if path == c.journal {
 			continue
 		}
 		hashed[path] = true
-		if err := hashFile(state, path); err != nil {
-			return err
+		if err := add(path, func(file hash.Hash) error { return hashFile(file, path) }); err != nil {
+			return "", err
 		}
 	}
 	paths := make([]string, 0, len(c.files))
@@ -496,11 +512,11 @@ func (c *fixtureCollector) writeTo(ctx context.Context, state hash.Hash, require
 	slices.Sort(paths)
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
-			return err
+			return "", err
 		}
-		if err := hashRegularFile(state, path); err != nil {
+		if err := add(path, func(file hash.Hash) error { return hashRegularFile(file, path) }); err != nil {
 			if c.files[path] {
-				return err
+				return "", err
 			}
 			c.noteUnreadable(path, err)
 		}
@@ -511,14 +527,49 @@ func (c *fixtureCollector) writeTo(ctx context.Context, state hash.Hash, require
 	}
 	slices.Sort(noted)
 	for _, path := range noted {
-		writeHash(state, "note")
-		writeHash(state, path)
-		for _, field := range c.notes[path] {
-			writeHash(state, field)
-		}
+		_ = add(path, func(file hash.Hash) error {
+			writeHash(file, "note")
+			writeHash(file, path)
+			for _, field := range c.notes[path] {
+				writeHash(file, field)
+			}
+			return nil
+		})
 	}
-	return nil
+	return digests.encode(), nil
 }
+
+// fileDigests collects the digests of files inside the local modules and the
+// included paths. Files of the toolchain and of downloaded modules are left out:
+// the Go version and go.mod already name a change there.
+type fileDigests struct {
+	collector *fixtureCollector
+	dirs      map[string]string
+	sums      map[string]string
+}
+
+func (c *fixtureCollector) newFileDigests() *fileDigests {
+	return &fileDigests{collector: c, dirs: make(map[string]string), sums: make(map[string]string)}
+}
+
+func (d *fileDigests) add(path, sum string) {
+	c := d.collector
+	dir := filepath.Dir(path)
+	real, known := d.dirs[dir]
+	if !known {
+		real = canonicalScopePath(dir)
+		d.dirs[dir] = real
+	}
+	real = filepath.Join(real, filepath.Base(path))
+	if !c.files[path] && (!c.insideModule(real) || slices.ContainsFunc(c.caches, func(cache string) bool { return isStrictAncestorDir(cache, real) })) {
+		return
+	}
+	// A symlink has one digest for its target string and one for the contents.
+	name := relScopePath(c.dir, real)
+	d.sums[name] = stableHash(d.sums[name], sum)
+}
+
+func (d *fileDigests) encode() string { return checkpoint.EncodeFileDigests(d.sums) }
 
 func (c *fixtureCollector) warn(out io.Writer) {
 	if out == nil {
