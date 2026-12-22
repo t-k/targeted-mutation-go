@@ -49,12 +49,16 @@ func (s *session) verifySourceWitnesses(ctx context.Context, report *Report) {
 	}
 	var candidates []eligibleCandidate
 	for _, idx := range allCandidates {
-		if len(candidates) >= 8 {
-			break
+		if len(candidates) >= maxSourceWitnessCandidates {
+			// Planning parses the whole package, so the rest is not examined.
+			s.explainMissingWitness(&report.Findings[idx], fmt.Sprintf("only the first %d eligible source survivors are tried; narrow the run with --lines", maxSourceWitnessCandidates))
+			continue
 		}
-		calls := sourceWitnessCalls(jobs[report.Findings[idx].ID])
+		calls, blocker := planSourceWitness(jobs[report.Findings[idx].ID])
 		if len(calls) > 0 {
 			candidates = append(candidates, eligibleCandidate{index: idx, calls: calls})
+		} else {
+			s.explainMissingWitness(&report.Findings[idx], blocker)
 		}
 	}
 	type result struct {
@@ -73,8 +77,33 @@ func (s *session) verifySourceWitnesses(ctx context.Context, report *Report) {
 			report.Incomplete++
 		} else {
 			f.SourceWitness = tested.witness
+			if tested.witness == nil && ctx.Err() == nil {
+				s.explainMissingWitness(f, fmt.Sprintf("none of the %d calls tried gave a verified difference", len(candidates[i].calls)))
+			}
 		}
 	}
+}
+
+const maxSourceWitnessCandidates = 8
+
+// explainMissingWitness records why --verify-witnesses offers no test for a gap.
+func (s *session) explainMissingWitness(f *Finding, reason string) {
+	if s.cfg.VerifyWitnesses {
+		appendFindingDetail(f, "witness not synthesized: "+reason)
+	}
+}
+
+// probeWitnessBlocker returns why a comparison gap has no call to verify.
+func probeWitnessBlocker(f Finding, site *target.Site) string {
+	switch {
+	case f.Status == "assertion-gap":
+		return "the tests already produce a distinguishing value; pass --suggest-assertions to find the missing check"
+	case site.Domain == nil:
+		return "only comparisons of an integer with a constant are supported"
+	case site.WitnessBlocker != "":
+		return site.WitnessBlocker
+	}
+	return "no distinguishing input is known"
 }
 
 func sourceWitnessPriority(rule string) int {
@@ -93,12 +122,18 @@ func (s *session) verifyWitnesses(ctx context.Context, report *Report, probes []
 	}
 	groups := make(map[string][]witnessJob)
 	for i, finding := range report.Findings {
-		want := finding.Status == "input-gap" && s.cfg.VerifyWitnesses || finding.Status == "assertion-gap" && s.cfg.SuggestAssertions
-		if !want || finding.Witness == nil || finding.Witness.Call == "" {
+		probe, ok := byID[finding.ID]
+		if !ok || finding.Status != "input-gap" && finding.Status != "assertion-gap" {
 			continue
 		}
-		probe, ok := byID[finding.ID]
-		if !ok {
+		if finding.Witness == nil || finding.Witness.Call == "" {
+			// --suggest-assertions explains assertion gaps itself.
+			if finding.Status == "input-gap" || !s.cfg.SuggestAssertions {
+				s.explainMissingWitness(&report.Findings[i], probeWitnessBlocker(finding, probe.site))
+			}
+			continue
+		}
+		if finding.Status == "input-gap" && !s.cfg.VerifyWitnesses || finding.Status == "assertion-gap" && !s.cfg.SuggestAssertions {
 			continue
 		}
 		dir := filepath.Dir(probe.site.File)

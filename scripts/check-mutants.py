@@ -144,6 +144,26 @@ mutants = {
         "internal/campaign/campaign.go", "./internal/campaign", "^TestDogfoodV094OldGoVersionNoticeAndListRequireReached$",
         "report.Incomplete += unsupported.Sites", "report.Incomplete += 0",
     ),
+    "suggestion search keeps the tests of a failed batch": (
+        "internal/campaign/suggestion_search.go", "./internal/campaign", "^TestBatch3AssertionSearchMissesNothing$",
+        "if seen == siteClean {", "if seen != siteInfected {",
+    ),
+    "skipped tests stay out of test binaries": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestSkipTestPICT$",
+        'args = append(args, "-test.skip="+s.cfg.SkipTest)', "_ = args",
+    ),
+    "skipped tests stay out of go test": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestSkipTestPICT$",
+        'flags = append(flags, "-skip="+s.cfg.SkipTest)', "_ = flags",
+    ),
+    "skip expression does not hide generated witness tests": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestBatch3SkipTestKeepsWitnesses$",
+        '\tunfiltered.cfg.SkipTest = ""\n', "",
+    ),
+    "formatted program names may be executed": (
+        "internal/campaign/coverage.go", "./internal/campaign", "^TestBatch3ProgramNameReadsAreNotSubprocessTests$",
+        'if receiver.Name != "fmt" {', "if true {",
+    ),
 }
 
 

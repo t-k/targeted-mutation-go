@@ -4,8 +4,18 @@
 
 These fixes can change exit codes: gaps that were missed before now exit with `2`, and the default mode exits with `3` instead of `0` for modules that declare a Go version below 1.18.
 
+### Added
+
+- `--skip-test <REGEX>` (`.tmt.toml`: `skip_test`) leaves tests out of every run, like `go test -skip`. It can be combined with `--test`.
+- JSON and JSONL reports have `timings`, the wall-clock seconds of each phase.
+- `--verify-witnesses` says why a gap has no synthesized test, for example because methods and generic functions are not supported.
+- `--emit-todos` stubs contain the known distinguishing input and threshold interval.
+- A warning when an `--exclude-file` pattern matches no file of the selected packages.
+
 ### Changed
 
+- `--suggest-assertions` runs halves of a large test suite together instead of trying the first 32 tests by name, so it finds a single matching test among thousands. Suites small enough to try every test behave as before.
+- Tests that only compare or print `os.Args[0]`, or name a flag set with it, no longer count as tests that spawn subprocesses.
 - The default mode no longer reports a module that declares a Go version below 1.18 as clean. Probes cannot evaluate it, so every format says that its comparison sites were not evaluated and points to `--full` and `--source-only`, JSON has `"evaluation": "unsupported-go-version"` and `unsupported_go_version`, and the exit code is `3`. `--full`, `--source-only` and `--list` are unchanged.
 - With `--jobs` above 1, verdicts that a collision between parallel test processes can explain are rechecked serially. If a verdict changes, a warning on `stderr` names the tests and suggests `--jobs 1`.
 - `--checkpoint` reuses `killed by timeout` verdicts that a run without other workers confirmed, so a resumed campaign does not wait for the same timeouts again. Unconfirmed timeouts and external signal kills are still evaluated again.

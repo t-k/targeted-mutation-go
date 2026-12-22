@@ -314,6 +314,9 @@ type Site struct {
 	Callable                string
 	Arguments               []string
 	InputArgument           int
+	// WitnessBlocker says why Callable is empty for a comparison with a
+	// constant integer: what keeps a direct call from choosing the operand.
+	WitnessBlocker          string
 	Reversed, String        bool
 	Float, Margin           bool
 	Duration                bool
@@ -1495,8 +1498,9 @@ func makeIntegerSite(site *Site, expr *ast.BinaryExpr, fn *ast.FuncDecl, stack [
 	site.HTTPClientStatusCode = isHTTPClientStatusCode(variable, fn, pkg.TypesInfo)
 	site.Domain = &domain
 	constrainOperand(site.Domain, variable, pkg.TypesInfo, bits)
-	if id := directWitnessIdent(variable, pkg.TypesInfo); id != nil && directReturn(fn, expr) {
-		findCallArguments(site, id, fn, pkg.TypesInfo)
+	site.WitnessBlocker = directReturnBlocker(fn, expr)
+	if site.WitnessBlocker == "" {
+		site.WitnessBlocker = findCallArguments(site, directWitnessIdent(variable, pkg.TypesInfo), fn, pkg.TypesInfo)
 	}
 	return true
 }
@@ -2276,29 +2280,51 @@ func stringOperands(expr *ast.BinaryExpr, info *types.Info) bool {
 		(types.Identical(left.Type, right.Type) || right.Type == types.Typ[types.UntypedString] && right.Value != nil)
 }
 
-func directReturn(fn *ast.FuncDecl, expr *ast.BinaryExpr) bool {
-	if fn.Recv != nil || fn.Type.TypeParams != nil || len(fn.Body.List) != 1 {
-		return false
+// directReturnBlocker returns why calling fn does not directly return the value
+// of expr, or "" if it does.
+func directReturnBlocker(fn *ast.FuncDecl, expr *ast.BinaryExpr) string {
+	switch {
+	case fn.Recv != nil:
+		return "methods are not supported"
+	case fn.Type.TypeParams != nil:
+		return "generic functions are not supported"
 	}
-	statement, ok := fn.Body.List[0].(*ast.ReturnStmt)
-	return ok && len(statement.Results) == 1 && ast.Unparen(statement.Results[0]) == expr
+	if len(fn.Body.List) == 1 {
+		statement, ok := fn.Body.List[0].(*ast.ReturnStmt)
+		if ok && len(statement.Results) == 1 && ast.Unparen(statement.Results[0]) == expr {
+			return ""
+		}
+	}
+	return "the function does more than return this comparison"
 }
 
-func findCallArguments(site *Site, input *ast.Ident, fn *ast.FuncDecl, info *types.Info) {
-	object := info.Uses[input]
-	if fn.Name.Name == "_" || object == nil || fn.Type.Params.NumFields() > 8 {
-		return
+// findCallArguments fills in the call that passes a chosen value as input. It
+// returns why there is no such call, or "".
+func findCallArguments(site *Site, input *ast.Ident, fn *ast.FuncDecl, info *types.Info) string {
+	const notParameter = "the compared operand is not a parameter of the function"
+	if input == nil {
+		return notParameter
 	}
+	object := info.Uses[input]
+	switch {
+	case object == nil:
+		return notParameter
+	case fn.Name.Name == "_":
+		return "the function has no name"
+	case fn.Type.Params.NumFields() > 8:
+		return "the function has more than 8 parameters"
+	}
+	const notScalar = "a parameter is unnamed or not a basic scalar"
 	var args []string
 	index := -1
 	for _, field := range fn.Type.Params.List {
 		typ := info.TypeOf(field.Type)
 		if typ == nil || len(field.Names) == 0 {
-			return
+			return notScalar
 		}
 		basic, ok := typ.Underlying().(*types.Basic)
 		if !ok {
-			return
+			return notScalar
 		}
 		var zero string
 		switch {
@@ -2309,7 +2335,7 @@ func findCallArguments(site *Site, input *ast.Ident, fn *ast.FuncDecl, info *typ
 		case basic.Info()&types.IsBoolean != 0:
 			zero = "0 != 0"
 		default:
-			return
+			return notScalar
 		}
 		for _, name := range field.Names {
 			if info.Defs[name] == object {
@@ -2318,9 +2344,11 @@ func findCallArguments(site *Site, input *ast.Ident, fn *ast.FuncDecl, info *typ
 			args = append(args, zero)
 		}
 	}
-	if index >= 0 {
-		site.Callable, site.Arguments, site.InputArgument = fn.Name.Name, args, index
+	if index < 0 {
+		return notParameter
 	}
+	site.Callable, site.Arguments, site.InputArgument = fn.Name.Name, args, index
+	return ""
 }
 
 func operator(op token.Token) analysis.Operator {

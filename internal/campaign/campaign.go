@@ -35,6 +35,7 @@ type Config struct {
 	TestPatterns            []string
 	Lines                   []string
 	TestRun                 string
+	SkipTest                string
 	ExcludeRules            []string
 	ExcludeFiles            []string
 	List                    bool
@@ -244,6 +245,15 @@ func buildCapabilities(cfg Config) *Capabilities {
 }
 
 func Run(ctx context.Context, cfg Config) (Report, error) {
+	clock := newPhaseClock()
+	report, err := run(ctx, cfg, clock)
+	if !cfg.ReportOnly { // rendering a checkpoint runs none of the phases
+		report.Timings = clock.finish()
+	}
+	return report, err
+}
+
+func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	if cfg.Quiet {
 		cfg.Warn = nil
 	} else if cfg.Warn != nil {
@@ -300,6 +310,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		return report, err
 	}
 	if err := validateExcludeRules(cfg.ExcludeRules); err != nil {
+		return report, err
+	}
+	if err := ValidateSkipTest(cfg.SkipTest); err != nil {
 		return report, err
 	}
 	if cfg.Checkpoint != "" {
@@ -447,6 +460,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	report.WorkspaceDirs = s.collectWorkspaceDirs()
 	report.Scoped = (s.idRoot != "" && filepath.Clean(s.idRoot) != filepath.Clean(s.cfg.Dir)) || len(s.cfg.TestPatterns) > 0
 	s.replacements = s.collect(reversions)
+	s.warnUnmatchedExcludeFiles()
 	for _, site := range s.sites {
 		if !site.IsSchemata() {
 			report.Sites++
@@ -547,6 +561,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			coverPath = filepath.Join(scratch, "baseline.cover")
 		}
 	}
+	clock.enter(&clock.timings.Baseline)
 	base := baselineConfig.runWithInfraRetries(ctx, "ordinary Go test baseline", func() commandResult {
 		if coverPath != "" {
 			_ = os.Remove(coverPath)
@@ -554,6 +569,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		return baselineConfig.goTest(ctx, "", s.testPatterns()...)
 	})
+	clock.enter(nil)
 	if base.kind != "passed" {
 		bf, msg := s.buildBaselineFailure(base, baselineConfig.cfg.Timeout, baselineConfig.cfg.BuildTimeout)
 		report.Evaluation = "baseline-failed"
@@ -573,6 +589,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if s.cfg.TestRun != "" {
 		if err := validateTestRunMatch(s.cfg.TestRun, base.inventory); err != nil {
+			if s.cfg.SkipTest != "" {
+				err = fmt.Errorf("%w; --skip-test %q also applies", err, s.cfg.SkipTest)
+			}
 			return report, err
 		}
 	}
@@ -617,7 +636,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			s.weakenedActive = false
 		} else {
 			var skippedIncompatible bool
+			clock.enter(&clock.timings.PreviousTests)
 			prechecked, skippedIncompatible, err = s.precheckPreviousTests(ctx, &report, previous, priorOverlayPkgs, hasProdChanges)
+			clock.enter(nil)
 			if err != nil {
 				if ctx.Err() != nil {
 					s.finalizePartial(&report, partialState{sourcesPending: true, beforePlan: true})
@@ -682,11 +703,15 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			targetCount = len(s.sources)
 		}
 		if !allSkipped {
+			hint := "pass --test-package <PKG> or --test-package importers to run tests from another package"
+			if s.cfg.SkipTest != "" {
+				hint = fmt.Sprintf("check --skip-test %q, or %s", s.cfg.SkipTest, hint)
+			}
 			if s.cfg.RequireTests || s.cfg.RequireReached {
-				return report, fmt.Errorf("0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package", targetCount)
+				return report, fmt.Errorf("0 tests ran for %d target site(s)/candidate(s); %s", targetCount, hint)
 			}
 			if s.cfg.Warn != nil {
-				fmt.Fprintf(s.cfg.Warn, "warning: 0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package\n", targetCount)
+				fmt.Fprintf(s.cfg.Warn, "warning: 0 tests ran for %d target site(s)/candidate(s); %s\n", targetCount, hint)
 			}
 			if len(previous) == 0 {
 				report.Evaluation = "no-tests"
@@ -715,7 +740,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					fmt.Fprintf(s.cfg.Warn, "note: checking %d scoped + %d unchanged candidate(s) for weakened tests since %s (pass --no-weakened-tests to check changed lines only)\n",
 						scopedCand, unchCand, s.cfg.Since)
 				}
-				if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, nil, true, prechecked, hasProdChanges); err != nil {
+				clock.enter(&clock.timings.PreviousTests)
+				err := s.comparePrevious(ctx, &report, productionScope, previous, reached, nil, true, prechecked, hasProdChanges)
+				clock.enter(nil)
+				if err != nil {
 					if ctx.Err() != nil {
 						s.finalizePartial(&report, partialState{reached: reached})
 						return report, nil
@@ -743,6 +771,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	if len(s.sites) > 0 {
+		clock.enter(&clock.timings.Build)
 		for _, replacement := range s.replacements {
 			if replacement.Synthetic {
 				if _, err := os.Lstat(replacement.Path); !os.IsNotExist(err) {
@@ -759,6 +788,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			return report, err
 		}
 	}
+	clock.enter(nil)
 	reached := s.reachedConsumers()
 	var allObserved []Finding
 	probeJobs, planErr := s.plan(&report, reached, &allObserved)
@@ -848,6 +878,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	probeProgress := startSplitProgress(s.cfg.Warn, "probe replays", scopedProbeReplays, weakenedProbeReplays)
+	clock.enter(&clock.timings.Probe)
 	probeStart := time.Now()
 	results := parallel(ctx, cfg.Jobs, len(probeJobs), func(i int) sourceResult {
 		job := probeJobs[i]
@@ -866,6 +897,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, probeJobs: probeJobs, probeResults: results, sourcesPending: true})
 		return report, nil
 	}
+	clock.enter(&clock.timings.Recheck)
 	if err := s.recheckParallelResults(ctx, time.Since(probeStart), results, func(i int) recheckJob {
 		return s.probeRecheck(ctx, probeJobs[i], results[i], base)
 	}); err != nil {
@@ -945,6 +977,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	sourceProgress := startSplitProgress(s.cfg.Warn, "source mutations", scopedSources, weakenedSources)
+	clock.enter(&clock.timings.Source)
 	sourceStart := time.Now()
 	sourceResults := parallel(ctx, cfg.Jobs, len(s.sources), func(i int) sourceResult {
 		job := s.sources[i]
@@ -968,6 +1001,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, sourceJobs: s.sources, sourceResults: sourceResults})
 		return report, nil
 	}
+	clock.enter(&clock.timings.Recheck)
 	if err := s.recheckParallelResults(ctx, time.Since(sourceStart), sourceResults, func(i int) recheckJob {
 		return s.sourceRecheck(ctx, s.sources[i], reached, sourceResults[i], base)
 	}); err != nil {
@@ -1064,7 +1098,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.recordFinding(&report, item.finding, item.timedOutKilled)
 	}
 	sourceRecheckProgress.stop()
+	clock.enter(nil)
 	if cfg.Audit != 0 {
+		clock.enter(&clock.timings.Audit)
 		beforeAuditLen := len(report.Findings)
 		if err := s.auditProbes(ctx, &report, probeJobs, results, sourceResults, base); err != nil {
 			if ctx.Err() != nil {
@@ -1078,6 +1114,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	if len(previous) != 0 {
+		clock.enter(&clock.timings.PreviousTests)
 		if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, allObserved, false, prechecked, hasProdChanges); err != nil {
 			if ctx.Err() != nil {
 				s.finalizePartial(&report, partialState{reached: reached, observed: allObserved})
@@ -1085,6 +1122,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			}
 			return report, err
 		}
+	}
+	if cfg.VerifyWitnesses || cfg.SuggestAssertions {
+		clock.enter(&clock.timings.Witness)
 	}
 	if cfg.SuggestAssertions {
 		s.suggestAssertions(ctx, &report, probeJobs)
@@ -1094,6 +1134,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.verifySourceWitnesses(ctx, &report)
 		report.WitnessFiles = MergeSourceWitnessFiles(report.Findings)
 	}
+	clock.enter(nil)
 	if err := s.validateSnapshots(); err != nil {
 		return report, err
 	}
@@ -2114,6 +2155,22 @@ func splitTestRunPattern(pattern string) []string {
 
 func normalizeTestRunSegment(seg string) string {
 	return strings.ReplaceAll(seg, " ", "_")
+}
+
+// ValidateSkipTest checks a --skip-test expression the way go test reads it:
+// alternatives and "/" levels are separate regular expressions.
+func ValidateSkipTest(pattern string) error {
+	if strings.ContainsRune(pattern, 0) {
+		return fmt.Errorf("invalid --skip-test %q: NUL character", pattern)
+	}
+	for _, alternative := range splitTestRunAlternatives(pattern) {
+		for _, segment := range alternative {
+			if _, err := regexp.Compile(normalizeTestRunSegment(segment)); err != nil {
+				return fmt.Errorf("invalid --skip-test %q: %w", pattern, err)
+			}
+		}
+	}
+	return nil
 }
 
 func validateTestRunMatch(testRun string, inventory map[string][]string) error {
@@ -3438,11 +3495,13 @@ func (s *session) buildTestOptional(ctx context.Context, overlay string, bin *co
 }
 
 func (s *session) runBinary(ctx context.Context, bin *consumer, trace, mutation, test string) commandResult {
-	pattern := s.cfg.TestRun
-	if test != "" {
-		pattern = exactTestPattern(test)
+	if test == "" {
+		return s.runBinaryPattern(ctx, bin, trace, mutation, s.cfg.TestRun)
 	}
-	return s.runBinaryPattern(ctx, bin, trace, mutation, pattern)
+	// A named test is one this tool generated, which --skip-test must not match.
+	unfiltered := *s
+	unfiltered.cfg.SkipTest = ""
+	return unfiltered.runBinaryPattern(ctx, bin, trace, mutation, exactTestPattern(test))
 }
 
 func (s *session) runBinaryPattern(ctx context.Context, bin *consumer, trace, mutation, pattern string) commandResult {
@@ -3460,6 +3519,9 @@ func (s *session) runBinaryOptionsWithTimeout(ctx context.Context, bin *consumer
 	}
 	if pattern != "" {
 		args = append(args, "-test.run="+pattern)
+	}
+	if s.cfg.SkipTest != "" {
+		args = append(args, "-test.skip="+s.cfg.SkipTest)
 	}
 	run := runCommandIsolated(ctx, timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
 	if failfast { // only mutant runs stop at the first failure
@@ -3723,12 +3785,22 @@ func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string][32
 func (s *session) goTestBaselineWithCover(ctx context.Context, coverProfile string, coverPkgs []string, patterns ...string) commandResult {
 	args := []string{"test", "-json", "-count=1", "-timeout=" + s.cfg.Timeout.String(), "-p=" + strconv.Itoa(s.cfg.Jobs),
 		"-coverpkg=" + strings.Join(coverPkgs, ","), "-coverprofile=" + coverProfile}
-	if s.cfg.TestRun != "" {
-		args = append(args, "-run="+s.cfg.TestRun)
-	}
+	args = append(args, s.testFilterFlags()...)
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
 	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, testEnv(), "go", args...))
+}
+
+// testFilterFlags returns the go test flags for --test and --skip-test.
+func (s *session) testFilterFlags() []string {
+	var flags []string
+	if s.cfg.TestRun != "" {
+		flags = append(flags, "-run="+s.cfg.TestRun)
+	}
+	if s.cfg.SkipTest != "" {
+		flags = append(flags, "-skip="+s.cfg.SkipTest)
+	}
+	return flags
 }
 
 func (s *session) buildFlags() []string {
@@ -3759,9 +3831,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	if failfast {
 		args = append(args, "-failfast")
 	}
-	if s.cfg.TestRun != "" {
-		args = append(args, "-run="+s.cfg.TestRun)
-	}
+	args = append(args, s.testFilterFlags()...)
 	if overlay != "" {
 		// The ordinary baseline has already passed vet. A source mutation can
 		// be executable Go even when a static quality check rejects it.

@@ -221,6 +221,7 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 		"test_packages":     strings.Join(cfg.TestPatterns, ","),
 		"lines":             strings.Join(cfg.Lines, ","),
 		"test":              fmt.Sprintf("%q", cfg.TestRun),
+		"skip_test":         fmt.Sprintf("%q", cfg.SkipTest),
 		"since":             fmt.Sprintf("%q", cfg.Since),
 		"comparison":        cfg.Comparison,
 		"tags":              fmt.Sprintf("%q", cfg.Tags),

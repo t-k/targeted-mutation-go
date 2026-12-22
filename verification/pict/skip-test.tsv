@@ -1,0 +1,9 @@
+Select	Skip	Mode	Previous	Jobs
+all	top-level	probe	none	2
+all	subtest	probe	changed-tests	2
+top-level	top-level	source-only	changed-tests	2
+subtest	subtest	probe	none	1
+top-level	subtest	source-only	none	1
+top-level	top-level	probe	changed-tests	1
+all	subtest	source-only	changed-tests	1
+subtest	top-level	source-only	changed-tests	2

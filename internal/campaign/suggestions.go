@@ -71,83 +71,59 @@ func suggestionBudget(perRun time.Duration) time.Duration {
 // suggestProbeAssertion returns the number of trials used and, when it
 // stopped before examining every candidate test, why.
 func (s *session) suggestProbeAssertion(ctx context.Context, f *Finding, job probeJob) (trials int, reason string) {
-	const maxTrials = maxSuggestionTrials
-	stop := func() (int, string) {
-		if ctx.Err() != nil {
-			return trials, "time budget exhausted"
-		}
-		return trials, fmt.Sprintf("trial limit %d reached", maxTrials)
-	}
+	search := assertionSearch{ctx: ctx, limit: maxSuggestionTrials}
 	for _, bin := range job.consumers {
 		// TestMain or initialization can touch a site without any selected test.
 		base, outside, ok := s.observeTest(ctx, bin, job.site.ID, "^$", "")
 		if !ok || base.kind != "passed" || outside.Flags != 0 || len(base.tests) != 0 {
 			continue
 		}
-		// parentStatus: 0 = unchecked, 1 = clean, 2 = setup infected or unconfirmed
-		parentStatus := make(map[string]uint8)
-		for _, name := range leafTests(bin.tests) {
-			if trials == maxTrials || ctx.Err() != nil {
-				return stop()
+		search.observe = func(pattern string, leaves []string) siteObservation {
+			run, seen, ok := s.observeTest(ctx, bin, job.site.ID, pattern, "")
+			if !ok || run.kind != "passed" || !passedAll(run.events, leaves) {
+				return siteUnconfirmed
 			}
-			skipLeaf := false
-			for idx := strings.IndexByte(name, '/'); idx >= 0; {
-				ancestor := name[:idx]
-				state := parentStatus[ancestor]
-				if state == 0 {
-					trials++
-					parentSetupPattern := exactTestPattern(ancestor) + "/^$"
-					parentBase, parentSeen, parentOK := s.observeTest(ctx, bin, job.site.ID, parentSetupPattern, "")
-					if !parentOK || parentBase.kind != "passed" {
-						state = 2
-					} else if job.candidate.Infects(job.site.Op, parentSeen) {
-						state = 2
-						if trials == maxTrials || ctx.Err() != nil {
-							return stop()
-						}
-						trials++
-						s.recordSuggestedAssertion(ctx, f, bin, job, ancestor)
-					} else {
-						state = 1
-					}
-					parentStatus[ancestor] = state
-				}
-				if state == 2 {
-					skipLeaf = true
-					break
-				}
-				if trials == maxTrials || ctx.Err() != nil {
-					return stop()
-				}
-				next := strings.IndexByte(name[idx+1:], '/')
-				if next < 0 {
-					break
-				}
-				idx += 1 + next
+			if job.candidate.Infects(job.site.Op, seen) {
+				return siteInfected
 			}
-			if skipLeaf || trials == maxTrials || ctx.Err() != nil {
-				if trials == maxTrials || ctx.Err() != nil {
-					return stop()
-				}
-				continue
-			}
-			trials++
-			s.recordSuggestedAssertion(ctx, f, bin, job, name)
+			return siteClean
+		}
+		search.suggest = func(name string) siteObservation {
+			return s.recordSuggestedAssertion(ctx, f, bin, job, name)
+		}
+		search.run(testTree(leafTests(bin.tests)))
+		if search.stopped {
+			break
 		}
 	}
-	return trials, ""
+	return search.trials, search.stopReason()
 }
 
-func (s *session) recordSuggestedAssertion(ctx context.Context, f *Finding, bin *consumer, job probeJob, name string) {
+func passedAll(events, tests []string) bool {
+	passed := make(map[string]bool, len(events))
+	for _, event := range events {
+		if name, ok := strings.CutPrefix(event, "pass:"); ok {
+			passed[name] = true
+		}
+	}
+	return !slices.ContainsFunc(tests, func(name string) bool { return !passed[name] })
+}
+
+// recordSuggestedAssertion adds name to the finding if the test changes the
+// site and still passes with the mutant applied. It returns what the test showed
+// about the site.
+func (s *session) recordSuggestedAssertion(ctx context.Context, f *Finding, bin *consumer, job probeJob, name string) siteObservation {
 	pattern := exactTestPattern(name)
 	original, seen, ok := s.observeTest(ctx, bin, job.site.ID, pattern, "")
-	if !ok || original.kind != "passed" || !slices.Contains(original.events, "pass:"+name) ||
-		!job.candidate.Infects(job.site.Op, seen) {
-		return
+	if !ok || original.kind != "passed" || !slices.Contains(original.events, "pass:"+name) {
+		return siteUnconfirmed
+	}
+	if !job.candidate.Infects(job.site.Op, seen) {
+		return siteClean
 	}
 	mutated, activated, ok := s.observeTest(ctx, bin, job.site.ID, pattern, selector(job.site, job.candidate))
 	if !ok || mutated.kind != "passed" || activated.Flags&24 != 24 || !sameInventory(original.events, mutated.events) {
-		return
+		return siteInfected
 	}
 	if !slices.Contains(f.Tests, name) {
 		f.Tests = append(f.Tests, name)
@@ -173,6 +149,7 @@ func (s *session) recordSuggestedAssertion(ctx context.Context, f *Finding, bin 
 			f.Detail = strings.Join(lines, "\n")
 		}
 	}
+	return siteInfected
 }
 
 func observedConditionDetail(job probeJob, seen analysis.Summary) string {

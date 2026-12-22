@@ -431,6 +431,27 @@ func validateGlobPatterns(flag, dir string, patterns []string) error {
 	return nil
 }
 
+// warnUnmatchedExcludeFiles names the --exclude-file patterns that exclude
+// nothing in the selected packages, which usually means a typo.
+func (s *session) warnUnmatchedExcludeFiles() {
+	if s.cfg.Warn == nil || len(s.cfg.ExcludeFiles) == 0 {
+		return
+	}
+	var files []string
+	for _, pkg := range s.packages {
+		for _, file := range pkg.Paths {
+			files = append(files, s.rel(file))
+		}
+	}
+	for _, pattern := range s.cfg.ExcludeFiles {
+		if !slices.ContainsFunc(files, func(file string) bool {
+			return matchesExcludeFiles(s.cfg.Dir, []string{pattern}, file)
+		}) {
+			fmt.Fprintf(s.cfg.Warn, "warning: --exclude-file %q matched none of the %d Go file(s) in the selected packages; check the pattern\n", pattern, len(files))
+		}
+	}
+}
+
 func (s *session) isExcludedFile(relPath string) bool {
 	return matchesExcludeFiles(s.cfg.Dir, s.cfg.ExcludeFiles, relPath)
 }

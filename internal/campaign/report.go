@@ -86,6 +86,7 @@ type Report struct {
 	BaselineFailure   *BaselineFailure       `json:"baseline_failure,omitempty"`
 	UnsupportedGo     *UnsupportedGoVersion  `json:"unsupported_go_version,omitempty"`
 	Shard             *ShardInfo             `json:"shard,omitempty"`
+	Timings           *PhaseTimings          `json:"timings,omitempty"`
 	MutantsRun        int                    `json:"mutants_run"`
 	Survived          int                    `json:"survived"`
 	WeakenedTests     int                    `json:"weakened_tests,omitempty"`
