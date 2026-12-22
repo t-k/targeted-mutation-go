@@ -1,0 +1,7 @@
+Location	Kind	Change	Override
+sibling_dir	non_go	content	none
+other_pkg_dir	unrelated_go	content	none
+other_pkg_dir	non_go	content	none
+outside_mod	non_go	content	include
+sibling_dir	non_go	content	exclude
+root_dir	testdata_go	content	none

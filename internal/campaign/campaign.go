@@ -73,8 +73,15 @@ type Config struct {
 	RequireTests            bool
 	RequireReached          bool
 	WitnessPackage          string
-	ExcludeCheckpointPaths  []string  `json:"-"`
-	Warn                    io.Writer `json:"-"`
+	// CheckpointInclude and CheckpointExclude adjust which files invalidate a
+	// checkpoint: extra files or directories, and glob patterns to leave out.
+	// Files the packages compile or embed are always covered.
+	CheckpointInclude []string
+	CheckpointExclude []string
+	// ExcludeCheckpointPaths lists files the tool itself writes or reads as
+	// configuration, which must not count as test inputs.
+	ExcludeCheckpointPaths []string  `json:"-"`
+	Warn                   io.Writer `json:"-"`
 }
 
 type consumer struct {
@@ -142,7 +149,8 @@ func (s *session) cachedSnapshot(f Finding) checkpointFinding {
 }
 
 type session struct {
-	// Final --since generations also need verdicts hidden from the live report.
+	// hiddenFindings holds verdicts the live report omits but the final
+	// checkpoint generation needs.
 	hiddenFindings       []Finding
 	cfg                  Config
 	env                  goEnvironment
@@ -241,136 +249,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	report := Report{Schema: 1, Capabilities: buildCapabilities(cfg), Findings: make([]Finding, 0)}
 	if cfg.ReportOnly {
-		report.Capabilities = nil
-		if cfg.Checkpoint == "" {
-			return report, fmt.Errorf("--report-only requires --checkpoint")
-		}
-		if cfg.List {
-			return report, fmt.Errorf("--report-only is incompatible with --list")
-		}
-		if cfg.CheckpointReset {
-			return report, fmt.Errorf("--report-only is incompatible with --checkpoint-reset-on-mismatch")
-		}
-		saved, meta, latest, err := checkpoint.ReadLatestWithStatus[checkpointFinding](cfg.Checkpoint)
-		if err != nil {
-			return report, err
-		}
-		if srcRaw, okSrc := meta["source_only"]; okSrc {
-			if convRaw, okConv := meta["conventional"]; okConv {
-				if srcOnly, err1 := strconv.ParseBool(srcRaw); err1 == nil {
-					if conventional, err2 := strconv.ParseBool(convRaw); err2 == nil {
-						caps := buildCapabilities(Config{SourceOnly: srcOnly, Conventional: conventional})
-						if recordedVer := meta["tool_version"]; recordedVer != "" {
-							caps.ToolVersion = recordedVer
-						} else {
-							caps.ToolVersion = "unknown"
-						}
-						report.Capabilities = caps
-					}
-				}
-			}
-		}
-		if rawWC := meta["weakened_checks"]; rawWC != "" {
-			var wc WeakenedChecksSummary
-			if err := json.Unmarshal([]byte(rawWC), &wc); err == nil {
-				report.WeakenedChecks = &wc
-			}
-		}
-		// A generation is complete only when the run that wrote it committed the
-		// generation marker with complete=true. Interrupted runs never commit,
-		// and journals from older versions lack the marker; both are reported
-		// as incomplete so the exit code and SARIF do not claim a finished run.
-		completeRun := latest.Committed && meta["complete"] == "true"
-		if cfg.Warn != nil {
-			switch {
-			case !latest.Committed:
-				fmt.Fprintf(cfg.Warn, "warning: the latest checkpoint run was interrupted; showing %d cached verdict(s), remaining candidates are unevaluated (report marked incomplete)\n", len(saved))
-			case !completeRun:
-				fmt.Fprintln(cfg.Warn, "warning: checkpoint was written by an older version without a completion marker; report marked incomplete (rerun without --report-only to refresh it)")
-			default:
-				fmt.Fprintln(cfg.Warn, "note: --report-only renders cached checkpoint verdicts from the last completed run")
-			}
-		}
-		roDir := cfg.Dir
-		if recordedDir := meta["dir"]; recordedDir != "" {
-			if info, statErr := os.Stat(recordedDir); statErr == nil && info.IsDir() {
-				roDir = recordedDir
-			}
-		}
-		if absDir, absErr := filepath.Abs(roDir); absErr == nil {
-			roDir = absDir
-		}
-		if evalDir, evalErr := filepath.EvalSymlinks(roDir); evalErr == nil {
-			roDir = evalDir
-		}
-		roCfg := cfg
-		roCfg.Dir = roDir
-		report.ProjectDir = roDir
-		roEnv, _ := environment(ctx, roDir)
-		var legacyFindings []Finding
-		provisionalCount := 0
-		for i, entry := range saved {
-			f := entry.Finding
-			if entry.ProvisionalUnchanged {
-				f = markInterruptedPendingComparison(f)
-				provisionalCount++
-			}
-			f.LegacyID = entry.SavedLegacyID
-			saved[i].Finding = f
-			if entry.Ignored == nil {
-				legacyFindings = append(legacyFindings, f)
-			}
-		}
-		roSession := session{
-			cfg:     roCfg,
-			idRoot:  resolveIdentityRoot(ctx, roDir, roEnv),
-			ignored: loadIgnoreDirectivesForFindings(roDir, legacyFindings),
-		}
-		report.Evaluation = "checkpoint-report"
-		report.Resumed = len(saved)
-		for _, entry := range saved {
-			f := entry.Finding
-			f.IdentityFile = roSession.identityPath(f.File)
-			ignored := entry.Ignored
-			if ignored == nil {
-				roSession.recordFinding(&report, f, false)
-			} else {
-				roSession.recordVerdict(&report, f, false, *ignored)
-			}
-		}
-		if report.Unreached == 0 {
-			if rawUnreached := meta["unreached"]; rawUnreached != "" {
-				if n, parseErr := strconv.Atoi(rawUnreached); parseErr == nil && n > 0 {
-					report.Unreached = n
-				}
-			}
-		}
-		if n, parseErr := strconv.Atoi(meta["unevaluated"]); parseErr == nil && n > 0 {
-			report.Unevaluated += n
-			report.Incomplete = max(report.Incomplete, 1)
-		}
-		if n, parseErr := strconv.Atoi(meta["incomplete"]); parseErr == nil && n > report.Incomplete {
-			report.Incomplete = n
-		}
-		if !completeRun {
-			report.Interrupted = true
-			report.Evaluation = "incomplete"
-			report.Incomplete = max(report.Incomplete, 1)
-		}
-		if provisionalCount > 0 {
-			report.Interrupted = true
-			report.Evaluation = "incomplete"
-			if report.WeakenedChecks == nil {
-				report.WeakenedChecks = &WeakenedChecksSummary{
-					Evaluated:         provisionalCount,
-					PendingComparison: provisionalCount,
-				}
-			}
-		}
-		roSession.warnKilledIgnored()
-		slices.SortStableFunc(report.Findings, compareFindings)
-		report.Reconcile()
-		return report, nil
+		return reportFromCheckpoint(ctx, cfg)
 	}
 	if cfg.Jobs <= 0 {
 		cfg.Jobs = min(4, runtime.GOMAXPROCS(0))
@@ -418,6 +297,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if err := validateExcludeRules(cfg.ExcludeRules); err != nil {
 		return report, err
+	}
+	if cfg.Checkpoint != "" {
+		if err := ValidateCheckpointInputs(cfg.Dir, cfg.CheckpointInclude, cfg.CheckpointExclude); err != nil {
+			return report, err
+		}
 	}
 	if cfg.Network == "none" && !cfg.List {
 		setup, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -716,7 +600,6 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	var prechecked *precheckedPrevious
 	var hasProdChanges bool
-	hadPrevious := len(previous) != 0
 	if len(previous) != 0 {
 		var prodErr error
 		hasProdChanges, prodErr = hasAnyProductionChanges(ctx, s.cfg.Dir, s.cfg.Since)
@@ -769,11 +652,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		s.warnNoSites(ctx, scope)
 		report.Evaluation = "no-sites"
-		report.Reconcile()
-		if s.journal != nil {
-			if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(&report)); err != nil {
-				return report, err
-			}
+		if err := s.finish(&report, finishOptions{}); err != nil {
+			return report, err
 		}
 		if s.cfg.RequireReached {
 			if s.excludedFileCount > 0 {
@@ -809,10 +689,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				s.identify(&f)
 				s.recordIgnoreObservation(f)
 				if s.enabled(f) && !s.isIgnored(f) {
-					report.Unreached++
-					if s.cfg.ShowUnreached {
-						report.Findings = append(report.Findings, f)
-					}
+					s.recordUnreached(&report, f)
 				}
 			}
 			if len(s.sourceCandidates) > 0 {
@@ -840,19 +717,15 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				}
 				// Current tests did not run, so ignore comments cannot be
 				// matched against current verdicts; skip that warning only.
-				if err := s.finish(&report, finishOptions{publishFinal: true}); err != nil {
+				if err := s.finish(&report, finishOptions{}); err != nil {
 					return report, err
 				}
 				return report, ctx.Err()
 			}
 			report.Evaluation = "no-tests"
-			if s.journal != nil {
-				if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(&report)); err != nil {
-					return report, err
-				}
+			if err := s.finish(&report, finishOptions{}); err != nil {
+				return report, err
 			}
-			slices.SortStableFunc(report.Findings, compareFindings)
-			report.Reconcile()
 			return report, ctx.Err()
 		}
 	}
@@ -1199,7 +1072,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved})
 		return report, nil
 	}
-	if err := s.finish(&report, finishOptions{publishFinal: hadPrevious, warnUnmatchedIgnores: true}); err != nil {
+	if err := s.finish(&report, finishOptions{warnUnmatchedIgnores: true}); err != nil {
 		return report, err
 	}
 	if s.cfg.RequireReached {
@@ -1216,6 +1089,144 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			return report, fmt.Errorf("0 target sites reached by tests (%d unreached across %d site(s))", report.Unreached, report.Sites)
 		}
 	}
+	return report, nil
+}
+
+// reportFromCheckpoint renders the latest generation of cfg.Checkpoint without
+// running tests. A completed run saves every verdict, including the ones its
+// own report hid, so the counts match that run whatever display flags are used.
+func reportFromCheckpoint(ctx context.Context, cfg Config) (Report, error) {
+	report := Report{Schema: 1, Findings: make([]Finding, 0)}
+	if cfg.Checkpoint == "" {
+		return report, fmt.Errorf("--report-only requires --checkpoint")
+	}
+	if cfg.List {
+		return report, fmt.Errorf("--report-only is incompatible with --list")
+	}
+	if cfg.CheckpointReset {
+		return report, fmt.Errorf("--report-only is incompatible with --checkpoint-reset-on-mismatch")
+	}
+	saved, meta, latest, err := checkpoint.ReadLatestWithStatus[checkpointFinding](cfg.Checkpoint)
+	if err != nil {
+		return report, err
+	}
+	if srcRaw, okSrc := meta["source_only"]; okSrc {
+		if convRaw, okConv := meta["conventional"]; okConv {
+			if srcOnly, err1 := strconv.ParseBool(srcRaw); err1 == nil {
+				if conventional, err2 := strconv.ParseBool(convRaw); err2 == nil {
+					caps := buildCapabilities(Config{SourceOnly: srcOnly, Conventional: conventional})
+					if recordedVer := meta["tool_version"]; recordedVer != "" {
+						caps.ToolVersion = recordedVer
+					} else {
+						caps.ToolVersion = "unknown"
+					}
+					report.Capabilities = caps
+				}
+			}
+		}
+	}
+	if rawWC := meta["weakened_checks"]; rawWC != "" {
+		var wc WeakenedChecksSummary
+		if err := json.Unmarshal([]byte(rawWC), &wc); err == nil {
+			report.WeakenedChecks = &wc
+		}
+	}
+	// A generation is complete only when the run that wrote it committed the
+	// generation marker with complete=true. Interrupted runs never commit,
+	// and journals from older versions lack the marker; both are reported
+	// as incomplete so the exit code and SARIF do not claim a finished run.
+	completeRun := latest.Committed && meta["complete"] == "true"
+	if cfg.Warn != nil {
+		switch {
+		case !latest.Committed:
+			fmt.Fprintf(cfg.Warn, "warning: the latest checkpoint run was interrupted; showing %d cached verdict(s), remaining candidates are unevaluated (report marked incomplete)\n", len(saved))
+		case !completeRun:
+			fmt.Fprintln(cfg.Warn, "warning: checkpoint was written by an older version without a completion marker; report marked incomplete (rerun without --report-only to refresh it)")
+		default:
+			fmt.Fprintln(cfg.Warn, "note: --report-only renders cached checkpoint verdicts from the last completed run")
+		}
+	}
+	roDir := cfg.Dir
+	if recordedDir := meta["dir"]; recordedDir != "" {
+		if info, statErr := os.Stat(recordedDir); statErr == nil && info.IsDir() {
+			roDir = recordedDir
+		}
+	}
+	if absDir, absErr := filepath.Abs(roDir); absErr == nil {
+		roDir = absDir
+	}
+	if evalDir, evalErr := filepath.EvalSymlinks(roDir); evalErr == nil {
+		roDir = evalDir
+	}
+	roCfg := cfg
+	roCfg.Dir = roDir
+	report.ProjectDir = roDir
+	roEnv, _ := environment(ctx, roDir)
+	var legacyFindings []Finding
+	provisionalCount := 0
+	for i, entry := range saved {
+		f := entry.Finding
+		if entry.ProvisionalUnchanged {
+			f = markInterruptedPendingComparison(f)
+			provisionalCount++
+		}
+		f.LegacyID = entry.SavedLegacyID
+		saved[i].Finding = f
+		if entry.Ignored == nil {
+			legacyFindings = append(legacyFindings, f)
+		}
+	}
+	roSession := session{
+		cfg:     roCfg,
+		idRoot:  resolveIdentityRoot(ctx, roDir, roEnv),
+		ignored: loadIgnoreDirectivesForFindings(roDir, legacyFindings),
+	}
+	report.Evaluation = "checkpoint-report"
+	for _, entry := range saved {
+		f := entry.Finding
+		if f.Status != "unreached" { // No test ran for it, so nothing was resumed.
+			report.Resumed++
+		}
+		f.IdentityFile = roSession.identityPath(f.File)
+		ignored := entry.Ignored
+		if ignored == nil {
+			roSession.recordFinding(&report, f, false)
+		} else {
+			roSession.recordVerdict(&report, f, false, *ignored)
+		}
+	}
+	if report.Unreached == 0 {
+		if rawUnreached := meta["unreached"]; rawUnreached != "" {
+			if n, parseErr := strconv.Atoi(rawUnreached); parseErr == nil && n > 0 {
+				report.Unreached = n
+			}
+		}
+	}
+	if n, parseErr := strconv.Atoi(meta["unevaluated"]); parseErr == nil && n > 0 {
+		report.Unevaluated += n
+		report.Incomplete = max(report.Incomplete, 1)
+	}
+	if n, parseErr := strconv.Atoi(meta["incomplete"]); parseErr == nil && n > report.Incomplete {
+		report.Incomplete = n
+	}
+	if !completeRun {
+		report.Interrupted = true
+		report.Evaluation = "incomplete"
+		report.Incomplete = max(report.Incomplete, 1)
+	}
+	if provisionalCount > 0 {
+		report.Interrupted = true
+		report.Evaluation = "incomplete"
+		if report.WeakenedChecks == nil {
+			report.WeakenedChecks = &WeakenedChecksSummary{
+				Evaluated:         provisionalCount,
+				PendingComparison: provisionalCount,
+			}
+		}
+	}
+	roSession.warnKilledIgnored()
+	slices.SortStableFunc(report.Findings, compareFindings)
+	report.Reconcile()
 	return report, nil
 }
 
@@ -1487,10 +1498,6 @@ func sourceTimeoutIsKill(r jobResult) bool {
 }
 
 type finishOptions struct {
-	// publishFinal writes the exact final finding set as a new checkpoint
-	// generation (needed when --since comparisons add findings that are not
-	// in the resume cache); otherwise only the generation marker is written.
-	publishFinal bool
 	// warnUnmatchedIgnores is false when current tests did not run, because
 	// no verdict could have matched an ignore comment.
 	warnUnmatchedIgnores bool
@@ -1508,17 +1515,14 @@ func (s *session) finish(report *Report, opts finishOptions) error {
 		s.warnUnmatchedIgnores()
 	}
 	report.Reconcile()
-	if s.journal != nil && !report.Interrupted {
-		if opts.publishFinal {
-			if err := s.publishFinalCheckpoint(report); err != nil {
-				return err
-			}
-		} else if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(report)); err != nil {
-			return err
-		}
-	}
 	if evalFiles := s.evaluatedFiles(); evalFiles != nil {
 		report.EvaluatedFiles = evalFiles
+	}
+	// Saving comes last: when it fails, the caller can still use the report.
+	if s.journal != nil && !report.Interrupted {
+		if err := s.publishFinalCheckpoint(report); err != nil {
+			return &FinalCheckpointError{Path: s.cfg.Checkpoint, Err: err}
+		}
 	}
 	return nil
 }
@@ -2356,15 +2360,13 @@ func (s *session) publishFinalCheckpoint(report *Report) error {
 		Key    string
 		Result checkpointFinding
 	}, 0, len(report.Findings)+len(s.hiddenFindings))
-	for i, f := range append(report.Findings, s.hiddenFindings...) {
-		key := f.ID
-		if key == "" {
-			key = fmt.Sprintf("finding-%d", i)
-		}
+	for i, f := range slices.Concat(report.Findings, s.hiddenFindings) {
+		// Readers keep the first record of each key, so two findings that
+		// share an ID (or have none) need distinct keys.
 		items = append(items, struct {
 			Key    string
 			Result checkpointFinding
-		}{Key: key, Result: s.snapshot(f)})
+		}{Key: fmt.Sprintf("%d:%s", i, f.ID), Result: s.snapshot(f)})
 	}
 	return s.journal.PublishFinalWithMeta(items, checkpointReportMeta(report))
 }
@@ -3735,10 +3737,7 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 			s.identify(&f)
 			s.recordIgnoreObservation(f)
 			if s.enabled(f) && !s.isIgnored(f) {
-				report.Unreached++
-				if s.cfg.ShowUnreached {
-					report.Findings = append(report.Findings, f)
-				}
+				s.recordUnreached(report, f)
 			}
 			continue
 		}
@@ -3978,17 +3977,14 @@ func (s *session) recordFinding(r *Report, f Finding, timedOutKilled bool) {
 }
 
 func (s *session) recordVerdict(r *Report, f Finding, timedOutKilled, ignored bool) {
-	if s.journal != nil && s.cfg.Since != "" && ((f.Status == "killed" && !s.cfg.KilledFindings) || (ignored && isGapStatus(f.Status))) {
+	if s.journal != nil && ((f.Status == "killed" && !s.cfg.KilledFindings) || (ignored && isGapStatus(f.Status))) {
 		s.hiddenFindings = append(s.hiddenFindings, f)
 	}
 	if f.Status == "unreached" {
 		if ignored {
 			return
 		}
-		r.Unreached++
-		if s.cfg.ShowUnreached {
-			r.Findings = append(r.Findings, f)
-		}
+		s.recordUnreached(r, f)
 		return
 	}
 	if isGapStatus(f.Status) && ignored {
@@ -4005,6 +4001,17 @@ func (s *session) recordVerdict(r *Report, f Finding, timedOutKilled, ignored bo
 		r.TimedOut++
 	}
 	r.add(f, s.cfg.KilledFindings)
+}
+
+// recordUnreached counts a site no selected test reached. When the report does
+// not list it, the checkpoint keeps it for --report-only --show-unreached.
+func (s *session) recordUnreached(r *Report, f Finding) {
+	r.Unreached++
+	if s.cfg.ShowUnreached {
+		r.Findings = append(r.Findings, f)
+	} else if s.journal != nil {
+		s.hiddenFindings = append(s.hiddenFindings, f)
+	}
 }
 
 func (s *session) recordIgnoreObservation(f Finding) {

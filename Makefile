@@ -51,6 +51,18 @@ check-tla:
 		echo "$$config: ok"; \
 	done; \
 	$(TLA2TOOLS) -workers 2 -metadir "$$dir/baseline" -config internal/reporting/formal/BaselineSnapshot.cfg internal/reporting/formal/BaselineSnapshot.tla >"$$dir/baseline.log" 2>&1 || { cat "$$dir/baseline.log"; echo "TLC failed: BaselineSnapshot"; exit 1; }; \
-	echo "BaselineSnapshot: ok"
+	echo "BaselineSnapshot: ok"; \
+	check_neg() { \
+		if $(TLA2TOOLS) -workers 2 -metadir "$$dir/$$1" -config "verification/tla/$$1.cfg" "verification/tla/$$2.tla" >"$$dir/$$1.log" 2>&1; then \
+			echo "TLC negative unexpectedly passed: $$1"; exit 1; \
+		fi; \
+		if ! grep -q "Invariant $$3 is violated" "$$dir/$$1.log"; then \
+			cat "$$dir/$$1.log"; echo "TLC negative $$1 did not violate $$3"; exit 1; \
+		fi; \
+		echo "$$1 (neg -> $$3): ok"; \
+	}; \
+	check_neg CheckpointNoFirstSync Checkpoint CommittedBatchComplete; \
+	check_neg CheckpointEarlyAck Checkpoint AcknowledgedPublishSurvives; \
+	check_neg SnapshotSinceOnly Snapshot Parity
 
 check: vet test check-pict check-mutants check-tla

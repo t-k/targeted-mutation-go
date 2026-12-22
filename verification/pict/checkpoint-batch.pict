@@ -1,0 +1,6 @@
+Items: zero, single, many
+Fault: none, partial_report, sync1_fail, torn_mid_batch, oversize_mid_batch, partial_gen, sync2_fail
+HasCache: no, yes
+
+IF [Items] = "zero" THEN [Fault] IN {"none", "partial_gen", "sync2_fail"};
+IF [Items] = "single" THEN [Fault] NOT IN {"torn_mid_batch", "oversize_mid_batch"};

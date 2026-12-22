@@ -36,6 +36,14 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer) int {
 }
 
 func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
+	return executeWithRunner(ctx, args, in, out, errOut, campaign.Run)
+}
+
+type runner func(context.Context, campaign.Config) (campaign.Report, error)
+
+// executeWithRunner takes the campaign runner as an argument so tests can
+// return a chosen report and error.
+func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, run runner) int {
 	safeErr := sanitizedWriter{dst: errOut}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		usage(out)
@@ -105,6 +113,14 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	options.StringVar(&cfg.Shard, "shard", "", "select the zero-based shard K/N")
 	options.StringVar(&cfg.Checkpoint, "checkpoint", "", "resume completed mutations from a campaign journal")
 	options.BoolVar(&cfg.CheckpointReset, "checkpoint-reset-on-mismatch", false, "warn and reset the checkpoint journal when the campaign fingerprint does not match")
+	options.Func("checkpoint-exclude", "do not invalidate the checkpoint when files matching this glob pattern change (relative to --dir or a module root, supports **; repeatable; never applies to compiled or embedded files)", func(value string) error {
+		cfg.CheckpointExclude = append(cfg.CheckpointExclude, value)
+		return nil
+	})
+	options.Func("checkpoint-include", "also invalidate the checkpoint when this file or directory changes, for test inputs outside the module (relative to --dir; repeatable)", func(value string) error {
+		cfg.CheckpointInclude = append(cfg.CheckpointInclude, value)
+		return nil
+	})
 	options.BoolVar(&cfg.ReportOnly, "report-only", false, "render a report from an existing --checkpoint journal without running tests")
 	options.IntVar(&cfg.Audit, "audit", 0, "compare up to N completed probe mutations with the actual source edits")
 	options.Func("exclude-rule", "skip a mutation rule (repeatable)", func(value string) error {
@@ -152,6 +168,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	}
 	var loadedConfig fileConfig
 	autoLoadedConfig := false
+	loadedConfigPath := ""
 	if *configPath != "" {
 		var cfgErr error
 		loadedConfig, cfgErr = loadConfigFile(*configPath)
@@ -160,6 +177,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			return 1
 		}
 		loadedConfig.apply(&cfg, format, baselinePath, showNonViable, markdownSummary, ignoreLikelyEquiv, setFlags)
+		loadedConfigPath = *configPath
 	} else if !*noConfig {
 		defaultCfgPath := filepath.Join(cfg.Dir, ".tmt.toml")
 		if _, statErr := os.Stat(defaultCfgPath); statErr == nil {
@@ -170,8 +188,14 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 				return 1
 			}
 			autoLoadedConfig = true
+			loadedConfigPath = defaultCfgPath
 			loadedConfig.apply(&cfg, format, baselinePath, showNonViable, markdownSummary, ignoreLikelyEquiv, setFlags)
 		}
+	}
+	if loadedConfigPath != "" {
+		// Settings that affect verdicts are fingerprinted by value, so the
+		// file itself must not invalidate a checkpoint.
+		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, loadedConfigPath)
 	}
 	if setFlags["timeout"] {
 		cfg.TimeoutExplicit = true
@@ -209,6 +233,12 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		}
 		if *ignoreLikelyEquiv {
 			fmt.Fprintln(safeErr, "--report-only is incompatible with --ignore-likely-equivalent")
+			return 1
+		}
+	}
+	if cfg.Checkpoint != "" && !cfg.ReportOnly {
+		if err := campaign.ValidateCheckpointInputs(cfg.Dir, cfg.CheckpointInclude, cfg.CheckpointExclude); err != nil {
+			fmt.Fprintln(safeErr, err)
 			return 1
 		}
 	}
@@ -306,8 +336,12 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			fmt.Fprintf(safeErr, "warning: could not invalidate the previous report cache: %v\n", SanitizeInline(cacheErr.Error()))
 		}
 	}
-	report, err := campaign.Run(ctx, cfg)
-	if err != nil {
+	report, err := run(ctx, cfg)
+	// Losing only the final checkpoint leaves a complete report. Render it, but
+	// write nothing that later runs would take for the result of a saved one.
+	var finalErr *campaign.FinalCheckpointError
+	errors.As(err, &finalErr)
+	if err != nil && finalErr == nil {
 		fmt.Fprintln(safeErr, err)
 		if report.Evaluation == "baseline-failed" {
 			switch *format {
@@ -334,7 +368,15 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		fmt.Fprintf(safeErr, "warning: %d process(es) exceeded --kill-grace (%s) and required SIGKILL (raise --kill-grace or handle SIGTERM in TestMain)\n",
 			report.KillGraceExpired, cfg.KillGrace)
 	}
-	if *writeBaselinePath != "" {
+	if finalErr != nil {
+		if *writeBaselinePath != "" {
+			fmt.Fprintf(safeErr, "not writing baseline %s: the final checkpoint was not saved\n", *writeBaselinePath)
+		}
+		if *emitTodosPath != "" {
+			fmt.Fprintf(safeErr, "not writing TODO tests to %s: the final checkpoint was not saved\n", *emitTodosPath)
+		}
+	}
+	if *writeBaselinePath != "" && finalErr == nil {
 		if report.Incomplete != 0 || report.Interrupted {
 			fmt.Fprintln(safeErr, "cannot write a baseline from an incomplete campaign")
 		} else {
@@ -384,7 +426,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 		}
 		report.Reconcile()
 	}
-	if *emitTodosPath != "" {
+	if *emitTodosPath != "" && finalErr == nil {
 		written, alreadyDeclared, todoErr := emitTodosFile(*emitTodosPath, report)
 		if todoErr != nil {
 			fmt.Fprintln(safeErr, todoErr)
@@ -403,7 +445,7 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 			}
 		}
 	}
-	if refreshesReportCache {
+	if refreshesReportCache && finalErr == nil {
 		if cacheErr := writeLastReportCache(cfg.Dir, report); cacheErr != nil {
 			// The tombstone written before the run is still in place unless
 			// another run replaced it; this run's temp file is already removed.
@@ -428,6 +470,11 @@ func ExecuteWithStdin(ctx context.Context, args []string, in io.Reader, out, err
 	}
 	if err != nil {
 		fmt.Fprintln(safeErr, err)
+	}
+	if finalErr != nil {
+		fmt.Fprintln(safeErr, finalErr)
+	}
+	if err != nil || finalErr != nil {
 		return 1
 	}
 	return exitCodeForReport(report, isBaselineCmd, *ignoreLikelyEquiv)

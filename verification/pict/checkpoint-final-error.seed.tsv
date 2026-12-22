@@ -1,0 +1,7 @@
+Format	Outcome	SideEffect	Quiet
+text	gaps	none	no
+json	gaps	baseline_filter	no
+markdown	clean	none	yes
+sarif	gaps	write_baseline	no
+jsonl	gaps	emit_todos	no
+text	incomplete	none	no

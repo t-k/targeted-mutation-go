@@ -55,13 +55,19 @@ type fileConfig struct {
 	Checkpoint             *string
 	CheckpointReset        *bool
 	WitnessPackage         *string
+	CheckpointInclude      []string
+	CheckpointExclude      []string
 
 	hasPatterns     bool
 	hasTestPatterns bool
 	hasLines        bool
 	hasExcludeRules bool
 	hasExcludeFiles bool
-	dir             string
+
+	hasCheckpointInclude bool
+	hasCheckpointExclude bool
+
+	dir string
 }
 
 func loadConfigFile(path string) (fileConfig, error) {
@@ -175,6 +181,18 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		cfg.ExcludeFiles, cfg.hasExcludeFiles = list, true
+	case "checkpoint_include":
+		list, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.CheckpointInclude, cfg.hasCheckpointInclude = list, true
+	case "checkpoint_exclude":
+		list, err := parseTOMLStringArray(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.CheckpointExclude, cfg.hasCheckpointExclude = list, true
 	case "test":
 		s, err := parseTOMLString(val)
 		if err != nil {
@@ -437,6 +455,23 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	}
 	if fc.hasExcludeFiles && !setFlags["exclude-file"] {
 		cfg.ExcludeFiles = fc.ExcludeFiles
+	}
+	if fc.hasCheckpointExclude && !setFlags["checkpoint-exclude"] {
+		cfg.CheckpointExclude = fc.CheckpointExclude
+	}
+	if fc.hasCheckpointInclude && !setFlags["checkpoint-include"] {
+		cfg.CheckpointInclude = make([]string, 0, len(fc.CheckpointInclude))
+		for _, raw := range fc.CheckpointInclude {
+			path := resolvePath(raw)
+			// The campaign resolves relative paths against --dir. Make the
+			// config-relative path absolute so --dir is not applied to it.
+			if path != "" && fc.dir != "" {
+				if abs, err := filepath.Abs(path); err == nil {
+					path = abs
+				}
+			}
+			cfg.CheckpointInclude = append(cfg.CheckpointInclude, path)
+		}
 	}
 	if fc.TestRun != nil && !setFlags["test"] {
 		cfg.TestRun = *fc.TestRun

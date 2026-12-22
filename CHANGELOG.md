@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.11.0] - 2026-12-22
+
+### Added
+
+- `--checkpoint-include <PATH>` (`.tmt.toml`: `checkpoint_include`) to include extra files or directories outside the Go module in checkpoint fingerprinting.
+- `--checkpoint-exclude <GLOB>` (`.tmt.toml`: `checkpoint_exclude`) to exclude noisy non-required files inside the module from checkpoint fingerprinting (required `go list` build and embed inputs are never excluded).
+
+### Changed
+
+- Checkpoint fingerprinting (v5) now hashes non-Go files across all local main and `replace` module roots by default (while still ignoring `.go` files in unrelated packages), so weakening shared fixtures outside the target package (such as `../shared/cases.txt`) invalidates stale cached verdicts instead of reusing old kills. Existing v4 checkpoints require `--checkpoint-reset-on-mismatch` or a fresh checkpoint path.
+- Every completed campaign (with or without `--since`, including `no-sites` and `no-tests`) now publishes a full final checkpoint snapshot through a unified completion path, retaining `untested`, timeout-killed, suppressed, and hidden `killed`/`unreached` findings for `--report-only` parity.
+- `PublishFinalWithMeta` now writes final report records in a single buffered batch with at most two `fsync` calls (once for the report batch and once for the generation commit marker), with crash recovery for torn uncommitted batches.
+
+### Fixed
+
+- Fixed `--checkpoint` reusing stale `killed` verdicts when a test fixture outside the target Go package was weakened or modified.
+- Fixed `--report-only` silently dropping `untested` findings, timeout-killed verdicts, and hidden `killed`/`unreached`/suppressed verdicts from runs without `--since`.
+- Fixed final checkpoint save failures (such as disk full or the 128 MiB journal limit) suppressing the completed report: `targeted-mutation-go` now renders the evaluated report in the requested `--format`, skips side-effect writes (`--write-baseline`, `--emit-todos`, report cache), prints the save error to `stderr` even with `--quiet`, and exits with code `1`.
+
 ## [0.10.0] - 2026-12-12
 
 ### Changed
@@ -97,6 +116,7 @@
 
 - Initial release of targeted mutation testing for Go.
 
+[0.11.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.11.0
 [0.10.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.10.0
 [0.9.9]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.9
 [0.9.8]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.8

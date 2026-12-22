@@ -1,7 +1,6 @@
 package campaign
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,10 +8,8 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"io/fs"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -50,29 +47,15 @@ func (s *session) openCheckpoint(ctx context.Context) error {
 	return err
 }
 
+// isExcludedCheckpointPath also resolves path, so a symlink to an excluded file
+// is excluded as well.
 func isExcludedCheckpointPath(path string, excluded map[string]bool) bool {
-	if len(excluded) == 0 {
-		return false
-	}
-	check := func(candidate string) bool {
-		if excluded[candidate] {
-			return true
-		}
-		for excl := range excluded {
-			if strings.HasPrefix(candidate, excl+string(filepath.Separator)) {
-				return true
-			}
-		}
-		return false
-	}
 	clean := filepath.Clean(path)
-	if check(clean) {
+	if underAny(excluded, clean) {
 		return true
 	}
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		return check(filepath.Clean(resolved))
-	}
-	return false
+	resolved, err := filepath.EvalSymlinks(clean)
+	return err == nil && underAny(excluded, filepath.Clean(resolved))
 }
 
 func canonicalCheckpointPath(raw string) string {
@@ -201,6 +184,8 @@ func validMetadataKey(key string) bool {
 	return len(key) <= 256 && utf8.ValidString(key) && !strings.ContainsFunc(key, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
+const checkpointFingerprintVersion = "tmt-go-checkpoint-v5"
+
 func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (string, map[string]string, error) {
 	state := sha256.New()
 	cfg := s.cfg
@@ -225,8 +210,10 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	cfg.RequireTests = false
 	cfg.RequireReached = false
 	cfg.ExcludeCheckpointPaths = nil
+	cfg.CheckpointInclude = normalizeCheckpointIncludes(cfg.Dir, cfg.CheckpointInclude)
+	cfg.CheckpointExclude = normalizeCheckpointExcludes(cfg.CheckpointExclude)
 	env, envMetadata := fingerprintEnv(cleanEnv(), runtime.GOOS == "windows")
-	writeHash(state, stableHash("tmt-go-checkpoint-v4", cfg, s.env, env))
+	writeHash(state, stableHash(checkpointFingerprintVersion, cfg, s.env, env))
 	metadata := map[string]string{
 		"dir":               cfg.Dir,
 		"patterns":          strings.Join(cfg.Patterns, ","),
@@ -255,6 +242,10 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 		"env_hash":          stableHash(env),
 		"timeout_explicit":  fmt.Sprintf("%t", cfg.TimeoutExplicit),
 		"list":              fmt.Sprintf("%t", cfg.List),
+
+		"fingerprint_version":     checkpointFingerprintVersion,
+		"checkpoint_include_hash": stableHash(cfg.CheckpointInclude)[:16],
+		"checkpoint_exclude_hash": stableHash(cfg.CheckpointExclude)[:16],
 	}
 	maps.Copy(metadata, envMetadata)
 	if cfg.Since != "" {
@@ -276,282 +267,69 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 	if resolved, err := filepath.EvalSymlinks(workspace); err == nil {
 		realWorkspace = resolved
 	}
-	journalClean := filepath.Clean(journalPath)
-	excludedFixtures := map[string]bool{journalClean: true}
-	for _, raw := range s.cfg.ExcludeCheckpointPaths {
-		if p := canonicalCheckpointPath(raw); p != "" {
-			excludedFixtures[p] = true
-		}
-	}
-	seen := make(map[string]bool)
-	rootSeen := make(map[string]bool)
-	filesState := sha256.New()
-	var addFile func(string) error
-	var addFixtureFile func(string) error
-	var addTree func(string) error
-	addFile = func(path string) error {
-		clean := filepath.Clean(path)
-		if seen[clean] || clean == journalClean {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		seen[clean] = true
-		return hashFile(filesState, path, realWorkspace, addTree)
-	}
-	addFixtureFile = func(path string) error {
-		if isExcludedCheckpointPath(path, excludedFixtures) {
-			return nil
-		}
-		return addFile(path)
-	}
-	addTree = func(root string) error {
-		canonical := filepath.Clean(root)
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
-			canonical = resolved
-		}
-		if rootSeen[canonical] {
-			return nil
-		}
-		rootSeen[canonical] = true
-		return hashTree(ctx, canonical, realWorkspace, addFixtureFile)
-	}
 	tool, err := os.Executable()
 	if err != nil {
 		return "", nil, err
 	}
 	toolState := sha256.New()
-	if err := hashFile(toolState, tool, realWorkspace, addTree); err != nil {
+	if err := hashFile(toolState, tool); err != nil {
 		return "", nil, err
 	}
 	toolSum := hex.EncodeToString(toolState.Sum(nil))
 	writeHash(state, toolSum)
 	metadata["tool_hash"] = toolSum[:16]
-	if filepath.IsAbs(s.env.GOWORK) {
-		if err := addFile(s.env.GOWORK); err != nil {
-			return "", nil, err
-		}
-	}
-	if filepath.IsAbs(s.env.GOMOD) && s.env.GOMOD != os.DevNull {
-		if err := addFile(s.env.GOMOD); err != nil {
-			return "", nil, err
-		}
-	}
-	if err := s.fingerprintDependencies(ctx, realWorkspace, journalClean, excludedFixtures, rootSeen, addFile); err != nil {
+	filesSum, err := s.fingerprintInputs(ctx, filepath.Clean(journalPath), realWorkspace, cfg.CheckpointInclude)
+	if err != nil {
 		return "", nil, err
 	}
-	filesSum := hex.EncodeToString(filesState.Sum(nil))
 	writeHash(state, filesSum)
 	metadata["files_hash"] = filesSum[:16]
 	return hex.EncodeToString(state.Sum(nil)), metadata, nil
 }
 
-func isIgnoredCheckpointDir(path, realWorkspace string) bool {
-	name := filepath.Base(path)
-	if name == ".git" {
-		return true
-	}
-	switch name {
-	case ".worktree", ".worktrees", ".claude", "node_modules", "docs.local":
-		if realWorkspace == "" {
-			return false
-		}
-		parent := filepath.Clean(filepath.Dir(path))
-		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
-			parent = resolved
-		}
-		return parent == realWorkspace
-	}
-	return false
-}
-
-func hashTree(ctx context.Context, root, realWorkspace string, addFile func(string) error) error {
-	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		name := entry.Name()
-		if path != root && entry.IsDir() && isIgnoredCheckpointDir(path, realWorkspace) {
-			return filepath.SkipDir
-		}
-		if name == ".git" {
-			return nil
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		return addFile(path)
-	})
-}
-
-func hashPackageDirFixtures(ctx context.Context, pkgDir, realWorkspace string, addFile, addTree func(string) error) error {
-	entries, err := os.ReadDir(pkgDir)
+// fingerprintInputs hashes every file whose change can alter a verdict: the
+// dependency inputs go list names, the other files of the local modules, and
+// the --checkpoint-include paths.
+func (s *session) fingerprintInputs(ctx context.Context, journal, realWorkspace string, includes []string) (string, error) {
+	listed, err := s.dependencyInputs(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		name := entry.Name()
-		full := filepath.Join(pkgDir, name)
-		if isIgnoredCheckpointDir(full, realWorkspace) {
-			continue
-		}
-		if entry.IsDir() {
-			if name == "testdata" {
-				if err := addTree(full); err != nil {
-					return err
-				}
-				continue
-			}
-			// Walk non-Go-package fixture subdirectories (e.g. fixtures/) while skipping
-			// unrelated nested Go packages and ignored trees.
-			if err := hashFixtureSubdir(ctx, full, realWorkspace, addFile, addTree); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := addFile(full); err != nil {
-			return err
+	required := listed.required
+	for _, path := range []string{s.env.GOWORK, s.env.GOMOD} {
+		if filepath.IsAbs(path) && path != os.DevNull {
+			required = append(required, filepath.Clean(path))
 		}
 	}
-	return nil
-}
-
-func hashFixtureSubdir(ctx context.Context, dir, realWorkspace string, addFile, addTree func(string) error) error {
-	entries, err := os.ReadDir(dir)
+	roots, err := s.localModuleRoots(ctx, listed.roots, realWorkspace)
 	if err != nil {
-		return err
+		return "", err
 	}
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".go") {
-			// Separate Go package directory; only hashed if listed by go list -deps -test.
-			return nil
-		}
-	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		name := entry.Name()
-		full := filepath.Join(dir, name)
-		if isIgnoredCheckpointDir(full, realWorkspace) {
-			continue
-		}
-		if entry.IsDir() {
-			if name == "testdata" {
-				if err := addTree(full); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := hashFixtureSubdir(ctx, full, realWorkspace, addFile, addTree); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := addFile(full); err != nil {
-			return err
+	collector := s.newFixtureCollector(journal, realWorkspace, roots, listed.packageDirs)
+	for _, root := range roots {
+		if err := collector.collectModule(ctx, root); err != nil {
+			return "", err
 		}
 	}
-	return nil
+	for _, path := range listed.ignored {
+		if !underAny(collector.outputs, path) && !collector.isExcluded(path) {
+			collector.addFile(path, false)
+		}
+	}
+	for _, path := range includes {
+		if err := collector.collectInclude(ctx, path); err != nil {
+			return "", err
+		}
+	}
+	state := sha256.New()
+	if err := collector.writeTo(ctx, state, required); err != nil {
+		return "", err
+	}
+	collector.warn(s.cfg.Warn)
+	return hex.EncodeToString(state.Sum(nil)), nil
 }
 
-func (s *session) fingerprintDependencies(ctx context.Context, realWorkspace, journalClean string, excludedFixtures, rootSeen map[string]bool, addFile func(string) error) error {
-	args := append([]string{"list", "-deps", "-test", "-json"}, s.buildFlags()...)
-	args = append(args, append(slices.Clone(s.cfg.Patterns), s.testPatterns()...)...)
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Env, cmd.Dir = cleanEnv(), s.cfg.Dir
-	outcome := configureProcessGrace(cmd, s.killGrace())
-	out, err := outputWithCleanup(ctx, cmd, 0, outcome)
-	if err != nil {
-		return fmt.Errorf("go list dependency files: %w", err)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(out))
-	var files, localPkgDirs []string
-	for {
-		var pkg struct {
-			Dir                                                                  string
-			GoFiles, CgoFiles, TestGoFiles, XTestGoFiles                         []string
-			CFiles, CXXFiles, MFiles, HFiles, FFiles, SFiles, SwigFiles          []string
-			SwigCXXFiles, SysoFiles, EmbedFiles, TestEmbedFiles, XTestEmbedFiles []string
-			Module                                                               *struct {
-				GoMod, Dir string
-				Main       bool
-				Replace    *struct{ Dir, Version string }
-			}
-		}
-		if err := decoder.Decode(&pkg); err != nil {
-			if err != io.EOF {
-				return err
-			}
-			break
-		}
-		if module := pkg.Module; module != nil {
-			if module.GoMod != "" {
-				files = append(files, module.GoMod)
-			}
-			if (module.Main || (module.Replace != nil && module.Replace.Dir != "" && module.Replace.Version == "")) && pkg.Dir != "" {
-				localPkgDirs = append(localPkgDirs, pkg.Dir)
-			}
-		}
-		for _, file := range slices.Concat(pkg.GoFiles, pkg.CgoFiles, pkg.TestGoFiles, pkg.XTestGoFiles,
-			pkg.CFiles, pkg.CXXFiles, pkg.MFiles, pkg.HFiles, pkg.FFiles, pkg.SFiles, pkg.SwigFiles,
-			pkg.SwigCXXFiles, pkg.SysoFiles, pkg.EmbedFiles, pkg.TestEmbedFiles, pkg.XTestEmbedFiles) {
-			if !filepath.IsAbs(file) {
-				file = filepath.Join(pkg.Dir, file)
-			}
-			files = append(files, filepath.Clean(file))
-		}
-	}
-	var collected []string
-	collectFile := func(path string) error {
-		clean := filepath.Clean(path)
-		if clean == journalClean {
-			return nil
-		}
-		collected = append(collected, clean)
-		return nil
-	}
-	collectFixtureFile := func(path string) error {
-		if isExcludedCheckpointPath(path, excludedFixtures) {
-			return nil
-		}
-		return collectFile(path)
-	}
-	collectTree := func(root string) error {
-		canonical := filepath.Clean(root)
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
-			canonical = resolved
-		}
-		if rootSeen[canonical] {
-			return nil
-		}
-		rootSeen[canonical] = true
-		return hashTree(ctx, canonical, realWorkspace, collectFixtureFile)
-	}
-	slices.Sort(localPkgDirs)
-	for _, dir := range slices.Compact(localPkgDirs) {
-		if err := hashPackageDirFixtures(ctx, dir, realWorkspace, collectFixtureFile, collectTree); err != nil {
-			return err
-		}
-	}
-	collected = append(collected, files...)
-	slices.Sort(collected)
-	for _, path := range slices.Compact(collected) {
-		if err := addFile(path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func hashFile(state hash.Hash, path, realWorkspace string, addTree func(string) error) error {
+func hashFile(state hash.Hash, path string) error {
 	linfo, err := os.Lstat(path)
 	if err != nil {
 		return err
@@ -566,15 +344,6 @@ func hashFile(state hash.Hash, path, realWorkspace string, addTree func(string) 
 		writeHash(state, target)
 		info, err := os.Stat(path)
 		if err != nil {
-			return nil
-		}
-		if info.IsDir() {
-			if realDir, evalErr := filepath.EvalSymlinks(path); evalErr == nil {
-				if isStrictAncestorDir(realDir, realWorkspace) {
-					return fmt.Errorf("directory symlink escapes above workspace: %s", path)
-				}
-				return addTree(realDir)
-			}
 			return nil
 		}
 		if !info.Mode().IsRegular() {
