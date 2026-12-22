@@ -171,6 +171,7 @@ func TestReviewV099FingerprintMetadataCoversEveryHashedField(t *testing.T) {
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.com/fp\n\ngo 1.22\n")
 	fixture(t, dir, "a.go", "package fp\n")
+	fixture(t, dir, "x", "named by mutateForFingerprint as CheckpointInclude\n")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	env, err := environment(ctx, dir)

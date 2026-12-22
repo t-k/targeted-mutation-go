@@ -33,31 +33,41 @@ func (s *session) testPatterns() []string {
 	return s.cfg.Patterns
 }
 
-func moduleSearchDirs(ctx context.Context, dir string) []string {
+// listModuleDirs returns the directories of the main modules: the current
+// module, or every go.work member.
+func listModuleDirs(ctx context.Context, dir string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-json")
 	cmd.Dir = dir
 	cmd.Env = cleanEnv()
 	outcome := configureProcess(cmd)
 	out, err := outputWithCleanup(ctx, cmd, 0, outcome)
 	if err != nil {
-		return []string{dir}
+		return nil, fmt.Errorf("list main modules in %s: %w", dir, err)
 	}
 	var dirs []string
 	decoder := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var mod struct{ Dir string }
 		if err := decoder.Decode(&mod); err != nil {
-			break
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("decode main modules in %s: %w", dir, err)
 		}
 		if mod.Dir != "" {
 			dirs = append(dirs, mod.Dir)
 		}
 	}
-	if len(dirs) == 0 {
+	slices.Sort(dirs)
+	return slices.Compact(dirs), nil
+}
+
+func moduleSearchDirs(ctx context.Context, dir string) []string {
+	dirs, err := listModuleDirs(ctx, dir)
+	if err != nil || len(dirs) == 0 {
 		return []string{dir}
 	}
-	slices.Sort(dirs)
-	return slices.Compact(dirs)
+	return dirs
 }
 
 type testPackageResolutionError struct {
@@ -397,9 +407,15 @@ func hasNestedLiteralFile(dir, baseName string) bool {
 }
 
 func validateExcludeFilePatterns(dir string, patterns []string) error {
+	return validateGlobPatterns("--exclude-file", dir, patterns)
+}
+
+// validateGlobPatterns rejects empty and malformed patterns given to flag. A
+// malformed pattern that names an existing file is a literal, not a glob.
+func validateGlobPatterns(flag, dir string, patterns []string) error {
 	for _, raw := range patterns {
 		if strings.TrimSpace(raw) == "" {
-			return fmt.Errorf("invalid --exclude-file %q: pattern must not be empty", raw)
+			return fmt.Errorf("invalid %s %q: %w", flag, raw, errEmptyPattern)
 		}
 		if _, ok := isLiteralExcludePattern(dir, raw); ok {
 			continue
@@ -409,7 +425,7 @@ func validateExcludeFilePatterns(dir string, patterns []string) error {
 			if !strings.Contains(slashed, "/") && hasNestedLiteralFile(dir, normalizeGlobPath(slashed)) {
 				continue
 			}
-			return err
+			return fmt.Errorf("invalid %s %q: %w", flag, raw, err)
 		}
 	}
 	return nil
@@ -558,25 +574,27 @@ func normalizeGlobPath(p string) string {
 	return p
 }
 
+var errEmptyPattern = errors.New("pattern must not be empty")
+
 // matchFileGlob matches a slash-normalized --dir-relative path against pattern.
 // Patterns without '/' match against the file's basename; patterns containing '/'
 // (including leading './') match the full --dir-relative path with '**' path segments
 // matching zero or more directories.
 func matchFileGlob(rawPattern, relPath string) (bool, error) {
 	if strings.TrimSpace(rawPattern) == "" {
-		return false, fmt.Errorf("invalid --exclude-file %q: pattern must not be empty", rawPattern)
+		return false, errEmptyPattern
 	}
 	slashed := filepath.ToSlash(rawPattern)
 	hasSlash := strings.Contains(slashed, "/")
 	pattern := normalizeGlobPath(slashed)
 	if strings.TrimSpace(pattern) == "" {
-		return false, fmt.Errorf("invalid --exclude-file %q: pattern must not be empty", rawPattern)
+		return false, errEmptyPattern
 	}
 	relPath = normalizeGlobPath(relPath)
 	if !hasSlash {
 		matched, err := path.Match(pattern, path.Base(relPath))
 		if err != nil {
-			return false, fmt.Errorf("invalid --exclude-file %q: %w", rawPattern, err)
+			return false, err
 		}
 		return matched, nil
 	}
@@ -586,7 +604,7 @@ func matchFileGlob(rawPattern, relPath string) (bool, error) {
 			continue
 		}
 		if _, err := path.Match(seg, ""); err != nil {
-			return false, fmt.Errorf("invalid --exclude-file %q: %w", rawPattern, err)
+			return false, err
 		}
 	}
 	pathSegs := strings.Split(relPath, "/")
