@@ -112,8 +112,9 @@ func inconclusiveInParallel(status string) bool {
 // within a time budget, the failing tests of the other kills. Kills are sampled
 // so that each failing test is confirmed once before any of them is confirmed
 // again; the tests of kills the budget does not reach are checked together by
-// findCollidingTests. It stops silently when ctx is done; the caller reports the partial
-// campaign.
+// findCollidingTests. A kill that this check cannot vouch for stays provisional in
+// the checkpoint, so a later run evaluates or confirms it again. It stops silently
+// when ctx is done; the caller reports the partial campaign.
 func (s *session) recheckParallelResults(ctx context.Context, phase time.Duration, results []sourceResult, job func(int) recheckJob) error {
 	if s.cfg.Jobs <= 1 {
 		return nil
@@ -190,12 +191,24 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 			again = true
 		}
 	}
-	if unchecked != 0 && s.cfg.Warn != nil {
+	unconfirmed := make(map[int]bool)
+	doubtful := make(map[failingTest]bool)
+	for _, i := range kills {
+		if results[i].serial || results[i].finding.Status != "killed" {
+			continue
+		}
+		for _, test := range failingTests(&results[i]) {
+			if unchecked[test] {
+				unconfirmed[i], doubtful[test] = true, true
+			}
+		}
+	}
+	if len(doubtful) != 0 && s.cfg.Warn != nil {
 		fmt.Fprintf(s.cfg.Warn, "note: the failures of %d test(s) that killed mutants with --jobs %d were not confirmed serially within %s; if tests share a fixed port or file, compare with --jobs 1\n",
-			unchecked, s.cfg.Jobs, budget.Round(time.Millisecond))
+			len(doubtful), s.cfg.Jobs, budget.Round(time.Millisecond))
 	}
 	for i := range results {
-		if results[i].provisional {
+		if results[i].provisional && !unconfirmed[i] {
 			if err := s.settle(&results[i], job(i)); err != nil {
 				return err
 			}
@@ -204,27 +217,50 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 	return nil
 }
 
+// failingTest is a top-level test of a package. An empty name stands for a crash
+// before any test started.
+type failingTest struct{ pkg, name string }
+
+// failingTests lists what the kill r rests on. It is never empty.
+func failingTests(r *sourceResult) []failingTest {
+	names := topLevelTests(r.finding.Tests)
+	if len(names) == 0 {
+		names = []string{""}
+	}
+	tests := make([]failingTest, len(names))
+	for i, name := range names {
+		tests[i] = failingTest{pkg: r.failedPkg, name: name}
+	}
+	return tests
+}
+
 // findCollidingTests runs the tests behind the given kills on the code without a
 // mutant, in as many processes at once as there are workers. A test that fails
 // there collides with itself, so its failures say nothing about a mutant. The
 // cost is at most one run of the selected tests per package, however many kills
-// there are. It returns the number of tests it could not check.
-func (s *session) findCollidingTests(ctx context.Context, kills []*sourceResult) (int, error) {
-	unchecked := 0
+// there are. It returns the tests it could not check: those it could not run, and
+// those that did not finish in every process.
+func (s *session) findCollidingTests(ctx context.Context, kills []*sourceResult) (map[failingTest]bool, error) {
+	unchecked := make(map[failingTest]bool)
 	byPackage := make(map[string][]string)
 	for _, r := range kills {
-		if !s.collisions.explains(r.finding.Tests) {
-			byPackage[r.failedPkg] = append(byPackage[r.failedPkg], topLevelTests(r.finding.Tests)...)
+		if s.collisions.explains(r.finding.Tests) {
+			continue
+		}
+		for _, test := range failingTests(r) {
+			byPackage[test.pkg] = append(byPackage[test.pkg], test.name)
 		}
 	}
 	for _, pkg := range slices.Sorted(maps.Keys(byPackage)) {
 		names := topLevelTests(byPackage[pkg])
-		if len(names) == 0 {
-			continue // killed by a crash before any test started
+		skip := func(names []string) {
+			for _, name := range names {
+				unchecked[failingTest{pkg: pkg, name: name}] = true
+			}
 		}
 		// A --test filter with subtests cannot be narrowed to top-level names.
 		if pkg == "" || strings.Contains(s.cfg.TestRun, "/") {
-			unchecked += len(names)
+			skip(names)
 			continue
 		}
 		bin, cleanup, err := s.unmutatedTestBinary(ctx, pkg)
@@ -232,20 +268,51 @@ func (s *session) findCollidingTests(ctx context.Context, kills []*sourceResult)
 			return unchecked, err
 		}
 		if bin == nil {
-			unchecked += len(names)
+			skip(names)
 			continue
 		}
-		pattern := exactTestsPattern(names)
-		for _, run := range parallel(ctx, s.cfg.Jobs, s.cfg.Jobs, func(int) commandResult {
-			return s.runBinaryOptions(ctx, bin, "", "", pattern, false)
-		}) {
-			if run.kind == "failed" {
-				s.collisions.suspect(run.failed)
+		for _, batch := range batchTestNames(names) {
+			pattern := exactTestsPattern(batch)
+			for _, run := range parallel(ctx, s.cfg.Jobs, s.cfg.Jobs, func(int) commandResult {
+				return s.runBinaryOptions(ctx, bin, "", "", pattern, false)
+			}) {
+				if run.kind == "failed" {
+					s.collisions.suspect(run.failed)
+				}
+				skip(slices.DeleteFunc(slices.Clone(batch), func(name string) bool { return finishedIn(run, name) }))
 			}
 		}
 		cleanup()
 	}
 	return unchecked, nil
+}
+
+// finishedIn reports whether a run of a test binary says anything about the
+// named test: a timeout or an error does not, nor does a crash of another test
+// that ended the process first.
+func finishedIn(run commandResult, name string) bool {
+	if run.kind != "passed" && run.kind != "failed" {
+		return false
+	}
+	return name == "" || slices.Contains(run.failed, name) || slices.ContainsFunc([]string{"pass:", "fail:", "skip:"}, func(action string) bool {
+		return slices.Contains(run.events, action+name)
+	})
+}
+
+// batchTestNames splits names so that the pattern of each batch fits on a
+// command line.
+func batchTestNames(names []string) [][]string {
+	var batches [][]string
+	start, size := 0, len(exactTestsPattern(nil))
+	for i, name := range names {
+		added := len(regexp.QuoteMeta(name)) + len("|")
+		if i > start && size+added > maxBatchPatternBytes {
+			batches = append(batches, names[start:i])
+			start, size = i, len(exactTestsPattern(nil))
+		}
+		size += added
+	}
+	return append(batches, names[start:])
 }
 
 // unmutatedTestBinary returns the probe binary of pkg, which runs no mutant

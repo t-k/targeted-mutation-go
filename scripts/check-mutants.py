@@ -104,6 +104,31 @@ mutants = {
         "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckPICT$",
         "(!r.resumed || r.provisional)", "!r.resumed",
     ),
+    "serial run does not reuse provisional kills": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestParallelRecheckPICT$",
+        "\tif s.cfg.Jobs > 1 {\n\t\tkeys = append(", "\tif true {\n\t\tkeys = append(",
+    ),
+    "unconfirmed kills stay provisional": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckSettlesOnlyCheckedKills$",
+        "if results[i].provisional && !unconfirmed[i] {", "if results[i].provisional {",
+    ),
+    "inconclusive collision checks are counted": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckSettlesOnlyCheckedKills$",
+        'if run.kind != "passed" && run.kind != "failed" {', "if false {",
+    ),
+    "collision check patterns are split": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestBatchTestNamesFitsOnACommandLine$",
+        "if i > start && size+added > maxBatchPatternBytes {", "if false {",
+    ),
+    "skipped module next to an evaluated one is incomplete": (
+        "internal/campaign/campaign.go", "./internal/cli", "^TestMixedWorkspaceReportsTheUnevaluatedModule$",
+        "\ts.applyKillGraceStats(report)\n\ts.recordUnsupportedGoVersion(report)\n", "\ts.applyKillGraceStats(report)\n",
+    ),
+    "unchanged sites of a skipped module are out of scope": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestMixedWorkspaceSince$",
+        "if unchangedCount || s.productionScope.Contains(path, span.Start, span.End) {",
+        "if unchangedCount || s.productionScope.Contains(path, span.Start, span.End) || true {",
+    ),
     "parallel kill is saved as provisional": (
         "internal/campaign/resume.go", "./internal/campaign", "^TestParallelRecheckPICT$",
         'if s.cfg.Jobs > 1 && result.finding.Status == "killed" {', "if false {",
@@ -162,7 +187,7 @@ mutants = {
     ),
     "formatted program names may be executed": (
         "internal/campaign/coverage.go", "./internal/campaign", "^TestBatch3ProgramNameReadsAreNotSubprocessTests$",
-        'if receiver.Name != "fmt" {', "if true {",
+        "if isTestingValue(receiver, testingNames) {", "if true {",
     ),
 }
 

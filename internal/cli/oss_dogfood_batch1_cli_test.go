@@ -95,6 +95,59 @@ func TestBatch1OldGoModuleOtherModes(t *testing.T) {
 	}
 }
 
+// The verdicts of one module say nothing about another one that was skipped.
+func TestMixedWorkspaceReportsTheUnevaluatedModule(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{"go.work": "go 1.26.0\n\nuse (\n\t./new\n\t./old\n)\n"}
+	for name, version := range map[string]string{"new": "1.26.0", "old": "1.17"} {
+		files[name+"/go.mod"] = "module example.org/" + name + "\n\ngo " + version + "\n"
+		files[name+"/a.go"] = "package " + name + "\n\nfunc Big(x int) bool { return x > 5 }\n"
+		files[name+"/a_test.go"] = "package " + name + "\n\nimport \"testing\"\n\nfunc TestBig(t *testing.T) {\n\tif Big(5) || !Big(6) || Big(4) || !Big(7) {\n\t\tt.Fatal(\"bounds\")\n\t}\n}\n"
+	}
+	writeFiles(t, dir, files)
+	check := func(name string, report campaign.Report, code int) {
+		t.Helper()
+		if code != 3 || report.Killed == 0 || report.Survived != 0 || report.Incomplete != 1 || report.Unevaluated != 1 {
+			t.Errorf("%s: exit %d, %+v", name, code, report)
+		}
+		if report.UnsupportedGo == nil || report.UnsupportedGo.Sites != 1 || !strings.Contains(report.UnsupportedGo.Message, "example.org/old") {
+			t.Fatalf("%s: unsupported_go_version = %+v", name, report.UnsupportedGo)
+		}
+	}
+	journal := filepath.Join(t.TempDir(), "run.jsonl")
+	report, code := analyzeJSON(t, dir, "--no-config", "--checkpoint", journal)
+	check("json", report, code)
+	if report.Evaluation == campaign.EvaluationUnsupportedGo {
+		t.Error("the supported module was evaluated")
+	}
+	if pkgs := report.UnsupportedGo.Packages; len(pkgs) != 1 || pkgs[0].Package != "example.org/old" || pkgs[0].GoVersion != "1.17" {
+		t.Errorf("packages = %+v", pkgs)
+	}
+	for format, want := range map[string]string{
+		"text": "NOT EVALUATED 1 comparison site(s)", "markdown": "Not evaluated (`unsupported-go-version`)", "sarif": `"executionSuccessful":false`,
+	} {
+		for _, extra := range [][]string{nil, {"--report-only"}} {
+			code, out, errOut := runCLI(append([]string{"analyze", "--dir", dir, "--no-config", "--checkpoint", journal, "--format", format}, extra...)...)
+			if code != 3 || !strings.Contains(out, want) || !strings.Contains(out, "example.org/old") {
+				t.Errorf("%s %v: exit %d\n%s%s", format, extra, code, out, errOut)
+			}
+			for _, wrong := range []string{"No unsuppressed test gaps found", "no candidate was evaluated"} {
+				if strings.Contains(out, wrong) {
+					t.Errorf("%s %v claims %q:\n%s", format, extra, wrong, out)
+				}
+			}
+		}
+	}
+	report, code = analyzeJSON(t, dir, "--no-config", "--checkpoint", journal, "--report-only")
+	check("report-only", report, code)
+	// Leaving the old module out, or evaluating it without probes, is complete.
+	for _, args := range [][]string{{"./new/..."}, {"--exclude-file", "old/a.go"}, {"--full"}} {
+		if report, code := analyzeJSON(t, dir, append([]string{"--no-config"}, args...)...); code == 3 || report.Incomplete != 0 || report.UnsupportedGo != nil {
+			t.Errorf("%v: exit %d, %+v", args, code, report)
+		}
+	}
+}
+
 // A module without any comparison stays an ordinary empty result.
 func TestBatch1OldGoModuleWithoutSitesIsClean(t *testing.T) {
 	dir := t.TempDir()

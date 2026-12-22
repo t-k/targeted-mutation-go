@@ -451,9 +451,14 @@ func (s *session) cachedEditKey(f Finding, site *target.Site, reached []*consume
 func provisionalKillKey(key string) string { return key + ":parallel-kill" }
 
 // lookupCachedEdit returns the reusable record for key and the key it is stored
-// under.
+// under. A run without other workers has no recheck phase that could confirm a
+// provisional kill, so it evaluates the candidate again instead.
 func (s *session) lookupCachedEdit(f Finding, key string) (checkpointFinding, string, bool) {
-	for _, candidate := range []string{key, provisionalKillKey(key)} {
+	keys := []string{key}
+	if s.cfg.Jobs > 1 {
+		keys = append(keys, provisionalKillKey(key))
+	}
+	for _, candidate := range keys {
 		saved, ok := s.journal.Get(candidate)
 		if ok && saved.ID == f.ID && checkpointVerdict(saved.Status) {
 			return saved, candidate, true

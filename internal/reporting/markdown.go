@@ -224,7 +224,7 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 		b.WriteString("> **Note:** No mutation candidates matched the target scope (`no-sites`).\n\n")
 	}
 	if report.UnsupportedGo != nil {
-		fmt.Fprintf(&b, "> **Warning:** Nothing was evaluated (`%s`): %s\n\n", campaign.EvaluationUnsupportedGo, mdText(report.UnsupportedGo.Message))
+		fmt.Fprintf(&b, "> **Warning:** Not evaluated (`%s`): %s\n\n", campaign.EvaluationUnsupportedGo, mdText(report.UnsupportedGo.Message))
 	}
 
 	gapNotes := []string{fmt.Sprintf("%d suppressed", report.Suppressed)}
@@ -253,8 +253,10 @@ func WriteMarkdownWithOptions(w io.Writer, report campaign.Report, opts Markdown
 		b.WriteByte('\n')
 	}
 
-	if len(gaps) == 0 && report.UnsupportedGo != nil {
+	if len(gaps) == 0 && report.UnsupportedGo != nil && report.MutantsRun == 0 {
 		b.WriteString("Test gaps are unknown because no candidate was evaluated.\n")
+	} else if len(gaps) == 0 && report.UnsupportedGo != nil {
+		b.WriteString("The evaluated candidates have no unsuppressed test gaps. Gaps in the packages that were not evaluated are unknown.\n")
 	} else if len(gaps) == 0 {
 		b.WriteString("No unsuppressed test gaps found.\n")
 	} else {

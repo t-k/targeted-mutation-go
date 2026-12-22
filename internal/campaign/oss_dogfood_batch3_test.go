@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/t-k/targeted-mutation-go/internal/checkpoint"
+	"github.com/t-k/targeted-mutation-go/internal/target"
 )
 
 // F-07: only the last of many tests produces the distinguishing value. Trying
@@ -476,6 +477,19 @@ func TestBatch3ProgramNameReadsAreNotSubprocessTests(t *testing.T) {
 		"other NewFlagSet":   {``, `helper.NewFlagSet(os.Args[0])`, true},
 		"compared, then run": {``, `if os.Args[0] != "" { spawn(os.Args[0]) }`, true},
 		"index of target":    {``, `paths[os.Args[0]] = "x"`, true},
+		"renamed fmt":        {`f "fmt"`, `spawn(f.Errorf("%s", os.Args[0]).Error())`, true},
+		"own Log":            {``, `runner.Log(os.Args[0])`, true},
+		"own local Log":      {``, `var r runner; r.Log(os.Args[0])`, true},
+		"shadowed t":         {``, `{ t := newRunner(t); t.Log(os.Args[0]) }`, true},
+		"own T":              {``, `func(t *runner.T) { t.Log(os.Args[0]) }(nil)`, true},
+		"own testing name":   {`testing2 "example.org/testing"`, `func(t *testing2.T) { t.Log(os.Args[0]) }(nil)`, true},
+		"embedded T":         {``, `s := struct{ *testing.T }{t}; s.Log(os.Args[0])`, true},
+		"log":                {``, `t.Log(os.Args[0])`, false},
+		"log in subtest":     {``, `t.Run("x", func(st *testing.T) { st.Fatalf("%s", os.Args[0]) })`, false},
+		"log of TB":          {``, `func(tb testing.TB) { tb.Skip(os.Args[0]) }(t)`, false},
+		"log of B and F":     {``, `_, _ = func(b *testing.B) { b.Error(os.Args[0]) }, func(f *testing.F) { f.Fatal(os.Args[0]) }`, false},
+		"declared variable":  {``, `var tb testing.TB = t; tb.Logf("%s", os.Args[0])`, false},
+		"renamed testing":    {`check "testing"`, `func(t *check.T) { t.Log(os.Args[0]) }(t)`, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -486,5 +500,18 @@ func TestBatch3ProgramNameReadsAreNotSubprocessTests(t *testing.T) {
 				t.Errorf("detected %v, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+// The previous version of a test file is judged like the current one.
+func TestBatch3PreviousProgramNameReads(t *testing.T) {
+	dir := t.TempDir()
+	s := &session{packages: []target.Package{{Path: "example.org/p", Dir: dir, Name: "p"}}}
+	for body, want := range map[string]bool{"t.Log(os.Args[0])": false, "runner.Log(os.Args[0])": true} {
+		src := "package p\n\nimport (\n\t\"os\"\n\t\"os/exec\"\n\t\"testing\"\n)\n\nvar _ = exec.ErrNotFound\n\nfunc TestA(t *testing.T) { " + body + " }\n"
+		got := s.withPreviousSubprocessPackages([]target.Replacement{{Path: filepath.Join(dir, "a_test.go"), Data: []byte(src)}})
+		if got["example.org/p"] != want {
+			t.Errorf("%s: subprocess test %t, want %t", body, got["example.org/p"], want)
+		}
 	}
 }

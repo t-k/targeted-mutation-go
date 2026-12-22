@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.12.0] - 2026-12-23
 
-These fixes can change exit codes: gaps that were missed before now exit with `2`, and the default mode exits with `3` instead of `0` for modules that declare a Go version below 1.18.
+These fixes can change exit codes: gaps that were missed before now exit with `2`, and the default mode exits with `3` instead of `0` when it skips comparison sites of modules that declare a Go version below 1.18, also if other modules of the workspace were evaluated.
 
 ### Added
 
@@ -15,9 +15,9 @@ These fixes can change exit codes: gaps that were missed before now exit with `2
 ### Changed
 
 - `--suggest-assertions` runs halves of a large test suite together instead of trying the first 32 tests by name, so it finds a single matching test among thousands. Suites small enough to try every test behave as before.
-- Tests that only compare or print `os.Args[0]`, or name a flag set with it, no longer count as tests that spawn subprocesses.
-- The default mode no longer reports a module that declares a Go version below 1.18 as clean. Probes cannot evaluate it, so every format says that its comparison sites were not evaluated and points to `--full` and `--source-only`, JSON has `"evaluation": "unsupported-go-version"` and `unsupported_go_version`, and the exit code is `3`. `--full`, `--source-only` and `--list` are unchanged.
-- With `--jobs` above 1, verdicts that a collision between parallel test processes can explain are rechecked serially. If a verdict changes, a warning on `stderr` names the tests and suggests `--jobs 1`.
+- Tests that only compare `os.Args[0]`, print it with `testing.T`, `B`, `F` or `TB`, or name a flag set with it, no longer count as tests that spawn subprocesses.
+- The default mode no longer reports a module that declares a Go version below 1.18 as clean. Probes cannot evaluate it, so every format says that its comparison sites were not evaluated and points to `--full` and `--source-only`, JSON has `unsupported_go_version`, the sites count as `incomplete`, and the exit code is `3`. In a workspace that also has newer modules, their verdicts are reported as usual; `"evaluation": "unsupported-go-version"` means that nothing was evaluated. With `--since`, unchanged code of such a module counts only if its tests changed. A baseline cannot be saved from such a run; exclude the module or pass `--full`. `--full`, `--source-only` and `--list` are unchanged.
+- With `--jobs` above 1, verdicts that a collision between parallel test processes can explain are rechecked serially. If a verdict changes, a warning on `stderr` names the tests and suggests `--jobs 1`. Kills that could not be confirmed are not saved as final in `--checkpoint`: a later run confirms them, and `--jobs 1` evaluates them again.
 - `--checkpoint` reuses `killed by timeout` verdicts that a run without other workers confirmed, so a resumed campaign does not wait for the same timeouts again. Unconfirmed timeouts and external signal kills are still evaluated again.
 - Checkpoint fingerprints (v6) ignore file permissions except the executable bit, and a mismatch names up to five changed files. Existing checkpoints require `--checkpoint-reset-on-mismatch` or a fresh path.
 - `--audit N` samples reproducibly across files and rules instead of taking the first candidates, and JSON lists the checked IDs in `audited_ids`.
@@ -152,6 +152,7 @@ These fixes can change exit codes: gaps that were missed before now exit with `2
 
 - Initial release of targeted mutation testing for Go.
 
+[0.12.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.12.0
 [0.11.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.11.0
 [0.10.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.10.0
 [0.9.9]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.9

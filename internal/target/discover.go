@@ -46,10 +46,10 @@ type Package struct {
 	// Module is the path of the module that contains the package.
 	Module string
 	// ProbeSkippedGoVersion is the go directive that rules out probes, and
-	// ProbeSkippedSites counts, per file, the comparison sites the default mode
-	// would have observed without it.
+	// ProbeSkippedSites holds, per file, the lines of the comparison sites the
+	// default mode would have observed without it.
 	ProbeSkippedGoVersion string
-	ProbeSkippedSites     map[string]int
+	ProbeSkippedSites     map[string][]Span
 	Files                 []*File
 	Paths                 []string
 	ScannedFiles          []string
@@ -478,9 +478,11 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 				findSites(&counted, syntax, astFile, pkg, scope, false, testDecls)
 				if len(counted.Sites) != 0 {
 					if p.ProbeSkippedSites == nil {
-						p.ProbeSkippedSites = make(map[string]int)
+						p.ProbeSkippedSites = make(map[string][]Span)
 					}
-					p.ProbeSkippedSites[path] = len(counted.Sites)
+					for _, site := range counted.Sites {
+						p.ProbeSkippedSites[path] = append(p.ProbeSkippedSites[path], Span{Start: site.StartLine, End: site.EndLine})
+					}
 				}
 			}
 			if options.Full || options.SourceOnly {

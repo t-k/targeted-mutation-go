@@ -266,7 +266,7 @@ func (s *session) withPreviousSubprocessPackages(files []target.Replacement) map
 		if f.Data == nil || !strings.HasSuffix(f.Path, "_test.go") {
 			continue
 		}
-		tree, err := parser.ParseFile(fset, f.Path, f.Data, parser.SkipObjectResolution)
+		tree, err := parser.ParseFile(fset, f.Path, f.Data, 0) // isTestingValue needs resolved identifiers
 		if err != nil {
 			continue
 		}

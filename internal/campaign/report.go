@@ -54,7 +54,8 @@ type BaselineFailure struct {
 }
 
 // EvaluationUnsupportedGo marks a run that evaluated nothing because every
-// comparison site is in a module whose go directive rules out probes.
+// comparison site is in a module whose go directive rules out probes. When other
+// modules were evaluated, only Report.UnsupportedGo tells.
 const EvaluationUnsupportedGo = "unsupported-go-version"
 
 // UnsupportedGoVersion lists the packages probes skipped because of their go

@@ -181,6 +181,9 @@ type session struct {
 	ignoreScope          target.Scope
 	productionScope      target.Scope
 	weakenedActive       bool
+	// changedTests are the previous versions of the test files that --since
+	// compares, unless they turned out to be incompatible.
+	changedTests         []target.Replacement
 	idRoot               string
 	excludedFileCount    int
 	shard                shardSelection
@@ -437,7 +440,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	if cfg.Jobs > 1 {
 		workerProcs = max(1, runtime.GOMAXPROCS(0)/cfg.Jobs)
 	}
-	s := session{runCtx: ctx, cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, collisions: &collisionLog{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List}
+	s := session{runCtx: ctx, cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, collisions: &collisionLog{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List, changedTests: previous}
 	defer s.collisions.warn(cfg.Warn, cfg.Jobs)
 	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
 	if testPackages != nil {
@@ -654,6 +657,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 				s.restrictToScope(productionScope, reversions, &report)
 				scope = productionScope
 				previous = nil
+				s.changedTests = nil
 				s.weakenedActive = false
 			} else {
 				defer prechecked.close()
@@ -677,11 +681,8 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		}
 		s.warnNoSites(ctx, scope)
 		report.Evaluation = "no-sites"
-		if unsupported := s.unsupportedGoVersion(); unsupported != nil {
-			// Exit code 3: candidates exist, but none of them has a verdict.
-			report.Evaluation, report.UnsupportedGo = EvaluationUnsupportedGo, unsupported
-			report.Unevaluated += unsupported.Sites
-			report.Incomplete += unsupported.Sites
+		if s.unsupportedGoVersion() != nil {
+			report.Evaluation = EvaluationUnsupportedGo
 		}
 		if err := s.finish(&report, finishOptions{}); err != nil {
 			return report, err
@@ -1409,6 +1410,7 @@ func (s *session) finalizePartial(report *Report, st partialState) {
 	if report.Incomplete == 0 {
 		report.Incomplete = 1
 	}
+	s.recordUnsupportedGoVersion(report)
 	report.Evaluation = "incomplete"
 	s.applyKillGraceStats(report)
 	s.warnKilledIgnored()
@@ -1547,6 +1549,7 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 	if report.Incomplete == 0 {
 		report.Incomplete = 1
 	}
+	s.recordUnsupportedGoVersion(report)
 	report.Evaluation = "incomplete"
 	s.applyKillGraceStats(report)
 	s.warnKilledIgnored()
@@ -1583,6 +1586,7 @@ func (s *session) finish(report *Report, opts finishOptions) error {
 	slices.SortStableFunc(report.Findings, compareFindings)
 	annotateLikelyEquivalent(s.packages, s.rel, report.Findings)
 	s.applyKillGraceStats(report)
+	s.recordUnsupportedGoVersion(report)
 	s.warnKilledIgnored()
 	if opts.warnUnmatchedIgnores {
 		s.warnUnmatchedIgnores()
@@ -1968,20 +1972,60 @@ func (s *session) warnProbeSkippedGoVersion() {
 		len(skipped), summarizeList(skipped, 5), version, hint)
 }
 
+// recordUnsupportedGoVersion adds the sites of unsupportedGoVersion to report,
+// whether or not other modules of the workspace were evaluated. They have no
+// verdict, so the exit code is 3.
+func (s *session) recordUnsupportedGoVersion(report *Report) {
+	unsupported := s.unsupportedGoVersion()
+	if unsupported == nil {
+		return
+	}
+	report.UnsupportedGo = unsupported
+	report.Unevaluated += unsupported.Sites
+	report.Incomplete += unsupported.Sites
+}
+
+// modulesWithChangedTests returns the modules of the test files that --since
+// compares with their previous version.
+func (s *session) modulesWithChangedTests() map[string]bool {
+	modules := make(map[string]bool)
+	for _, changed := range s.changedTests {
+		dir := filepath.Dir(changed.Path)
+		owner := target.Package{}
+		for _, pkg := range s.packages {
+			if pkg.Module != "" && len(pkg.Dir) > len(owner.Dir) && (pkg.Dir == dir || isStrictAncestorDir(pkg.Dir, dir)) {
+				owner = pkg
+			}
+		}
+		modules[owner.Module] = true
+	}
+	return modules
+}
+
 // unsupportedGoVersion describes the comparison sites the default mode could not
 // observe because their module declares a Go version older than probes support.
-// It returns nil when no selected file has such a site.
+// With --since, unchanged sites count only if tests of their module changed,
+// because only then would the run have checked them for weakened tests. It
+// returns nil when no selected file has such a site.
 func (s *session) unsupportedGoVersion() *UnsupportedGoVersion {
 	if s.cfg.Full || s.cfg.SourceOnly {
 		return nil
 	}
 	result := &UnsupportedGoVersion{}
 	var names, versions []string
+	retested := s.modulesWithChangedTests()
 	for _, pkg := range s.packages {
+		// An unknown owner of a changed test may be any module.
+		unchangedCount := retested[pkg.Module] || retested[""]
 		sites := 0
-		for path, count := range pkg.ProbeSkippedSites {
-			if !s.isExcludedFile(s.rel(path)) {
-				sites += count
+		for path, spans := range pkg.ProbeSkippedSites {
+			if s.isExcludedFile(s.rel(path)) {
+				continue
+			}
+			for _, span := range spans {
+				if unchangedCount || s.productionScope.Contains(path, span.Start, span.End) {
+					sites++
+				}
 			}
 		}
 		if sites == 0 {

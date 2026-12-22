@@ -3,6 +3,7 @@ package campaign
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,10 +18,12 @@ import (
 // in the report and in the checkpoint, also when an interrupted run left it.
 func TestParallelRecheckPICT(t *testing.T) {
 	status := map[string]string{"killed": "killed", "survived": "assertion-gap", "unstable": "unstable", "build-error": "build-error"}
-	for _, row := range loadPICTTable(t, "parallel-recheck.tsv", "Parallel", "Serial", "Collider", "Origin", "Journal", "Results") {
+	for _, row := range loadPICTTable(t, "parallel-recheck.tsv", "Parallel", "Serial", "Collider", "Origin", "Journal", "Results", "ResumeJobs") {
 		t.Run(strings.Join(row, "/"), func(t *testing.T) {
 			parallelStatus, serialStatus := status[row[0]], status[row[1]]
 			known, resumed, saved, many := row[2] == "known", row[3] == "resumed", row[4] == "yes", row[5] == "many"
+			// --jobs may change between the interrupted run and the one that resumes it.
+			serialResume := row[6] == "1"
 			candidate := Finding{ID: "candidate", File: "a.go", Line: 1}
 			verdict := func(status string) Finding {
 				f := candidate
@@ -31,8 +34,8 @@ func TestParallelRecheckPICT(t *testing.T) {
 				return f
 			}
 			path := filepath.Join(t.TempDir(), "run.jsonl")
-			open := func() *session {
-				s := &session{cfg: Config{Jobs: 4}, collisions: &collisionLog{}, baselineKey: "baseline"}
+			open := func(jobs int) *session {
+				s := &session{cfg: Config{Jobs: jobs}, collisions: &collisionLog{}, baselineKey: "baseline"}
 				if saved {
 					journal, err := checkpoint.Open[checkpointFinding](path, "same")
 					if err != nil {
@@ -45,19 +48,30 @@ func TestParallelRecheckPICT(t *testing.T) {
 			}
 			evaluate := func(s *session) sourceResult {
 				return s.cachedEdit(candidate, nil, nil, func() sourceResult {
-					return sourceResult{jobResult: jobResult{finding: verdict(parallelStatus), failedPkg: "example.org/p", runs: 1}}
+					status := parallelStatus
+					if s.cfg.Jobs == 1 {
+						status = serialStatus
+					}
+					return sourceResult{jobResult: jobResult{finding: verdict(status), failedPkg: "example.org/p", runs: 1}}
 				})
 			}
-			s := open()
+			s := open(4)
 			result := evaluate(s)
 			if resumed {
 				// The first process stopped before its recheck phase.
 				if err := s.journal.Close(); err != nil {
 					t.Fatal(err)
 				}
-				s = open()
-				if result = evaluate(s); !result.resumed || !result.provisional {
-					t.Fatalf("a parallel kill must be resumed as provisional: %+v", result)
+				if serialResume {
+					s = open(1)
+					if s.hasCachedEdit(candidate, nil, nil) {
+						t.Error("the estimate of a serial run leaves out a kill it has to evaluate")
+					}
+				} else {
+					s = open(4)
+				}
+				if result = evaluate(s); result.resumed == serialResume || result.provisional == serialResume {
+					t.Fatalf("a parallel kill must be resumed as provisional, or evaluated again with --jobs 1: %+v", result)
 				}
 			}
 			var warn bytes.Buffer
@@ -87,7 +101,7 @@ func TestParallelRecheckPICT(t *testing.T) {
 			s.collisions.warn(&warn, 4)
 
 			// A single fresh result had no other worker to collide with.
-			rechecked := many || resumed
+			rechecked := (many || resumed) && !serialResume
 			want := parallelStatus
 			wantConfirms, wantReruns := 0, 0
 			if rechecked {
@@ -98,6 +112,9 @@ func TestParallelRecheckPICT(t *testing.T) {
 						wantReruns = 0
 					}
 				}
+			}
+			if serialResume {
+				want = serialStatus
 			}
 			if got := results[0].finding.Status; got != want {
 				t.Errorf("verdict %s, want %s", got, want)
@@ -118,7 +135,7 @@ func TestParallelRecheckPICT(t *testing.T) {
 			if err := s.journal.Close(); err != nil {
 				t.Fatal(err)
 			}
-			s = open()
+			s = open(4)
 			entry, _, ok := s.lookupCachedEdit(candidate, s.cachedEditKey(candidate, nil, nil))
 			switch {
 			case checkpointVerdict(want):
@@ -276,6 +293,124 @@ func TestParallelRecheckReportsUncheckedTests(t *testing.T) {
 	}
 	if !strings.Contains(warn.String(), "1 test(s)") || !strings.Contains(warn.String(), "--jobs 1") {
 		t.Errorf("expected a note about the unchecked test, got %q", &warn)
+	}
+}
+
+// A kill beyond the budget gets a settled checkpoint record only if the
+// collision check could run its tests. Otherwise a later run would reuse it
+// without any confirmation.
+func TestParallelRecheckSettlesOnlyCheckedKills(t *testing.T) {
+	skipSlowInShort(t)
+	const pkg = "example.org/doubt"
+	for name, tc := range map[string]struct {
+		tests   string // body of the test file of pkg
+		failed  []string
+		failure string // package of the kill, pkg by default
+		testRun string
+		settled bool
+	}{
+		"clean":           {tests: "func TestX(t *testing.T) {}", failed: []string{"TestX/case"}, settled: true},
+		"clean init":      {tests: "func TestX(t *testing.T) {}", settled: true},
+		"timeout":         {tests: "func TestX(t *testing.T) { select {} }\n\nfunc init() { go func() { for { time.Sleep(time.Hour) } }() }", failed: []string{"TestX"}},
+		"TestMain exits":  {tests: "func TestX(t *testing.T) {}\n\nfunc TestMain(m *testing.M) { time.Sleep(0); os.Exit(3) }", failed: []string{"TestX"}},
+		"init crash":      {tests: "func TestX(t *testing.T) {}\n\nfunc init() { panic(\"port in use\") }"},
+		"crash before it": {tests: "func TestA(t *testing.T) { panic(\"port in use\") }\n\nfunc TestX(t *testing.T) {}", failed: []string{"TestA", "TestX"}},
+		"not run":         {tests: "func TestOther(t *testing.T) {}", failed: []string{"TestX"}},
+		"build failure":   {tests: "func TestX(t *testing.T) { undefined() }", failed: []string{"TestX"}},
+		"subtest filter":  {tests: "func TestX(t *testing.T) {}", failed: []string{"TestX/case"}, testRun: "TestX/case"},
+		"unknown package": {tests: "func TestX(t *testing.T) {}", failed: []string{"TestX"}, failure: "none"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			fixture(t, dir, "go.mod", "module "+pkg+"\n\ngo 1.26.0\n")
+			fixture(t, dir, "doubt.go", "package doubt\n")
+			fixture(t, dir, "doubt_test.go", "package doubt\n\nimport (\n\t\"os\"\n\t\"testing\"\n\t\"time\"\n)\n\nvar _, _ = os.Args, time.Now\n\n"+tc.tests+"\n")
+			env, err := environment(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			journal, err := checkpoint.Open[checkpointFinding](filepath.Join(t.TempDir(), "run.jsonl"), "same")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer journal.Close()
+			var warn bytes.Buffer
+			s := &session{cfg: Config{Dir: dir, Jobs: 2, TestRun: tc.testRun, Timeout: 3 * time.Second, BuildTimeout: 2 * time.Minute, Warn: &warn}, env: env, scratch: t.TempDir(), journal: journal,
+				testPackages: []target.Package{{Path: pkg, Dir: dir}}, collisions: &collisionLog{}, killGraceStats: &killGraceCounter{}}
+			failedPkg := pkg
+			if tc.failure != "" {
+				failedPkg = ""
+			}
+			// The first two kills use the budget up, which leaves the last one.
+			var candidates []Finding
+			var results []sourceResult
+			for _, kill := range []struct {
+				id    string
+				tests []string
+			}{{"first", []string{"TestFirst"}}, {"second", []string{"TestSecond"}}, {"last", tc.failed}} {
+				candidate := Finding{ID: kill.id, File: "doubt.go", Line: 1}
+				candidates = append(candidates, candidate)
+				results = append(results, s.cachedEdit(candidate, nil, nil, func() sourceResult {
+					killed := candidate
+					killed.Status, killed.Tests = "killed", kill.tests
+					return sourceResult{jobResult: jobResult{finding: killed, failedPkg: failedPkg}}
+				}))
+			}
+			if err := s.recheckParallelResults(t.Context(), 0, results, func(i int) recheckJob {
+				confirm := func(*session) sourceResult {
+					time.Sleep(minConfirmBudget)
+					return sourceResult{jobResult: jobResult{finding: results[i].finding}}
+				}
+				return recheckJob{finding: candidates[i], confirm: confirm, rerun: confirm}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for i, candidate := range candidates {
+				if results[i].finding.Status != "killed" {
+					t.Errorf("%s ended as %s", candidate.ID, results[i].finding.Status)
+				}
+				want := i < 2 || tc.settled
+				entry, _, ok := s.lookupCachedEdit(candidate, s.cachedEditKey(candidate, nil, nil))
+				if !ok || entry.ParallelKill == want {
+					t.Errorf("%s: found %t, provisional %t, want settled %t", candidate.ID, ok, entry.ParallelKill, want)
+				}
+			}
+			if noted := strings.Contains(warn.String(), "1 test(s)"); noted == tc.settled {
+				t.Errorf("settled = %t, but the note is %q", tc.settled, &warn)
+			}
+			// A serial run must not reuse what nobody confirmed.
+			serial := s.serialSession()
+			if got := serial.hasCachedEdit(candidates[2], nil, nil); got != tc.settled {
+				t.Errorf("--jobs 1 reuses the kill: %t, want %t", got, tc.settled)
+			}
+		})
+	}
+}
+
+func TestBatchTestNamesFitsOnACommandLine(t *testing.T) {
+	var names []string
+	for i := range 2000 {
+		names = append(names, fmt.Sprintf("TestWithAQuiteLongName_%04d", i))
+	}
+	batches := batchTestNames(names)
+	if len(batches) < 2 || !slices.Equal(slices.Concat(batches...), names) {
+		t.Fatalf("%d batches do not cover every name once", len(batches))
+	}
+	for i, batch := range batches {
+		if size := len(exactTestsPattern(batch)); size > maxBatchPatternBytes {
+			t.Errorf("pattern %d has %d bytes", i, size)
+		}
+		if i > 0 && len(exactTestsPattern(append(slices.Clone(batches[i-1]), batch[0]))) <= maxBatchPatternBytes {
+			t.Errorf("batch %d ends early", i-1)
+		}
+	}
+	long := strings.Repeat("T", maxBatchPatternBytes)
+	if got := batchTestNames([]string{"TestA", long, "TestB"}); len(got) != 3 {
+		t.Errorf("an oversized name must run alone, got %d batches", len(got))
+	}
+	if got := batchTestNames([]string{""}); len(got) != 1 {
+		t.Errorf("a crash before any test needs one run, got %d", len(got))
 	}
 }
 

@@ -336,7 +336,7 @@ func filterSubprocessTestFiles(paths []string, isMainPkg bool) []string {
 	parsed := make([]parsedFile, 0, len(paths))
 	pkgHasExecImport := false
 	for _, fullPath := range paths {
-		file, err := parser.ParseFile(fset, fullPath, nil, parser.SkipObjectResolution)
+		file, err := parser.ParseFile(fset, fullPath, nil, 0) // isTestingValue needs resolved identifiers
 		if err != nil {
 			continue
 		}
@@ -477,15 +477,21 @@ func fileHasSubprocessTest(file *ast.File, isMainPkg, pkgHasExecImport bool) boo
 // exec.Command and is left out.
 func textOnlyOperands(file *ast.File) map[ast.Expr]bool {
 	flagNames := make(map[string]bool)
+	testingNames := make(map[string]bool)
 	for _, imp := range file.Imports {
 		path, err := strconv.Unquote(imp.Path.Value)
-		if err != nil || path != "flag" && filepath.Base(path) != "pflag" {
+		if err != nil {
 			continue
 		}
+		name := filepath.Base(path)
 		if imp.Name != nil {
-			flagNames[imp.Name.Name] = true
-		} else {
-			flagNames[filepath.Base(path)] = true
+			name = imp.Name.Name
+		}
+		switch {
+		case path == "flag" || filepath.Base(path) == "pflag":
+			flagNames[name] = true
+		case path == "testing":
+			testingNames[name] = true
 		}
 	}
 	found := make(map[ast.Expr]bool)
@@ -515,8 +521,8 @@ func textOnlyOperands(file *ast.File) map[ast.Expr]bool {
 			}
 			switch sel.Sel.Name {
 			case "Log", "Logf", "Error", "Errorf", "Fatal", "Fatalf", "Skip", "Skipf":
-				// fmt.Errorf returns its text to the caller.
-				if receiver.Name != "fmt" {
+				// Other receivers may run or return their text, as fmt.Errorf does.
+				if isTestingValue(receiver, testingNames) {
 					add(node.Args...)
 				}
 			case "NewFlagSet":
@@ -528,4 +534,39 @@ func textOnlyOperands(file *ast.File) map[ast.Expr]bool {
 		return true
 	})
 	return found
+}
+
+// isTestingValue reports whether id is a parameter or variable declared in its
+// file as *testing.T, *testing.B, *testing.F or testing.TB. testingNames are the
+// names the file imports package testing under.
+func isTestingValue(id *ast.Ident, testingNames map[string]bool) bool {
+	if id.Obj == nil {
+		return false
+	}
+	var declared ast.Expr
+	switch decl := id.Obj.Decl.(type) {
+	case *ast.Field:
+		declared = decl.Type
+	case *ast.ValueSpec:
+		declared = decl.Type
+	}
+	star, pointer := declared.(*ast.StarExpr)
+	if pointer {
+		declared = star.X
+	}
+	sel, ok := declared.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok || pkg.Obj != nil || !testingNames[pkg.Name] {
+		return false
+	}
+	switch sel.Sel.Name {
+	case "T", "B", "F":
+		return pointer
+	case "TB":
+		return !pointer
+	}
+	return false
 }
