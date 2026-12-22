@@ -683,10 +683,7 @@ func (s *session) resetReportToScope(report *Report, changed target.Scope, reach
 				StartLine: site.StartLine, EndLine: site.EndLine, Expression: site.Expression}
 			s.identify(&f)
 			if s.enabled(f) && !s.isIgnored(f) {
-				report.Unreached++
-				if s.cfg.ShowUnreached {
-					report.Findings = append(report.Findings, f)
-				}
+				s.recordUnreached(report, f)
 			}
 		}
 	}

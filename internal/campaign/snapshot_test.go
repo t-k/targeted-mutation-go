@@ -54,7 +54,7 @@ func TestCheckpointSnapshotPICT(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err = s.finish(&r, finishOptions{publishFinal: row[0] == "final"}); err != nil {
+			if err = s.finish(&r, finishOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			if err = j.Close(); err != nil {
@@ -99,8 +99,9 @@ func TestCheckpointSnapshotLegacy(t *testing.T) {
 	}
 }
 
-// Only the final generation needs a second copy of hidden verdicts.
-// Retaining visible results would duplicate records in the journal.
+// With a journal, every verdict the live report hides is kept for the final
+// generation, with or without --since. Retaining visible results would
+// duplicate records in the journal.
 func TestCheckpointSnapshotRetention(t *testing.T) {
 	for _, row := range loadPICTTable(t, "snapshot.tsv", "Path", "Ignored", "Current", "Show") {
 		for _, withJournal := range []bool{true, false} {
@@ -108,10 +109,8 @@ func TestCheckpointSnapshotRetention(t *testing.T) {
 			if withJournal {
 				s.journal = &checkpoint.Journal[checkpointFinding]{}
 			}
-			if row[0] == "final" {
-				s.cfg.Since = "HEAD"
-			}
 			s.cfg.KilledFindings = row[3] == "yes"
+			s.cfg.ShowUnreached = row[3] == "yes"
 			ignored := row[1] == "yes"
 			var report Report
 			for _, status := range []string{"input-gap", "killed", "non-viable", "unreached", "source-survivor", "weakened-test"} {
@@ -119,12 +118,15 @@ func TestCheckpointSnapshotRetention(t *testing.T) {
 				s.recordVerdict(&report, f, false, ignored)
 			}
 			var want []string
-			if row[0] == "final" && withJournal {
+			if withJournal {
 				if ignored {
 					want = append(want, "input-gap")
 				}
 				if row[3] == "no" {
 					want = append(want, "killed")
+				}
+				if row[3] == "no" && !ignored {
+					want = append(want, "unreached")
 				}
 				if ignored {
 					want = append(want, "source-survivor", "weakened-test")
