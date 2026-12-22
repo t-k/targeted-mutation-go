@@ -96,6 +96,34 @@ mutants = {
         'mode.testdata = mode.testdata || name == "testdata"\n\tmode.full = mode.full || mode.testdata || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".")',
         "_ = name",
     ),
+    "parallel recheck covers inconclusive verdicts": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckPICT$",
+        "case inconclusiveInParallel(r.finding.Status) && !r.resumed:", "case false:",
+    ),
+    "parallel recheck confirms provisional kills of an interrupted run": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckPICT$",
+        "(!r.resumed || r.provisional)", "!r.resumed",
+    ),
+    "parallel kill is saved as provisional": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestParallelRecheckPICT$",
+        'if s.cfg.Jobs > 1 && result.finding.Status == "killed" {', "if false {",
+    ),
+    "tests that pass alone are colliders": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckLearnsFromUnchangedVerdicts$",
+        "\t\t\ts.collisions.suspect(names)\n", "",
+    ),
+    "kills beyond the budget are checked for collisions": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckFindsCollidersBeyondBudget$",
+        "\t\t\tskipped = append(skipped, &results[i])\n", "",
+    ),
+    "init panic needs a frame of the target module": (
+        "internal/campaign/process.go", "./internal/campaign", "^TestBatch1InitPanicAttribution$",
+        "!slices.ContainsFunc(res.initPanics, s.inTargetModule)", "len(res.initPanics) == 0",
+    ),
+    "old go version without evaluation is incomplete": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestDogfoodV094OldGoVersionNoticeAndListRequireReached$",
+        "report.Incomplete += unsupported.Sites", "report.Incomplete += 0",
+    ),
 }
 
 

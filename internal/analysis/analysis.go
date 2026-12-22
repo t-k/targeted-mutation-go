@@ -365,6 +365,10 @@ func PreviewSite(op Operator, domain *Domain, margin, isFloat bool, targeted boo
 	return planSite(op, domain, margin, isFloat, Summary{}, targeted)
 }
 
+// planSite lists the candidates of one site. Adjacent thresholds and margins are
+// planned whether or not seen already distinguishes them: an observed
+// distinguishing value only means a replay has to decide between a kill and an
+// assertion gap, so leaving the candidate out would hide a surviving mutant.
 func planSite(op Operator, domain *Domain, margin, isFloat bool, seen Summary, targeted bool) []Candidate {
 	if isFloat {
 		var candidates []Candidate
@@ -396,14 +400,10 @@ func planSite(op Operator, domain *Domain, margin, isFloat bool, seen Summary, t
 		if margin {
 			if op == GE || op == LT {
 				candidate := Candidate{Kind: "margin", Op: op, Shift: -1}
-				if !candidate.Infects(op, seen) {
-					candidates = append(candidates, candidate)
-				}
+				candidates = append(candidates, candidate)
 			} else {
 				candidate := Candidate{Kind: "margin", Op: op, Shift: 1}
-				if !candidate.Infects(op, seen) {
-					candidates = append(candidates, candidate)
-				}
+				candidates = append(candidates, candidate)
 			}
 		}
 		return candidates
@@ -417,34 +417,26 @@ func planSite(op Operator, domain *Domain, margin, isFloat bool, seen Summary, t
 		if domain.Low < pivot {
 			if value, ok := domain.PrevPossible(pivot - 1); ok {
 				candidate := Candidate{Kind: "threshold", Op: op, Pivot: value, Shift: -1, Witness: &value}
-				if !candidate.Infects(op, seen) {
-					candidates = append(candidates, candidate)
-				}
+				candidates = append(candidates, candidate)
 			}
 		}
 		if !domain.Possible(pivot) && pivot < domain.High {
 			if up, ok := domain.NextPossible(pivot + 1); ok {
 				candidate := Candidate{Kind: "threshold", Op: op.Boundary(), Pivot: up, Shift: 1, Witness: &up}
-				if !candidate.Infects(op, seen) {
-					candidates = append(candidates, candidate)
-				}
+				candidates = append(candidates, candidate)
 			}
 		}
 	} else if op == GT || op == LE {
 		if pivot < domain.High {
 			if value, ok := domain.NextPossible(pivot + 1); ok {
 				candidate := Candidate{Kind: "threshold", Op: op, Pivot: value, Shift: 1, Witness: &value}
-				if !candidate.Infects(op, seen) {
-					candidates = append(candidates, candidate)
-				}
+				candidates = append(candidates, candidate)
 			}
 		}
 		if !domain.Possible(pivot) && domain.Low < pivot {
 			if lo, ok := domain.PrevPossible(pivot - 1); ok {
 				candidate := Candidate{Kind: "threshold", Op: op.Boundary(), Pivot: lo, Shift: -1, Witness: &lo}
-				if !candidate.Infects(op, seen) {
-					candidates = append(candidates, candidate)
-				}
+				candidates = append(candidates, candidate)
 			}
 		}
 	}

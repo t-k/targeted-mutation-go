@@ -437,13 +437,30 @@ func (s *session) cachedEditKey(f Finding, site *target.Site, reached []*consume
 	return stableHash(f.ID, s.baselineKey, trace)
 }
 
+// provisionalKillKey stores a kill seen while other workers were running. The
+// journal never replaces a record, so the verdict gets its regular key only
+// after settle, and an interrupted run leaves the kill to be confirmed by
+// the run that resumes it.
+func provisionalKillKey(key string) string { return key + ":parallel-kill" }
+
+// lookupCachedEdit returns the reusable record for key and the key it is stored
+// under.
+func (s *session) lookupCachedEdit(f Finding, key string) (checkpointFinding, string, bool) {
+	for _, candidate := range []string{key, provisionalKillKey(key)} {
+		saved, ok := s.journal.Get(candidate)
+		if ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout" {
+			return saved, candidate, true
+		}
+	}
+	return checkpointFinding{}, "", false
+}
+
 func (s *session) hasCachedEdit(f Finding, site *target.Site, reached []*consumer) bool {
 	if s.journal == nil {
 		return false
 	}
-	key := s.cachedEditKey(f, site, reached)
-	saved, ok := s.journal.Get(key)
-	return ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout"
+	_, _, ok := s.lookupCachedEdit(f, s.cachedEditKey(f, site, reached))
+	return ok
 }
 
 func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, run func() sourceResult) sourceResult {
@@ -451,8 +468,8 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		return run()
 	}
 	key := s.cachedEditKey(f, site, reached)
-	if saved, ok := s.journal.Get(key); ok && saved.ID == f.ID && checkpointVerdict(saved.Status) && saved.Detail != "killed by timeout" {
-		if err := s.journal.Touch(key); err != nil {
+	if saved, savedKey, ok := s.lookupCachedEdit(f, key); ok {
+		if err := s.journal.Touch(savedKey); err != nil {
 			return sourceResult{jobResult: jobResult{err: err}}
 		}
 		restored := saved.Finding
@@ -463,12 +480,17 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		if restored.EndLine == 0 {
 			restored.EndLine = f.EndLine
 		}
-		return sourceResult{jobResult: jobResult{finding: restored}, resumed: true}
+		return sourceResult{jobResult: jobResult{finding: restored}, resumed: true, provisional: saved.ParallelKill}
 	}
 	result := run()
 	if cacheableResult(result.jobResult, result.timedOutKilled) {
 		s.annotateFindingLikelyEquivalent(&result.finding)
-		result.err = s.journal.Put(key, s.cachedSnapshot(result.finding))
+		entry := s.cachedSnapshot(result.finding)
+		if s.cfg.Jobs > 1 && result.finding.Status == "killed" {
+			result.provisional, entry.ParallelKill = true, true
+			key = provisionalKillKey(key)
+		}
+		result.err = s.journal.Put(key, entry)
 	}
 	return result
 }

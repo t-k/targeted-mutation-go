@@ -43,10 +43,16 @@ func (scope Scope) Contains(file string, start, end int) bool {
 
 type Package struct {
 	Path, Dir, Name, Prefix string
-	ProbeSkippedGoVersion   string
-	Files                   []*File
-	Paths                   []string
-	ScannedFiles            []string
+	// Module is the path of the module that contains the package.
+	Module string
+	// ProbeSkippedGoVersion is the go directive that rules out probes, and
+	// ProbeSkippedSites counts, per file, the comparison sites the default mode
+	// would have observed without it.
+	ProbeSkippedGoVersion string
+	ProbeSkippedSites     map[string]int
+	Files                 []*File
+	Paths                 []string
+	ScannedFiles          []string
 }
 
 // AutoSuppressedEdit records a mutation automatically skipped as statically equivalent.
@@ -421,8 +427,11 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 		p := Package{Path: pkg.PkgPath, Name: pkg.Name, Dir: pkg.Dir, Paths: pkg.GoFiles}
 		hash := sha256.Sum256([]byte(pkg.PkgPath))
 		p.Prefix = fmt.Sprintf("tmtGo%x", hash[:6])
-		if pkg.Module != nil && !pkg.Module.Main {
-			return nil, fmt.Errorf("package %s is outside the main module or workspace", pkg.PkgPath)
+		if pkg.Module != nil {
+			if !pkg.Module.Main {
+				return nil, fmt.Errorf("package %s is outside the main module or workspace", pkg.PkgPath)
+			}
+			p.Module = pkg.Module.Path
 		}
 		_, probeOrderOK := syntheticProbeFileName(p.Prefix, p.Paths)
 		testDecls := samePackageTestDecls(pkg.Dir, pkg.Name)
@@ -430,9 +439,9 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 		if !options.SourceOnly && oldGoVersion {
 			p.ProbeSkippedGoVersion = pkg.Module.GoVersion
 		}
-		portable := !options.SourceOnly && !cgoWithoutTypes && probeOrderOK &&
-			!oldGoVersion &&
+		instrumentable := !options.SourceOnly && !cgoWithoutTypes && probeOrderOK &&
 			runtimeNamesAvailable(pkg.Types.Scope(), testDecls)
+		portable := instrumentable && !oldGoVersion
 		slices.SortFunc(pkg.Syntax, func(a, b *ast.File) int {
 			return strings.Compare(pkg.Fset.PositionFor(a.Pos(), false).Filename, pkg.Fset.PositionFor(b.Pos(), false).Filename)
 		})
@@ -461,6 +470,15 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 			}
 			if portable {
 				findSites(file, syntax, astFile, pkg, scope, options.Full, testDecls)
+			} else if instrumentable && !options.Full {
+				counted := *file
+				findSites(&counted, syntax, astFile, pkg, scope, false, testDecls)
+				if len(counted.Sites) != 0 {
+					if p.ProbeSkippedSites == nil {
+						p.ProbeSkippedSites = make(map[string]int)
+					}
+					p.ProbeSkippedSites[path] = len(counted.Sites)
+				}
 			}
 			if options.Full || options.SourceOnly {
 				discoverSourceEdits(file, syntax, astFile, pkg, scope, cgoWithoutTypes)

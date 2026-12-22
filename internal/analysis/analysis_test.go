@@ -102,6 +102,15 @@ func checkPlan(t *testing.T, op Operator, low, high, pivot uint64, samples []uin
 	if len(samples) == 0 {
 		return
 	}
+	preview := Preview(op, &Domain{Low: low, High: high, Pivot: pivot}, true)
+	if len(preview) != len(plan) {
+		t.Fatalf("--list previews %+v but the plan is %+v (op %v samples %v)", preview, plan, op, samples)
+	}
+	for i := range preview {
+		if preview[i].Kind != plan[i].Kind || preview[i].Op != plan[i].Op || preview[i].Pivot != plan[i].Pivot || preview[i].Shift != plan[i].Shift {
+			t.Fatalf("--list previews %+v but the plan is %+v (op %v samples %v)", preview, plan, op, samples)
+		}
+	}
 	if plan[0].Kind != "boundary" && op.Boundary() != 0 {
 		t.Fatalf("unexpected candidate list %v", plan)
 	}
@@ -492,7 +501,7 @@ func TestPlanSiteFloatAndMargin(t *testing.T) {
 		t.Fatalf("PreviewSite float = %+v", prev)
 	}
 
-	// Margin: variable RHS emits margin candidate unless gap == 1 was observed.
+	// Margin: a variable RHS always emits the margin candidate; an observed gap of 1 makes it infecting, not absent.
 	if prev := PreviewSite(GE, nil, true, false, true); len(prev) != 3 || prev[2].Kind != "margin" || prev[2].Shift != -1 {
 		t.Fatalf("PreviewSite margin GE = %+v", prev)
 	}
@@ -506,13 +515,13 @@ func TestPlanSiteFloatAndMargin(t *testing.T) {
 	}
 	var tight Summary
 	tight.Observe(9, 10)
-	if cands := PlanSite(GE, nil, true, false, tight, true); len(cands) != 2 {
-		t.Fatalf("expected margin dropped when BelowGap=1: %+v", cands)
+	if cands := PlanSite(GE, nil, true, false, tight, true); len(cands) != 3 || cands[2].Kind != "margin" || !cands[2].Infects(GE, tight) {
+		t.Fatalf("expected infecting margin when BelowGap=1: %+v", cands)
 	}
 	var aboveTight Summary
 	aboveTight.Observe(11, 10)
-	if cands := PlanSite(LE, nil, true, false, aboveTight, true); len(cands) != 2 {
-		t.Fatalf("expected margin-up dropped when AboveGap=1: %+v", cands)
+	if cands := PlanSite(LE, nil, true, false, aboveTight, true); len(cands) != 3 || cands[2].Kind != "margin" || !cands[2].Infects(LE, aboveTight) {
+		t.Fatalf("expected infecting margin-up when AboveGap=1: %+v", cands)
 	}
 	for _, tc := range []struct {
 		op    Operator

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/t-k/targeted-mutation-go/internal/target"
 )
 
 type goEnvironment struct {
@@ -67,14 +71,17 @@ type commandResult struct {
 	testTimedOut       bool
 	crashed            bool
 	crashReason        string
-	preTestFailed      bool
-	graceExited        bool
-	forcedKill         bool
-	graceUnknown       bool
-	exitCode           int
-	signalKilled       bool
-	abnormalExit       bool
-	abnormalReason     string
+	// initPanics lists the package initializers on the stack of a panic that
+	// ended a test binary before any of its tests started.
+	initPanics     []string
+	preTestFailed  bool
+	graceExited    bool
+	forcedKill     bool
+	graceUnknown   bool
+	exitCode       int
+	signalKilled   bool
+	abnormalExit   bool
+	abnormalReason string
 }
 
 func environment(ctx context.Context, dir string) (goEnvironment, error) {
@@ -301,7 +308,7 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	pkgObservedElapsed := output.observedElapsed(observedEnd)
 	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
 		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflight: inflight, inflightByPkg: inflightByPkg,
-		diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
+		initPanics: output.preTestInitPanics(), diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
 		graceExited: graceExited, forcedKill: forcedKill, graceUnknown: graceUnknown, exitCode: exitCode, signalKilled: (output.signalKilled || exitCode < 0) && !output.crashed}
 	classifyCommandResult(&result, err, &output, deadlineExceeded, testTimedOut, runCtxErr, exitCode)
 	return result
@@ -356,6 +363,78 @@ func classifyCommandResult(result *commandResult, err error, output *commandOutp
 			result.abnormalReason = "exit-2"
 		}
 	}
+}
+
+// initFrame matches a stack frame of a package initializer: a variable
+// initializer (pkg.init), an init function (pkg.init.0) or a closure in either.
+// A method named init has a receiver, which the package path cannot contain.
+var initFrame = regexp.MustCompile(`^([^\s()]+)\.init(?:\.[0-9]+)?(?:\.func[0-9]+(?:\.[0-9]+)*)?\(.*\)$`)
+
+// noteInitFrame records initializers on a panic's stack. Only a panic counts;
+// other fatal errors and TestMain exits stay infrastructure failures.
+func (o *commandOutput) noteInitFrame(pkg, line string) {
+	reason := o.crashReason
+	if !o.direct {
+		reason = o.crashReasonByPkg[pkg]
+	}
+	if !strings.HasPrefix(reason, "panic: ") {
+		return
+	}
+	match := initFrame.FindStringSubmatch(strings.TrimRight(line, "\r\n"))
+	if match == nil {
+		return
+	}
+	// The linker escapes dots in the last path element, as in yaml%2ev3.
+	path, err := url.PathUnescape(match[1])
+	if err != nil {
+		return
+	}
+	if o.initPanics == nil {
+		o.initPanics = make(map[string][]string)
+	}
+	if !slices.Contains(o.initPanics[pkg], path) {
+		o.initPanics[pkg] = append(o.initPanics[pkg], path)
+	}
+}
+
+func (o *commandOutput) preTestInitPanics() []string {
+	if o.direct {
+		if len(o.startedTests) != 0 {
+			return nil
+		}
+		return o.initPanics[""]
+	}
+	var paths []string
+	for _, pkg := range slices.Sorted(maps.Keys(o.initPanics)) {
+		if pkg != "" && o.packages[pkg] == "fail" && len(o.startedByPkg[pkg]) == 0 {
+			paths = append(paths, o.initPanics[pkg]...)
+		}
+	}
+	return paths
+}
+
+// attributeInitPanic turns a mutant run that panicked inside a package
+// initializer of the target module into a failure. The same initializers
+// completed in the baseline, so the panic is a kill and not the kind of
+// infrastructure failure that ends a binary before its first test.
+func (s *session) attributeInitPanic(res *commandResult) {
+	if res.kind != "error" || !res.preTestFailed || res.signalKilled || !slices.ContainsFunc(res.initPanics, s.inTargetModule) {
+		return
+	}
+	res.kind, res.crashed, res.preTestFailed = "failed", true, false
+	for _, pkg := range slices.Sorted(maps.Keys(res.pkgPanicLines)) {
+		if lines := res.pkgPanicLines[pkg]; res.crashReason == "" && len(lines) != 0 {
+			res.crashReason = lines[0]
+		}
+	}
+	res.abnormalExit, res.abnormalReason = true, "crash"
+}
+
+func (s *session) inTargetModule(path string) bool {
+	path = strings.TrimSuffix(path, "_test")
+	return slices.ContainsFunc(s.packages, func(pkg target.Package) bool {
+		return path == pkg.Path || pkg.Module != "" && (path == pkg.Module || strings.HasPrefix(path, pkg.Module+"/"))
+	})
 }
 
 func (o *commandOutput) isCrashAfterTestStart() bool {
@@ -493,6 +572,7 @@ type commandOutput struct {
 	crashReason      string
 	crashedByPkg     map[string]bool
 	crashReasonByPkg map[string]string
+	initPanics       map[string][]string
 	pkgPanicLines    map[string][]string
 	pkgFailedTests   map[string][]string
 	pkgFailureLines  map[string][]string
@@ -902,6 +982,9 @@ func (o *commandOutput) finish() {
 			o.pendingSignals[event.Package+"\x00"+event.Test] = true
 		}
 		o.noteCrash(event.Package, event.Output)
+		if event.Test == "" {
+			o.noteInitFrame(event.Package, event.Output)
+		}
 	}
 }
 
@@ -912,6 +995,7 @@ func (o *commandOutput) recordBinary(line string) {
 		return
 	}
 	o.noteCrash("", line)
+	o.noteInitFrame("", line)
 	_, framed, ok := strings.Cut(line, "\x16")
 	if !ok {
 		return

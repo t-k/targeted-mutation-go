@@ -160,6 +160,12 @@ func WriteSARIF(w io.Writer, report campaign.Report, id func(campaign.Finding) s
 		}
 		invocation["toolExecutionNotifications"] = notifications
 	}
+	if report.UnsupportedGo != nil {
+		invocation["toolExecutionNotifications"] = []map[string]any{{
+			"level":   "error",
+			"message": sarifMessage{Text: report.UnsupportedGo.Message},
+		}}
+	}
 	run := map[string]any{
 		"tool": map[string]any{"driver": map[string]any{
 			"name": "targeted-mutation-go", "rules": descriptors,

@@ -405,17 +405,9 @@ func (s *session) countCandidateScopeSplit(changed target.Scope, reached [][]*co
 				scopedCount++
 				continue
 			}
+			// Every enabled candidate of a reached site is already in probeJobs.
 			if len(siteReached) == 0 {
 				unchangedCount++
-				continue
-			}
-			if candidate.Kind == "threshold" || candidate.Kind == "margin" {
-				for _, bin := range siteReached {
-					if candidate.Infects(site.Op, bin.seen[site.ID]) {
-						unchangedCount++
-						break
-					}
-				}
 			}
 		}
 	}
@@ -453,13 +445,8 @@ func markInterruptedPendingComparison(f Finding) Finding {
 
 func (s *session) comparePrevious(ctx context.Context, report *Report, changed target.Scope, files []target.Replacement, reached [][]*consumer, allObserved []Finding, noCurrentTests bool, prechecked *precheckedPrevious, hasProdChanges bool) error {
 	defer prechecked.close()
-	candidates, unsettled, deferredEvalIDs, deferredKilled, deferredUneval, err := s.previousCandidates(ctx, report, allObserved, changed, reached, noCurrentTests)
-	if err != nil {
-		return err
-	}
-	wc := &WeakenedChecksSummary{
-		Unevaluated: deferredUneval,
-	}
+	candidates := s.previousCandidates(allObserved, changed, reached, noCurrentTests)
+	wc := &WeakenedChecksSummary{}
 	evaluatedIDs := make(map[string]bool)
 	extraEvaluated := 0
 	for _, f := range allObserved {
@@ -474,14 +461,6 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 			}
 		}
 	}
-	for id := range deferredEvalIDs {
-		if id != "" {
-			evaluatedIDs[id] = true
-		} else {
-			extraEvaluated++
-		}
-	}
-	wc.Incomplete += len(unsettled)
 	for _, c := range candidates {
 		if c.finding.ID != "" {
 			evaluatedIDs[c.finding.ID] = true
@@ -491,12 +470,7 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 	}
 	wc.Evaluated = len(evaluatedIDs) + extraEvaluated
 
-	s.resetReportToScope(report, changed, reached, allObserved, deferredKilled)
-	for _, f := range unsettled {
-		s.recordFinding(report, f, false)
-	}
-	report.Unevaluated += deferredUneval
-	report.Incomplete += deferredUneval
+	s.resetReportToScope(report, changed, reached, allObserved)
 	recordAllPending := func() {
 		for _, c := range candidates {
 			s.recordFinding(report, markInterruptedPendingComparison(c.finding), false)
@@ -530,6 +504,7 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 	}
 	if prechecked == nil {
 		var skipped bool
+		var err error
 		prechecked, skipped, err = s.precheckPreviousTests(ctx, report, files, nil, hasProdChanges)
 		defer prechecked.close()
 		if err != nil {
@@ -659,7 +634,7 @@ func recordResolvedID(report *Report, f Finding) {
 	}
 }
 
-func (s *session) resetReportToScope(report *Report, changed target.Scope, reached [][]*consumer, allObserved []Finding, extraResolved []Finding) {
+func (s *session) resetReportToScope(report *Report, changed target.Scope, reached [][]*consumer, allObserved []Finding) {
 	report.Sites = 0
 	report.Killed = 0
 	report.TimedOut = 0
@@ -693,11 +668,6 @@ func (s *session) resetReportToScope(report *Report, changed target.Scope, reach
 		} else if (f.Status == "killed" || f.Status == "non-viable") && !s.isIgnored(f) {
 			// Record newly killed/non-viable unchanged IDs so --since --write-baseline prunes
 			// fixed baseline entries while preserving still-surviving unchanged gaps.
-			recordResolvedID(report, f)
-		}
-	}
-	for _, f := range extraResolved {
-		if !s.isIgnored(f) {
 			recordResolvedID(report, f)
 		}
 	}
@@ -969,11 +939,9 @@ func previousUnconfirmed(status string) bool {
 	return true
 }
 
-func (s *session) previousCandidates(ctx context.Context, report *Report, allObserved []Finding, changed target.Scope, reached [][]*consumer, noCurrentTests bool) ([]previousCandidate, []Finding, map[string]bool, []Finding, int, error) {
+func (s *session) previousCandidates(allObserved []Finding, changed target.Scope, reached [][]*consumer, noCurrentTests bool) []previousCandidate {
 	survivors := make(map[string]Finding)
-	evaluated := make(map[string]bool, len(allObserved))
 	for _, f := range allObserved {
-		evaluated[f.ID] = true
 		switch f.Status {
 		case "input-gap", "assertion-gap", "source-survivor":
 			if !s.findingInScope(changed, f) && !s.isIgnored(f) {
@@ -982,7 +950,6 @@ func (s *session) previousCandidates(ctx context.Context, report *Report, allObs
 		}
 	}
 	var result []previousCandidate
-	var deferred []probeJob
 	for _, site := range s.sites {
 		if site.String || site.IsSchemata() || changed.Contains(site.File, site.StartLine, site.EndLine) {
 			continue
@@ -1002,79 +969,12 @@ func (s *session) previousCandidates(ctx context.Context, report *Report, allObs
 					continue
 				}
 				if len(reached[site.ID]) != 0 {
-					// Threshold/margin candidates whose distinguishing value was observed in current tests
-					// are skipped by default PlanSite; when tests changed (--since), replay them against
-					// current tests so weakened assertions (e.g. calling Free(49) without asserting) are caught.
-					if !evaluated[job.finding.ID] && (candidate.Kind == "threshold" || candidate.Kind == "margin") {
-						for _, bin := range reached[site.ID] {
-							if candidate.Infects(site.Op, bin.seen[site.ID]) {
-								job.consumers = append(job.consumers, bin)
-							}
-						}
-						if len(job.consumers) > 0 {
-							deferred = append(deferred, job)
-						}
-					}
+					// The current tests already gave this candidate a verdict.
 					continue
 				}
 				f = job.finding
 			}
 			result = append(result, previousCandidate{finding: f, probe: &job})
-		}
-	}
-	var unsettled []Finding
-	var deferredKilled []Finding
-	deferredEvalIDs := make(map[string]bool)
-	deferredUneval := 0
-	if len(deferred) > 0 {
-		type deferredAttempt struct {
-			src     sourceResult
-			started bool
-		}
-		checked := parallel(ctx, s.cfg.Jobs, len(deferred), func(i int) deferredAttempt {
-			job := deferred[i]
-			res := s.cachedEdit(job.finding, job.site, job.consumers, func() sourceResult {
-				r := s.replay(ctx, job)
-				res := sourceResult{jobResult: r, replays: r.runs}
-				if s.currentBase != nil {
-					res = s.confirmSubprocessSurvivor(ctx, job, res, *s.currentBase)
-				}
-				return res
-			})
-			return deferredAttempt{src: res, started: true}
-		})
-		for i, att := range checked {
-			res := att.src.jobResult
-			report.Replays += att.src.replays
-			if !att.started || res.finding.Status == "cancelled" || errors.Is(res.err, context.Canceled) {
-				deferredUneval++
-				continue
-			}
-			if res.err != nil {
-				return nil, nil, deferredEvalIDs, deferredKilled, deferredUneval, res.err
-			}
-			deferredEvalIDs[deferred[i].finding.ID] = true
-			evaluated[deferred[i].finding.ID] = true
-			switch res.finding.Status {
-			case "assertion-gap":
-				job := deferred[i]
-				// Clear current-suite consumers so comparePrevious runs only prior-suite binaries.
-				job.consumers = nil
-				result = append(result, previousCandidate{finding: res.finding, probe: &job})
-			case "killed", "":
-				if res.signalKilled {
-					f := deferred[i].finding
-					f.Status = "not-evaluated"
-					f.Detail = "replay interrupted by external signal"
-					unsettled = append(unsettled, f)
-				} else {
-					// Killed by current tests; not weakened.
-					deferredKilled = append(deferredKilled, deferred[i].finding)
-				}
-			default:
-				// Preserve timeout/unstable/error outcomes after resetReportToScope.
-				unsettled = append(unsettled, res.finding)
-			}
 		}
 	}
 	seenSource := make(map[string]bool)
@@ -1101,5 +1001,5 @@ func (s *session) previousCandidates(ctx context.Context, report *Report, allObs
 			result = append(result, previousCandidate{finding: job.finding, source: job})
 		}
 	}
-	return result, unsettled, deferredEvalIDs, deferredKilled, deferredUneval, nil
+	return result
 }

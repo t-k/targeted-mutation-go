@@ -1,7 +1,10 @@
 ---- MODULE ProcessRetry ----
 EXTENDS Naturals
 
-CONSTANTS MaxRetries, GraceEnabled
+CONSTANTS
+    MaxRetries,
+    GraceEnabled,
+    CheckInitStack  \* TRUE: a pre-test panic counts only with a target initializer on its stack
 
 VARIABLES
     phase,          \* "idle", "running", "grace_term", "force_kill", "done"
@@ -9,9 +12,10 @@ VARIABLES
     testsStarted,   \* BOOLEAN: whether >= 1 test started in current attempt
     termSent,       \* BOOLEAN: whether SIGTERM was sent
     killSent,       \* BOOLEAN: whether SIGKILL was sent
+    initPanic,      \* BOOLEAN: whether an initializer of the target module panicked
     verdict         \* "none", "passed", "killed", "timeout", "error"
 
-vars == <<phase, attempts, testsStarted, termSent, killSent, verdict>>
+vars == <<phase, attempts, testsStarted, termSent, killSent, initPanic, verdict>>
 
 Init ==
     /\ phase = "running"
@@ -19,26 +23,45 @@ Init ==
     /\ testsStarted = FALSE
     /\ termSent = FALSE
     /\ killSent = FALSE
+    /\ initPanic = FALSE
     /\ verdict = "none"
 
 StartTest ==
     /\ phase = "running"
     /\ testsStarted = FALSE
     /\ testsStarted' = TRUE
-    /\ UNCHANGED <<phase, attempts, termSent, killSent, verdict>>
+    /\ UNCHANGED <<initPanic, phase, attempts, termSent, killSent, verdict>>
 
 Pass ==
     /\ phase = "running"
     /\ phase' = "done"
     /\ verdict' = "passed"
-    /\ UNCHANGED <<attempts, testsStarted, termSent, killSent>>
+    /\ UNCHANGED <<initPanic, attempts, testsStarted, termSent, killSent>>
 
 FailOrCrashAfterStart ==
     /\ phase = "running"
     /\ testsStarted = TRUE
     /\ phase' = "done"
     /\ verdict' = "killed"
+    /\ UNCHANGED <<initPanic, attempts, testsStarted, termSent, killSent>>
+
+\* The baseline ran the same initializers, so their panic is the mutant's.
+InitPanicBeforeStart ==
+    /\ phase = "running"
+    /\ testsStarted = FALSE
+    /\ phase' = "done"
+    /\ initPanic' = TRUE
+    /\ verdict' = "killed"
     /\ UNCHANGED <<attempts, testsStarted, termSent, killSent>>
+
+\* TestMain or a dependency panics: only the stack tells it from the case above.
+OtherPanicBeforeStart ==
+    /\ ~CheckInitStack
+    /\ phase = "running"
+    /\ testsStarted = FALSE
+    /\ phase' = "done"
+    /\ verdict' = "killed"
+    /\ UNCHANGED <<initPanic, attempts, testsStarted, termSent, killSent>>
 
 InfraFailBeforeStart ==
     /\ phase = "running"
@@ -50,37 +73,38 @@ InfraFailBeforeStart ==
             /\ termSent' = FALSE
             /\ killSent' = FALSE
             /\ verdict' = "none"
+            /\ UNCHANGED initPanic
        ELSE /\ phase' = "done"
             /\ verdict' = "error"
-            /\ UNCHANGED <<attempts, testsStarted, termSent, killSent>>
+            /\ UNCHANGED <<initPanic, attempts, testsStarted, termSent, killSent>>
 
 TimeoutTrigger ==
     /\ phase = "running"
     /\ IF GraceEnabled
        THEN /\ phase' = "grace_term"
             /\ termSent' = TRUE
-            /\ UNCHANGED <<attempts, testsStarted, killSent, verdict>>
+            /\ UNCHANGED <<initPanic, attempts, testsStarted, killSent, verdict>>
        ELSE /\ phase' = "force_kill"
             /\ killSent' = TRUE
-            /\ UNCHANGED <<attempts, testsStarted, termSent, verdict>>
+            /\ UNCHANGED <<initPanic, attempts, testsStarted, termSent, verdict>>
 
 GraceExitClean ==
     /\ phase = "grace_term"
     /\ phase' = "done"
     /\ verdict' = "timeout"
-    /\ UNCHANGED <<attempts, testsStarted, termSent, killSent>>
+    /\ UNCHANGED <<initPanic, attempts, testsStarted, termSent, killSent>>
 
 GraceEscalateKill ==
     /\ phase = "grace_term"
     /\ phase' = "force_kill"
     /\ killSent' = TRUE
-    /\ UNCHANGED <<attempts, testsStarted, termSent, verdict>>
+    /\ UNCHANGED <<initPanic, attempts, testsStarted, termSent, verdict>>
 
 ForceKillComplete ==
     /\ phase = "force_kill"
     /\ phase' = "done"
     /\ verdict' = "timeout"
-    /\ UNCHANGED <<attempts, testsStarted, termSent, killSent>>
+    /\ UNCHANGED <<initPanic, attempts, testsStarted, termSent, killSent>>
 
 Stutter ==
     /\ phase = "done"
@@ -90,6 +114,8 @@ Next ==
     \/ StartTest
     \/ Pass
     \/ FailOrCrashAfterStart
+    \/ InitPanicBeforeStart
+    \/ OtherPanicBeforeStart
     \/ InfraFailBeforeStart
     \/ TimeoutTrigger
     \/ GraceExitClean
@@ -105,11 +131,12 @@ TypeInvariant ==
     /\ testsStarted \in BOOLEAN
     /\ termSent \in BOOLEAN
     /\ killSent \in BOOLEAN
+    /\ initPanic \in BOOLEAN
     /\ verdict \in {"none", "passed", "killed", "timeout", "error"}
 
 \* Never falsely classify a pre-test infrastructure crash as killed.
 NoFalseKillBeforeTestStart ==
-    (verdict = "killed") => testsStarted = TRUE
+    (verdict = "killed") => (testsStarted \/ initPanic)
 
 \* When grace is enabled, SIGKILL is never sent before SIGTERM.
 GracePrecedesForceKill ==

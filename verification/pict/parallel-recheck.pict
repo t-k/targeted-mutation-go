@@ -1,0 +1,8 @@
+Parallel: killed, unstable, build-error
+Serial: killed, survived, unstable
+Collider: unknown, known
+Origin: fresh, resumed
+Journal: no, yes
+Results: one, many
+
+IF [Origin] = "resumed" THEN [Parallel] = "killed" AND [Journal] = "yes";

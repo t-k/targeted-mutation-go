@@ -50,6 +50,24 @@ type BaselineFailure struct {
 	Packages []BaselinePackageStatus `json:"packages,omitempty"`
 }
 
+// EvaluationUnsupportedGo marks a run that evaluated nothing because every
+// comparison site is in a module whose go directive rules out probes.
+const EvaluationUnsupportedGo = "unsupported-go-version"
+
+// UnsupportedGoVersion lists the packages probes skipped because of their go
+// directive, and how many comparison sites were therefore not evaluated.
+type UnsupportedGoVersion struct {
+	Message  string                 `json:"message"`
+	Sites    int                    `json:"sites"`
+	Packages []UnsupportedGoPackage `json:"packages,omitempty"`
+}
+
+type UnsupportedGoPackage struct {
+	Package   string `json:"package"`
+	GoVersion string `json:"go_version"`
+	Sites     int    `json:"sites"`
+}
+
 type Capabilities struct {
 	ToolVersion        string `json:"tool_version"`
 	Runner             string `json:"runner"`
@@ -63,6 +81,7 @@ type Report struct {
 	Capabilities      *Capabilities          `json:"capabilities,omitempty"`
 	Evaluation        string                 `json:"evaluation,omitempty"`
 	BaselineFailure   *BaselineFailure       `json:"baseline_failure,omitempty"`
+	UnsupportedGo     *UnsupportedGoVersion  `json:"unsupported_go_version,omitempty"`
 	Shard             *ShardInfo             `json:"shard,omitempty"`
 	MutantsRun        int                    `json:"mutants_run"`
 	Survived          int                    `json:"survived"`

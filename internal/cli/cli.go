@@ -889,6 +889,9 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 		_, err := io.WriteString(out, text.String())
 		return err
 	}
+	if report.UnsupportedGo != nil {
+		fmt.Fprintf(&text, "NOT EVALUATED %s\n", SanitizeInline(report.UnsupportedGo.Message))
+	}
 	fmt.Fprintf(&text, "%d sites, %d test binaries, %d probe replays (%d avoided), %d source runs, %d killed",
 		report.Sites, report.Builds, report.Replays, report.Skipped, report.SourceRuns, report.Killed)
 	if report.TimedOut > 0 {

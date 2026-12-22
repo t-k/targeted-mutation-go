@@ -40,7 +40,7 @@ func TestCheckpointSnapshotPICT(t *testing.T) {
 			var r Report
 			if row[0] == "final" {
 				s.recordFinding(&r, Finding{ID: "outside", Status: "killed"}, false)
-				s.resetReportToScope(&r, s.productionScope, nil, nil, nil)
+				s.resetReportToScope(&r, s.productionScope, nil, nil)
 			}
 			for _, f := range []Finding{{ID: "gap", LegacyID: "legacy", File: "a.go", Line: 2, Status: "input-gap"}, {ID: "kill", File: "a.go", Line: 3, Status: "killed"}} {
 				s.recordFinding(&r, f, false)

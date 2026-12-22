@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+These fixes can change exit codes: gaps that were missed before now exit with `2`, and the default mode exits with `3` instead of `0` for modules that declare a Go version below 1.18.
+
+### Changed
+
+- The default mode no longer reports a module that declares a Go version below 1.18 as clean. Probes cannot evaluate it, so every format says that its comparison sites were not evaluated and points to `--full` and `--source-only`, JSON has `"evaluation": "unsupported-go-version"` and `unsupported_go_version`, and the exit code is `3`. `--full`, `--source-only` and `--list` are unchanged.
+- With `--jobs` above 1, verdicts that a collision between parallel test processes can explain are rechecked serially. If a verdict changes, a warning on `stderr` names the tests and suggests `--jobs 1`.
+
+### Fixed
+
+- Fixed false `killed` and `unstable` verdicts when tests share a fixed port, file or directory and run in several workers at once.
+- `unstable` findings now list the tests that failed.
+- Fixed missing `ASSERTION GAP` reports for adjacent `threshold` and `margin` candidates when a test passes a distinguishing value but does not check the result. `--list` already counted these candidates.
+- A mutant that panics in a package initializer of the target module is now `killed` instead of `error`, so `baseline` can be saved. A `TestMain` that exits or panics before any test starts is still an `error`.
+- A package that a running test leaves half-written below the module no longer turns a source mutation into a `build-error`.
+
 ## [0.11.0] - 2026-12-22
 
 ### Added

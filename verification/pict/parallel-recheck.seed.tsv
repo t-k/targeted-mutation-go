@@ -1,0 +1,9 @@
+Parallel	Serial	Collider	Origin	Journal	Results
+killed	survived	unknown	fresh	no	many
+killed	survived	known	fresh	yes	many
+killed	killed	unknown	fresh	yes	many
+killed	survived	unknown	resumed	yes	one
+unstable	survived	unknown	fresh	no	many
+unstable	unstable	unknown	fresh	no	many
+killed	killed	unknown	fresh	yes	one
+build-error	killed	unknown	fresh	yes	many
