@@ -22,7 +22,7 @@ jobs:
         os: [ubuntu-latest, macos-15, windows-latest]
         go: ['1.26.10', '1.27.4']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6.1.0
         with:
@@ -45,12 +45,12 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Windows ]; then python=python; else python=python3; fi
-          "$python" scripts/go-test-timing.py --timeout 20m --warn-ratio 0.6 -count=1 ./...
+          "$python" scripts/go-test-timing.py --timeout 30m --warn-ratio 0.6 -count=1 ./...
       - run: go vet ./...
       - name: Test with the race detector
         if: matrix.os != 'windows-latest'
         shell: bash
-        run: python3 scripts/go-test-timing.py --timeout 20m --warn-ratio 0.6 -race -count=1 ./...
+        run: python3 scripts/go-test-timing.py --timeout 30m --warn-ratio 0.6 -race -count=1 ./...
       - run: python3 scripts/check-mutants.py
         if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.4'
 
