@@ -3,6 +3,7 @@ package campaign
 import (
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -158,6 +159,7 @@ type progressTracker struct {
 	weakened      progressCounters
 	done          chan struct{}
 	finished      chan struct{}
+	stopOnce      sync.Once
 }
 
 func newProgressTracker(out io.Writer, phase string, scopedTotal, weakenedTotal int) *progressTracker {
@@ -239,8 +241,10 @@ func (p *progressTracker) stop() {
 	if p == nil {
 		return
 	}
-	close(p.done)
-	<-p.finished
+	p.stopOnce.Do(func() {
+		close(p.done)
+		<-p.finished
+	})
 }
 
 func (p *progressTracker) loop() {

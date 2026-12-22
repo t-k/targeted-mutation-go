@@ -203,6 +203,7 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 			}
 		}
 	}
+	progress.stop()
 	if len(doubtful) != 0 && s.cfg.Warn != nil {
 		fmt.Fprintf(s.cfg.Warn, "note: the failures of %d test(s) that killed mutants with --jobs %d were not confirmed serially within %s; if tests share a fixed port or file, compare with --jobs 1\n",
 			len(doubtful), s.cfg.Jobs, budget.Round(time.Millisecond))
