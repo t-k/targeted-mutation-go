@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -46,35 +47,85 @@ type record struct {
 	Meta   map[string]string `json:"meta,omitempty"`
 }
 
+type journalWriter interface {
+	io.Writer
+	io.Seeker
+	Sync() error
+}
+
 // Journal owns an exclusive file lock until Close. Values must support a JSON
 // round trip. Get returns independent values and can run concurrently with Put.
 type Journal[T any] struct {
 	mu        sync.RWMutex
 	file      *os.File
+	writer    journalWriter
 	size      int64
 	gen       int
 	results   map[string]json.RawMessage
 	recordGen map[string]int
 	failure   error
-	// tornTail is set when restore discarded a malformed final line, the
-	// state a power loss can leave when the file length reached the disk but
-	// the record bytes did not.
-	tornTail bool
+	tornTail  bool
 }
 
-// RecoveredTornTail reports whether opening the journal discarded a malformed
-// final record (for example zero bytes followed by a newline after a power
-// loss). Malformed records before the last line are still ErrCorrupt.
+// RecoveredTornTail reports whether opening the journal discarded an
+// incomplete record or a damaged, uncommitted report batch.
 func (j *Journal[T]) RecoveredTornTail() bool {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	return j.tornTail
 }
 
-// isFinalLine reports whether reader has no bytes left after the line just read.
-func isFinalLine(reader *bufio.Reader) bool {
-	_, err := reader.Peek(1)
-	return errors.Is(err, io.EOF)
+func (r record) validReport() bool {
+	return r.Kind == "report" && r.Gen > 0 && validText(r.Key) && len(r.Result) != 0 && len(r.Meta) == 0
+}
+
+type recordReader struct {
+	reader     *bufio.Reader
+	lastCommit int
+	maxReport  int
+	torn       bool
+}
+
+// next stops returning records at the first damaged line, but scans through
+// EOF before allowing recovery. A later marker or cache record means the
+// damage is part of the history and cannot be safely truncated.
+func (s *recordReader) next(lineNumber int) (record, int64, error) {
+	for {
+		line, err := s.reader.ReadSlice('\n')
+		oversized := len(line) > maxLineSize || err == bufio.ErrBufferFull
+		for err == bufio.ErrBufferFull {
+			// Drain the entire physical line without allocating for a large hole.
+			_, err = s.reader.ReadSlice('\n')
+		}
+		if err != nil && err != io.EOF {
+			return record{}, 0, err
+		}
+		if err == io.EOF && len(line) == 0 {
+			return record{}, 0, io.EOF
+		}
+		var r record
+		if oversized || decode(line, &r) != nil {
+			s.torn = true
+			continue
+		}
+		if s.torn && (!r.validReport() || r.Gen <= s.lastCommit) {
+			return record{}, 0, fmt.Errorf("%w: damaged line %d precedes a record outside the uncommitted batch", ErrCorrupt, lineNumber)
+		}
+		if r.validReport() {
+			s.maxReport = max(s.maxReport, r.Gen)
+		}
+		if err == io.EOF || r.Gen < 0 {
+			// The newline is required even for a complete JSON value.
+			s.torn = true
+		}
+		if s.torn {
+			continue
+		}
+		if r.Kind == "gen" {
+			s.lastCommit = max(s.lastCommit, r.Gen)
+		}
+		return r, int64(len(line)), nil
+	}
 }
 
 // Open checks the file format and campaign fingerprint before restoring results.
@@ -143,6 +194,7 @@ func OpenOrResetWithMetadata[T any](path, fingerprint string, metadata map[strin
 }
 
 func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) error {
+	j.writer = j.file
 	info, err := j.file.Stat()
 	if err != nil {
 		return err
@@ -177,36 +229,33 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 		return ErrFingerprint
 	}
 	j.size = int64(len(first))
+	records := recordReader{reader: reader}
 	maxGen := 0
+	batchStart := j.size
+	batchGen := 0
 	for lineNumber := 2; ; lineNumber++ {
-		line, err := reader.ReadSlice('\n')
-		if len(line) > maxLineSize || errors.Is(err, bufio.ErrBufferFull) {
-			return fmt.Errorf("%w: line %d exceeds %d bytes", ErrCorrupt, lineNumber, maxLineSize)
-		}
-		switch {
-		case errors.Is(err, io.EOF):
-			j.gen = maxGen + 1
-			if len(line) == 0 {
+		r, size, err := records.next(lineNumber)
+		if err == io.EOF {
+			j.gen = max(maxGen, records.maxReport) + 1
+			if !records.torn {
 				return nil
+			}
+			j.tornTail = true
+			if batchGen > records.lastCommit {
+				j.size = batchStart
 			}
 			if err := j.file.Truncate(j.size); err != nil {
 				return err
 			}
 			return j.file.Sync()
-		case err != nil:
+		}
+		if err != nil {
 			return err
 		}
-		var r record
-		if err := decode(line, &r); err != nil || r.Gen < 0 {
-			if isFinalLine(reader) {
-				j.gen = maxGen + 1
-				j.tornTail = true
-				if err := j.file.Truncate(j.size); err != nil {
-					return err
-				}
-				return j.file.Sync()
-			}
-			return fmt.Errorf("%w: malformed record on line %d", ErrCorrupt, lineNumber)
+		if r.Kind != "report" {
+			batchGen = 0
+		} else if r.Gen != batchGen {
+			batchGen, batchStart = r.Gen, j.size
 		}
 		switch r.Kind {
 		case "gen":
@@ -215,13 +264,12 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 			}
 			maxGen = max(maxGen, r.Gen)
 		case "report":
-			if !validText(r.Key) || len(r.Result) == 0 || r.Gen <= 0 || len(r.Meta) != 0 {
+			if !r.validReport() {
 				return fmt.Errorf("%w: malformed report record on line %d", ErrCorrupt, lineNumber)
 			}
 			if _, err := decodeResult[T](r.Result); err != nil {
 				return fmt.Errorf("%w: result type on line %d: %v", ErrCorrupt, lineNumber, err)
 			}
-			maxGen = max(maxGen, r.Gen)
 		case "ref":
 			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 || len(r.Meta) != 0 {
 				return fmt.Errorf("%w: malformed ref record on line %d", ErrCorrupt, lineNumber)
@@ -259,7 +307,7 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 		default:
 			return fmt.Errorf("%w: unknown record kind %q on line %d", ErrCorrupt, r.Kind, lineNumber)
 		}
-		j.size += int64(len(line))
+		j.size += size
 	}
 }
 
@@ -333,7 +381,6 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed or unsupported header", path, ErrCorrupt)
 	}
 	seen := make(map[string]json.RawMessage)
-	latestGen := make(map[string]int)
 	var keyOrder []string
 	type reportEntry struct {
 		key  string
@@ -341,48 +388,44 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		gen  int
 	}
 	var reportEntries []reportEntry
-	committedGen := make(map[int]bool)
-	publishGen := 0
+	records := recordReader{reader: reader}
+	// A newer ref must not hide a key from the last committed cache if
+	// the subsequent publish tears before writing its marker.
+	type keyGeneration struct{ latest, committed int }
+	keyGens := make(map[string]keyGeneration)
+	trackKey := func(key string, gen int) {
+		g := keyGens[key]
+		if g.latest == records.lastCommit {
+			g.committed = g.latest
+		}
+		g.latest = max(g.latest, gen)
+		keyGens[key] = g
+	}
 	genMeta := make(map[int]map[string]string)
 	maxGen := 0
-	tornTail := false
 	for lineNumber := 2; ; lineNumber++ {
-		line, err := reader.ReadSlice('\n')
-		if len(line) > maxLineSize || errors.Is(err, bufio.ErrBufferFull) {
-			return nil, nil, fmt.Errorf("checkpoint %s: %w: line %d exceeds %d bytes", path, ErrCorrupt, lineNumber, maxLineSize)
-		}
-		if errors.Is(err, io.EOF) {
-			tornTail = len(line) != 0
+		r, _, err := records.next(lineNumber)
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("checkpoint %s: %w", path, err)
-		}
-		var r record
-		if err := decode(line, &r); err != nil || r.Gen < 0 {
-			if isFinalLine(reader) {
-				tornTail = true
-				break // torn final record; Open discards it the same way
-			}
-			return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed record on line %d", path, ErrCorrupt, lineNumber)
 		}
 		switch r.Kind {
 		case "gen":
 			if r.Gen <= 0 || r.Key != "" || len(r.Result) != 0 || !validMetaMap(r.Meta) {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed gen record on line %d", path, ErrCorrupt, lineNumber)
 			}
-			committedGen[r.Gen] = true
 			genMeta[r.Gen] = r.Meta
 			maxGen = max(maxGen, r.Gen)
 		case "report":
-			if !validText(r.Key) || len(r.Result) == 0 || r.Gen <= 0 || len(r.Meta) != 0 {
+			if !r.validReport() {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed report record on line %d", path, ErrCorrupt, lineNumber)
 			}
 			if _, err := decodeResult[T](r.Result); err != nil {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: result type on line %d: %v", path, ErrCorrupt, lineNumber, err)
 			}
 			reportEntries = append(reportEntries, reportEntry{key: r.Key, data: r.Result, gen: r.Gen})
-			publishGen = max(publishGen, r.Gen)
 		case "ref":
 			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 || len(r.Meta) != 0 {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed ref record on line %d", path, ErrCorrupt, lineNumber)
@@ -390,9 +433,7 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 			if _, exists := seen[r.Key]; !exists {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: ref for unknown key %q on line %d", path, ErrCorrupt, r.Key, lineNumber)
 			}
-			if r.Gen > latestGen[r.Key] {
-				latestGen[r.Key] = r.Gen
-			}
+			trackKey(r.Key, r.Gen)
 			maxGen = max(maxGen, r.Gen)
 		case "":
 			if !validText(r.Key) || len(r.Result) == 0 || len(r.Meta) != 0 {
@@ -412,9 +453,7 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 				seen[r.Key] = r.Result
 				keyOrder = append(keyOrder, r.Key)
 			}
-			if r.Gen > latestGen[r.Key] {
-				latestGen[r.Key] = r.Gen
-			}
+			trackKey(r.Key, r.Gen)
 			if r.Gen > maxGen {
 				maxGen = r.Gen
 			}
@@ -423,15 +462,12 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		}
 	}
 	if status != nil {
-		// A torn final record means a later run started writing after the
-		// latest committed generation and was interrupted, so that attempt
-		// did not complete even though maxGen still names a committed one.
-		status.TornTail = tornTail
-		// A final publish writes its report records first and the generation
-		// marker last. Report records of a generation newer than every
-		// marker mean that publish was interrupted, even though the file
-		// ends in a complete line.
-		status.Committed = committedGen[maxGen] && !tornTail && publishGen <= maxGen // generation 0 is never marked committed
+		// Even a complete report line without its marker is an interrupted publish.
+		status.TornTail = records.torn
+		status.Committed = maxGen > 0 && records.lastCommit == maxGen && !records.torn && records.maxReport <= maxGen
+	}
+	if records.torn && records.lastCommit > 0 {
+		maxGen = records.lastCommit
 	}
 	outMeta := maps.Clone(h.Metadata)
 	if latestOnly {
@@ -443,7 +479,7 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		}
 	}
 	var out []T
-	if latestOnly && committedGen[maxGen] {
+	if latestOnly && maxGen > 0 && records.lastCommit == maxGen {
 		seenReport := make(map[string]bool)
 		for _, re := range reportEntries {
 			if re.gen != maxGen || seenReport[re.key] {
@@ -461,7 +497,7 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		}
 	}
 	for _, key := range keyOrder {
-		if latestOnly && latestGen[key] != maxGen {
+		if g := keyGens[key]; latestOnly && g.latest != maxGen && g.committed != maxGen {
 			continue
 		}
 		val, err := decodeResult[T](seen[key])
@@ -728,8 +764,14 @@ func (j *Journal[T]) PublishFinalWithMeta(items []struct {
 		return j.failure
 	}
 	finalGen := j.gen + 1
-	var lines [][]byte
-	var totalSize int64
+	genLine, err := encodeGenLine(finalGen, meta)
+	if err != nil {
+		return err
+	}
+	var reportLines [][]byte
+	required := int64(len(genLine))
+	remaining := maxFileSize - j.size
+	longest := 0
 	for _, item := range items {
 		if !validText(item.Key) {
 			return errors.New("checkpoint key must be nonempty UTF-8 of at most 4096 bytes")
@@ -746,36 +788,77 @@ func (j *Journal[T]) PublishFinalWithMeta(items []struct {
 		if len(line) > maxLineSize {
 			return fmt.Errorf("checkpoint record exceeds %d bytes", maxLineSize)
 		}
-		totalSize += int64(len(line))
-		lines = append(lines, line)
+		if _, err := decodeResult[T](data); err != nil {
+			return fmt.Errorf("decode checkpoint report item: %w", err)
+		}
+		if required > math.MaxInt64-int64(len(line)) {
+			return fmt.Errorf("checkpoint capacity exceeded: current size %d bytes, required more than %d additional bytes, maximum %d bytes; use a new checkpoint path", j.size, math.MaxInt64, maxFileSize)
+		}
+		required += int64(len(line))
+		if required <= remaining {
+			reportLines = append(reportLines, line)
+			longest = max(longest, len(line))
+		}
 	}
-	genLine, err := encodeGenLine(finalGen, meta)
-	if err != nil {
-		return err
+	if required > remaining {
+		return fmt.Errorf("checkpoint capacity exceeded: current size %d bytes, required %d additional bytes, maximum %d bytes; use a new checkpoint path", j.size, required, maxFileSize)
 	}
-	totalSize += int64(len(genLine))
-	lines = append(lines, genLine)
-	if j.size+totalSize > maxFileSize {
-		return errors.New("checkpoint capacity exceeded")
-	}
-	for _, line := range lines {
-		if err := j.persist(line); err != nil {
+	if len(reportLines) > 0 {
+		if err := persistReports(j.writer, reportLines, longest); err != nil {
 			j.failure = fmt.Errorf("persist checkpoint final report: %w", err)
 			return j.failure
 		}
+		j.size += required - int64(len(genLine))
+	}
+	// Never issue the commit marker until every report is durable.
+	if err := j.persist(genLine); err != nil {
+		j.failure = fmt.Errorf("persist checkpoint final generation: %w", err)
+		return j.failure
 	}
 	j.gen = finalGen
 	return nil
 }
 
+func persistReports(w journalWriter, lines [][]byte, longest int) error {
+	if _, err := w.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
+	// Keep even the longest line on the buffered path. Flush detects a
+	// stalled writer, while bufio's direct large-write path can retry forever.
+	buf := bufio.NewWriterSize(w, max(32<<10, longest))
+	for _, line := range lines {
+		if err := writeFull(buf, line); err != nil {
+			return err
+		}
+	}
+	if err := buf.Flush(); err != nil {
+		return err
+	}
+	return w.Sync()
+}
+
+func writeFull(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n <= 0 || n > len(data) {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
 func (j *Journal[T]) persist(line []byte) error {
-	if _, err := j.file.Seek(0, io.SeekEnd); err != nil {
+	if _, err := j.writer.Seek(0, io.SeekEnd); err != nil {
 		return err
 	}
-	if _, err := j.file.Write(line); err != nil {
+	if err := writeFull(j.writer, line); err != nil {
 		return err
 	}
-	if err := j.file.Sync(); err != nil {
+	if err := j.writer.Sync(); err != nil {
 		return err
 	}
 	j.size += int64(len(line))
@@ -791,6 +874,7 @@ func (j *Journal[T]) Close() error {
 	}
 	err := j.file.Close()
 	j.file = nil
+	j.writer = nil
 	j.results = nil
 	return err
 }
