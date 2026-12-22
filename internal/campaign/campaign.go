@@ -35,6 +35,7 @@ type Config struct {
 	TestPatterns            []string
 	Lines                   []string
 	TestRun                 string
+	SkipTest                string
 	ExcludeRules            []string
 	ExcludeFiles            []string
 	List                    bool
@@ -106,6 +107,9 @@ type jobResult struct {
 	activatedChanged bool
 	deadlineExceeded bool
 	signalKilled     bool
+	// failedPkg is the test package whose failure decided the verdict, when
+	// exactly one package failed.
+	failedPkg string
 }
 
 type killGraceCounter struct {
@@ -135,6 +139,9 @@ type checkpointFinding struct {
 	Ignored              *bool  `json:"ignored,omitempty"`
 	SavedLegacyID        string `json:"legacy_id,omitempty"`
 	ProvisionalUnchanged bool   `json:"provisional_unchanged,omitempty"`
+	// ParallelKill marks a kill seen while other workers were running and not
+	// settled yet. A run that resumes it still has to confirm it serially.
+	ParallelKill bool `json:"parallel_kill,omitempty"`
 }
 
 func (s *session) snapshot(f Finding) checkpointFinding {
@@ -174,6 +181,9 @@ type session struct {
 	ignoreScope          target.Scope
 	productionScope      target.Scope
 	weakenedActive       bool
+	// changedTests are the previous versions of the test files that --since
+	// compares, unless they turned out to be incompatible.
+	changedTests         []target.Replacement
 	idRoot               string
 	excludedFileCount    int
 	shard                shardSelection
@@ -195,9 +205,6 @@ type session struct {
 	// test process, so child binaries the tests build with go build see the
 	// mutation too. Set only for source runs of subprocess-tested packages.
 	propagateOverlay bool
-	// currentBase is the passing baseline of the current tests, kept so
-	// paths outside Run's main loop can confirm a survivor with a source run.
-	currentBase *commandResult
 	// sourceCandidates counts source candidates per package before the
 	// --shard partition (after --exclude-rule), so package-level "untested"
 	// findings are computed identically in every shard and emitted once.
@@ -208,6 +215,7 @@ type session struct {
 	workerProcs     int
 	baselineTimeout time.Duration
 	killGraceStats  *killGraceCounter
+	collisions      *collisionLog
 	abnormalHookMu  *sync.Mutex
 }
 
@@ -240,6 +248,15 @@ func buildCapabilities(cfg Config) *Capabilities {
 }
 
 func Run(ctx context.Context, cfg Config) (Report, error) {
+	clock := newPhaseClock()
+	report, err := run(ctx, cfg, clock)
+	if !cfg.ReportOnly { // rendering a checkpoint runs none of the phases
+		report.Timings = clock.finish()
+	}
+	return report, err
+}
+
+func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	if cfg.Quiet {
 		cfg.Warn = nil
 	} else if cfg.Warn != nil {
@@ -296,6 +313,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		return report, err
 	}
 	if err := validateExcludeRules(cfg.ExcludeRules); err != nil {
+		return report, err
+	}
+	if err := ValidateSkipTest(cfg.SkipTest); err != nil {
 		return report, err
 	}
 	if cfg.Checkpoint != "" {
@@ -420,7 +440,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Jobs > 1 {
 		workerProcs = max(1, runtime.GOMAXPROCS(0)/cfg.Jobs)
 	}
-	s := session{runCtx: ctx, cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List}
+	s := session{runCtx: ctx, cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, collisions: &collisionLog{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List, changedTests: previous}
+	defer s.collisions.warn(cfg.Warn, cfg.Jobs)
 	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
 	if testPackages != nil {
 		s.testPackages = testPackages
@@ -442,6 +463,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	report.WorkspaceDirs = s.collectWorkspaceDirs()
 	report.Scoped = (s.idRoot != "" && filepath.Clean(s.idRoot) != filepath.Clean(s.cfg.Dir)) || len(s.cfg.TestPatterns) > 0
 	s.replacements = s.collect(reversions)
+	s.warnUnmatchedExcludeFiles()
 	for _, site := range s.sites {
 		if !site.IsSchemata() {
 			report.Sites++
@@ -542,6 +564,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			coverPath = filepath.Join(scratch, "baseline.cover")
 		}
 	}
+	clock.enter(&clock.timings.Baseline)
 	base := baselineConfig.runWithInfraRetries(ctx, "ordinary Go test baseline", func() commandResult {
 		if coverPath != "" {
 			_ = os.Remove(coverPath)
@@ -549,6 +572,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		return baselineConfig.goTest(ctx, "", s.testPatterns()...)
 	})
+	clock.enter(nil)
 	if base.kind != "passed" {
 		bf, msg := s.buildBaselineFailure(base, baselineConfig.cfg.Timeout, baselineConfig.cfg.BuildTimeout)
 		report.Evaluation = "baseline-failed"
@@ -560,7 +584,6 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		return report, fmt.Errorf("%s", msg)
 	}
-	s.currentBase = &base
 	if slices.Contains(cfg.TestPatterns, "importers") && cfg.Warn != nil && len(base.pkgElapsed) > 0 {
 		s.warnImportersCost(base.pkgElapsed)
 	}
@@ -569,6 +592,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if s.cfg.TestRun != "" {
 		if err := validateTestRunMatch(s.cfg.TestRun, base.inventory); err != nil {
+			if s.cfg.SkipTest != "" {
+				err = fmt.Errorf("%w; --skip-test %q also applies", err, s.cfg.SkipTest)
+			}
 			return report, err
 		}
 	}
@@ -613,7 +639,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			s.weakenedActive = false
 		} else {
 			var skippedIncompatible bool
+			clock.enter(&clock.timings.PreviousTests)
 			prechecked, skippedIncompatible, err = s.precheckPreviousTests(ctx, &report, previous, priorOverlayPkgs, hasProdChanges)
+			clock.enter(nil)
 			if err != nil {
 				if ctx.Err() != nil {
 					s.finalizePartial(&report, partialState{sourcesPending: true, beforePlan: true})
@@ -629,6 +657,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				s.restrictToScope(productionScope, reversions, &report)
 				scope = productionScope
 				previous = nil
+				s.changedTests = nil
 				s.weakenedActive = false
 			} else {
 				defer prechecked.close()
@@ -652,10 +681,16 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		s.warnNoSites(ctx, scope)
 		report.Evaluation = "no-sites"
+		if s.unsupportedGoVersion() != nil {
+			report.Evaluation = EvaluationUnsupportedGo
+		}
 		if err := s.finish(&report, finishOptions{}); err != nil {
 			return report, err
 		}
 		if s.cfg.RequireReached {
+			if report.UnsupportedGo != nil {
+				return report, fmt.Errorf("0 mutation candidates selected: %s", report.UnsupportedGo.Message)
+			}
 			if s.excludedFileCount > 0 {
 				return report, fmt.Errorf("0 mutation candidates selected (%d file(s) excluded by --exclude-file)", s.excludedFileCount)
 			}
@@ -669,11 +704,15 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			targetCount = len(s.sources)
 		}
 		if !allSkipped {
+			hint := "pass --test-package <PKG> or --test-package importers to run tests from another package"
+			if s.cfg.SkipTest != "" {
+				hint = fmt.Sprintf("check --skip-test %q, or %s", s.cfg.SkipTest, hint)
+			}
 			if s.cfg.RequireTests || s.cfg.RequireReached {
-				return report, fmt.Errorf("0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package", targetCount)
+				return report, fmt.Errorf("0 tests ran for %d target site(s)/candidate(s); %s", targetCount, hint)
 			}
 			if s.cfg.Warn != nil {
-				fmt.Fprintf(s.cfg.Warn, "warning: 0 tests ran for %d target site(s)/candidate(s); pass --test-package <PKG> or --test-package importers to run tests from another package\n", targetCount)
+				fmt.Fprintf(s.cfg.Warn, "warning: 0 tests ran for %d target site(s)/candidate(s); %s\n", targetCount, hint)
 			}
 			if len(previous) == 0 {
 				report.Evaluation = "no-tests"
@@ -702,7 +741,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 					fmt.Fprintf(s.cfg.Warn, "note: checking %d scoped + %d unchanged candidate(s) for weakened tests since %s (pass --no-weakened-tests to check changed lines only)\n",
 						scopedCand, unchCand, s.cfg.Since)
 				}
-				if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, nil, true, prechecked, hasProdChanges); err != nil {
+				clock.enter(&clock.timings.PreviousTests)
+				err := s.comparePrevious(ctx, &report, productionScope, previous, reached, nil, true, prechecked, hasProdChanges)
+				clock.enter(nil)
+				if err != nil {
 					if ctx.Err() != nil {
 						s.finalizePartial(&report, partialState{reached: reached})
 						return report, nil
@@ -730,6 +772,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	if len(s.sites) > 0 {
+		clock.enter(&clock.timings.Build)
 		for _, replacement := range s.replacements {
 			if replacement.Synthetic {
 				if _, err := os.Lstat(replacement.Path); !os.IsNotExist(err) {
@@ -746,6 +789,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			return report, err
 		}
 	}
+	clock.enter(nil)
 	reached := s.reachedConsumers()
 	var allObserved []Finding
 	probeJobs, planErr := s.plan(&report, reached, &allObserved)
@@ -793,6 +837,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		if fallbackProbe <= 0 {
 			fallbackProbe = base.elapsed
 		}
+		sourcePerJob := base.elapsed
+		if sourcePerJob <= 0 {
+			sourcePerJob = baselineTestElapsed
+		}
 		var probeCosts []time.Duration
 		for _, job := range probeJobs {
 			if len(job.consumers) == 0 || s.hasCachedEdit(job.finding, job.site, job.consumers) {
@@ -805,6 +853,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				} else {
 					cost += fallbackProbe
 				}
+			}
+			if job.predicted && s.confirmsWithSource(job) {
+				cost += sourcePerJob
 			}
 			probeCosts = append(probeCosts, cost)
 		}
@@ -821,10 +872,6 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			}
 			remainingSources++
 		}
-		sourcePerJob := base.elapsed
-		if sourcePerJob <= 0 {
-			sourcePerJob = baselineTestElapsed
-		}
 		est := estimateVariablePhaseDuration(probeCosts, s.cfg.Jobs) +
 			estimatePhaseDuration(remainingSources, s.cfg.Jobs, sourcePerJob)
 		if line := formatEvaluationETALine(len(probeCosts), remainingSources, s.cfg.Jobs, est, base.elapsed, len(previous) != 0); line != "" {
@@ -832,6 +879,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	probeProgress := startSplitProgress(s.cfg.Warn, "probe replays", scopedProbeReplays, weakenedProbeReplays)
+	clock.enter(&clock.timings.Probe)
+	probeStart := time.Now()
 	results := parallel(ctx, cfg.Jobs, len(probeJobs), func(i int) sourceResult {
 		job := probeJobs[i]
 		if len(job.consumers) == 0 {
@@ -839,8 +888,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		inScope := len(previous) == 0 || s.findingInScope(productionScope, job.finding)
 		res := s.cachedEdit(job.finding, job.site, job.consumers, func() sourceResult {
-			result := s.replay(ctx, job)
-			return s.confirmSubprocessSurvivor(ctx, job, sourceResult{jobResult: result, replays: result.runs}, base)
+			return s.confirmSubprocessSurvivor(ctx, job, probeResult(s.replay(ctx, job)), base)
 		})
 		probeProgress.recordScoped(res.finding.Status, inScope)
 		return res
@@ -850,10 +898,16 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, probeJobs: probeJobs, probeResults: results, sourcesPending: true})
 		return report, nil
 	}
+	clock.enter(&clock.timings.Recheck)
+	if err := s.recheckParallelResults(ctx, time.Since(probeStart), results, func(i int) recheckJob {
+		return s.probeRecheck(ctx, probeJobs[i], results[i], base)
+	}); err != nil {
+		return report, err
+	}
 	probeRechecks := 0
 	if s.cfg.TimeoutRecheck == "serial" && s.cfg.Jobs > 1 {
 		for i := range results {
-			if results[i].finding.Status == "timeout" && !results[i].resumed {
+			if results[i].finding.Status == "timeout" && !results[i].resumed && !results[i].serial {
 				probeRechecks++
 			}
 		}
@@ -871,14 +925,15 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			return report, item.err
 		}
 		if item.finding.Status == "timeout" && !item.resumed && s.cfg.TimeoutRecheck == "serial" {
-			if s.cfg.Jobs > 1 {
+			if s.cfg.Jobs > 1 && !item.serial {
 				serialSession := s
 				serialSession.cfg.Jobs = 1
 				serialSession.workerProcs = 0
-				replayed := serialSession.replay(ctx, probeJobs[i])
-				confirmed := serialSession.confirmSubprocessSurvivor(ctx, probeJobs[i], sourceResult{jobResult: replayed, replays: replayed.runs}, base)
+				confirmed := serialSession.confirmSubprocessSurvivor(ctx, probeJobs[i], probeResult(serialSession.replay(ctx, probeJobs[i])), base)
 				rechecked := confirmed.jobResult
 				item.replays += confirmed.replays
+				item.runs += confirmed.runs
+				rechecked.runs = item.runs
 				if ctx.Err() != nil {
 					probeRecheckProgress.stop()
 					s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, probeJobs: probeJobs[i:], probeResults: results[i:], sourcesPending: true})
@@ -891,7 +946,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				item.jobResult = rechecked
 			}
 			if probeTimeoutIsKill(item.jobResult) {
-				item.finding.Status, item.finding.Detail = "killed", "killed by timeout"
+				item.finding.Status, item.finding.Detail = "killed", timeoutKillDetail
 				item.timedOutKilled = true
 			}
 			probeRecheckProgress.record(item.finding.Status)
@@ -903,6 +958,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			}
 		}
 		report.Replays += item.replays
+		report.SourceRuns += item.runs
 		if item.resumed {
 			report.Resumed++
 			item.finding.StartLine, item.finding.EndLine = probeJobs[i].finding.StartLine, probeJobs[i].finding.EndLine
@@ -922,6 +978,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	sourceProgress := startSplitProgress(s.cfg.Warn, "source mutations", scopedSources, weakenedSources)
+	clock.enter(&clock.timings.Source)
+	sourceStart := time.Now()
 	sourceResults := parallel(ctx, cfg.Jobs, len(s.sources), func(i int) sourceResult {
 		job := s.sources[i]
 		inScope := len(previous) == 0 || s.findingInScope(productionScope, job.finding)
@@ -944,10 +1002,16 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, sourceJobs: s.sources, sourceResults: sourceResults})
 		return report, nil
 	}
+	clock.enter(&clock.timings.Recheck)
+	if err := s.recheckParallelResults(ctx, time.Since(sourceStart), sourceResults, func(i int) recheckJob {
+		return s.sourceRecheck(ctx, s.sources[i], reached, sourceResults[i], base)
+	}); err != nil {
+		return report, err
+	}
 	sourceRechecks := 0
 	if s.cfg.TimeoutRecheck == "serial" && s.cfg.Jobs > 1 {
 		for i := range sourceResults {
-			if sourceResults[i].finding.Status == "timeout" && !sourceResults[i].resumed {
+			if sourceResults[i].finding.Status == "timeout" && !sourceResults[i].resumed && !sourceResults[i].serial {
 				sourceRechecks++
 			}
 		}
@@ -966,7 +1030,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 		job := s.sources[i]
 		if item.finding.Status == "timeout" && !item.resumed && s.cfg.TimeoutRecheck == "serial" {
-			if s.cfg.Jobs > 1 {
+			if s.cfg.Jobs > 1 && !item.serial {
 				serialSession := s
 				serialSession.cfg.Jobs = 1
 				serialSession.workerProcs = 0
@@ -1005,7 +1069,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 				}
 			}
 			if sourceTimeoutIsKill(item.jobResult) {
-				item.finding.Status, item.finding.Detail = "killed", "killed by timeout"
+				item.finding.Status, item.finding.Detail = "killed", timeoutKillDetail
 				item.timedOutKilled = true
 			}
 			sourceRecheckProgress.record(item.finding.Status)
@@ -1035,7 +1099,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.recordFinding(&report, item.finding, item.timedOutKilled)
 	}
 	sourceRecheckProgress.stop()
+	clock.enter(nil)
 	if cfg.Audit != 0 {
+		clock.enter(&clock.timings.Audit)
 		beforeAuditLen := len(report.Findings)
 		if err := s.auditProbes(ctx, &report, probeJobs, results, sourceResults, base); err != nil {
 			if ctx.Err() != nil {
@@ -1049,6 +1115,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	if len(previous) != 0 {
+		clock.enter(&clock.timings.PreviousTests)
 		if err := s.comparePrevious(ctx, &report, productionScope, previous, reached, allObserved, false, prechecked, hasProdChanges); err != nil {
 			if ctx.Err() != nil {
 				s.finalizePartial(&report, partialState{reached: reached, observed: allObserved})
@@ -1056,6 +1123,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			}
 			return report, err
 		}
+	}
+	if cfg.VerifyWitnesses || cfg.SuggestAssertions {
+		clock.enter(&clock.timings.Witness)
 	}
 	if cfg.SuggestAssertions {
 		s.suggestAssertions(ctx, &report, probeJobs)
@@ -1065,6 +1135,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		s.verifySourceWitnesses(ctx, &report)
 		report.WitnessFiles = MergeSourceWitnessFiles(report.Findings)
 	}
+	clock.enter(nil)
 	if err := s.validateSnapshots(); err != nil {
 		return report, err
 	}
@@ -1110,6 +1181,7 @@ func reportFromCheckpoint(ctx context.Context, cfg Config) (Report, error) {
 	if err != nil {
 		return report, err
 	}
+	saved = dropSettledParallelKills(saved)
 	if srcRaw, okSrc := meta["source_only"]; okSrc {
 		if convRaw, okConv := meta["conventional"]; okConv {
 			if srcOnly, err1 := strconv.ParseBool(srcRaw); err1 == nil {
@@ -1131,6 +1203,12 @@ func reportFromCheckpoint(ctx context.Context, cfg Config) (Report, error) {
 			report.WeakenedChecks = &wc
 		}
 	}
+	if raw := meta["unsupported_go_version"]; raw != "" {
+		var unsupported UnsupportedGoVersion
+		if err := json.Unmarshal([]byte(raw), &unsupported); err == nil {
+			report.UnsupportedGo = &unsupported
+		}
+	}
 	// A generation is complete only when the run that wrote it committed the
 	// generation marker with complete=true. Interrupted runs never commit,
 	// and journals from older versions lack the marker; both are reported
@@ -1139,7 +1217,7 @@ func reportFromCheckpoint(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Warn != nil {
 		switch {
 		case !latest.Committed:
-			fmt.Fprintf(cfg.Warn, "warning: the latest checkpoint run was interrupted; showing %d cached verdict(s), remaining candidates are unevaluated (report marked incomplete)\n", len(saved))
+			fmt.Fprintf(cfg.Warn, "warning: the latest checkpoint run was interrupted; showing %d cached verdict(s), remaining candidates have no saved verdict (report marked incomplete)\n", len(saved))
 		case !completeRun:
 			fmt.Fprintln(cfg.Warn, "warning: checkpoint was written by an older version without a completion marker; report marked incomplete (rerun without --report-only to refresh it)")
 		default:
@@ -1182,6 +1260,9 @@ func reportFromCheckpoint(ctx context.Context, cfg Config) (Report, error) {
 		ignored: loadIgnoreDirectivesForFindings(roDir, legacyFindings),
 	}
 	report.Evaluation = "checkpoint-report"
+	if n, parseErr := strconv.Atoi(meta["sites"]); parseErr == nil && n > 0 {
+		report.Sites = n
+	}
 	for _, entry := range saved {
 		f := entry.Finding
 		if f.Status != "unreached" { // No test ran for it, so nothing was resumed.
@@ -1295,6 +1376,7 @@ func (s *session) finalizePartial(report *Report, st partialState) {
 		}
 		item := probeResults[i]
 		report.Replays += item.replays
+		report.SourceRuns += item.runs
 		if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
 			if item.resumed {
 				report.Resumed++
@@ -1328,6 +1410,7 @@ func (s *session) finalizePartial(report *Report, st partialState) {
 	if report.Incomplete == 0 {
 		report.Incomplete = 1
 	}
+	s.recordUnsupportedGoVersion(report)
 	report.Evaluation = "incomplete"
 	s.applyKillGraceStats(report)
 	s.warnKilledIgnored()
@@ -1352,6 +1435,7 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 			}
 			item := probeResults[i]
 			report.Replays += item.replays
+			report.SourceRuns += item.runs
 			if item.err == nil && item.finding.Status != "" && item.finding.Status != "cancelled" {
 				if item.resumed {
 					item.finding.StartLine, item.finding.EndLine = job.finding.StartLine, job.finding.EndLine
@@ -1403,7 +1487,7 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 		}
 	}
 
-	s.resetReportToScope(report, s.productionScope, reached, observed, nil)
+	s.resetReportToScope(report, s.productionScope, reached, observed)
 
 	wc := &WeakenedChecksSummary{
 		Unevaluated: unchangedUneval,
@@ -1442,15 +1526,6 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 					wc.Evaluated++
 					wc.PendingComparison++
 					s.recordFinding(report, markInterruptedPendingComparison(job.finding), false)
-				} else if site.ID < len(reached) && (candidate.Kind == "threshold" || candidate.Kind == "margin") {
-					for _, bin := range reached[site.ID] {
-						if candidate.Infects(site.Op, bin.seen[site.ID]) {
-							accountedIDs[job.finding.ID] = true
-							wc.Unevaluated++
-							unchangedUneval++
-							break
-						}
-					}
 				}
 			}
 		}
@@ -1474,6 +1549,7 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 	if report.Incomplete == 0 {
 		report.Incomplete = 1
 	}
+	s.recordUnsupportedGoVersion(report)
 	report.Evaluation = "incomplete"
 	s.applyKillGraceStats(report)
 	s.warnKilledIgnored()
@@ -1510,6 +1586,7 @@ func (s *session) finish(report *Report, opts finishOptions) error {
 	slices.SortStableFunc(report.Findings, compareFindings)
 	annotateLikelyEquivalent(s.packages, s.rel, report.Findings)
 	s.applyKillGraceStats(report)
+	s.recordUnsupportedGoVersion(report)
 	s.warnKilledIgnored()
 	if opts.warnUnmatchedIgnores {
 		s.warnUnmatchedIgnores()
@@ -1703,11 +1780,12 @@ func (s *session) buildBaselineFailure(base commandResult, pkgLimit, buildLimit 
 			elapsedSec = float64(d.Round(10*time.Millisecond)) / float64(time.Second)
 		}
 		ps := BaselinePackageStatus{
-			Package:     pkg,
-			Status:      status,
-			ElapsedSec:  elapsedSec,
-			FailedTests: slices.Clone(base.pkgFailedTests[pkg]),
-			PanicLines:  slices.Clone(base.pkgPanicLines[pkg]),
+			Package:      pkg,
+			Status:       status,
+			ElapsedSec:   elapsedSec,
+			FailedTests:  slices.Clone(base.pkgFailedTests[pkg]),
+			PanicLines:   slices.Clone(base.pkgPanicLines[pkg]),
+			FailureLines: slices.Clone(base.pkgFailureLines[pkg]),
 		}
 		if status == "timed-out" || status == "interrupted" {
 			ps.TimedOutTests = slices.Clone(base.inflightByPkg[pkg])
@@ -1783,10 +1861,7 @@ func (s *session) buildBaselineFailure(base commandResult, pkgLimit, buildLimit 
 				sb.WriteString("\n    ")
 				sb.WriteString(line)
 			}
-			for _, line := range base.pkgFailureLines[ps.Package] {
-				if slices.Contains(ps.PanicLines, line) {
-					continue
-				}
+			for _, line := range ps.FailureLines {
 				sb.WriteString("\n    ")
 				sb.WriteString(line)
 			}
@@ -1895,6 +1970,80 @@ func (s *session) warnProbeSkippedGoVersion() {
 	}
 	fmt.Fprintf(s.cfg.Warn, "note: skipped probe instrumentation for %d package(s) (%s) because go.mod declares go %s (probes require go 1.18+); %s\n",
 		len(skipped), summarizeList(skipped, 5), version, hint)
+}
+
+// recordUnsupportedGoVersion adds the sites of unsupportedGoVersion to report,
+// whether or not other modules of the workspace were evaluated. They have no
+// verdict, so the exit code is 3.
+func (s *session) recordUnsupportedGoVersion(report *Report) {
+	unsupported := s.unsupportedGoVersion()
+	if unsupported == nil {
+		return
+	}
+	report.UnsupportedGo = unsupported
+	report.Unevaluated += unsupported.Sites
+	report.Incomplete += unsupported.Sites
+}
+
+// modulesWithChangedTests returns the modules of the test files that --since
+// compares with their previous version.
+func (s *session) modulesWithChangedTests() map[string]bool {
+	modules := make(map[string]bool)
+	for _, changed := range s.changedTests {
+		dir := filepath.Dir(changed.Path)
+		owner := target.Package{}
+		for _, pkg := range s.packages {
+			if pkg.Module != "" && len(pkg.Dir) > len(owner.Dir) && (pkg.Dir == dir || isStrictAncestorDir(pkg.Dir, dir)) {
+				owner = pkg
+			}
+		}
+		modules[owner.Module] = true
+	}
+	return modules
+}
+
+// unsupportedGoVersion describes the comparison sites the default mode could not
+// observe because their module declares a Go version older than probes support.
+// With --since, unchanged sites count only if tests of their module changed,
+// because only then would the run have checked them for weakened tests. It
+// returns nil when no selected file has such a site.
+func (s *session) unsupportedGoVersion() *UnsupportedGoVersion {
+	if s.cfg.Full || s.cfg.SourceOnly {
+		return nil
+	}
+	result := &UnsupportedGoVersion{}
+	var names, versions []string
+	retested := s.modulesWithChangedTests()
+	for _, pkg := range s.packages {
+		// An unknown owner of a changed test may be any module.
+		unchangedCount := retested[pkg.Module] || retested[""]
+		sites := 0
+		for path, spans := range pkg.ProbeSkippedSites {
+			if s.isExcludedFile(s.rel(path)) {
+				continue
+			}
+			for _, span := range spans {
+				if unchangedCount || s.productionScope.Contains(path, span.Start, span.End) {
+					sites++
+				}
+			}
+		}
+		if sites == 0 {
+			continue
+		}
+		result.Sites += sites
+		result.Packages = append(result.Packages, UnsupportedGoPackage{Package: pkg.Path, GoVersion: pkg.ProbeSkippedGoVersion, Sites: sites})
+		names = append(names, pkg.Path)
+		if version := "go " + pkg.ProbeSkippedGoVersion; !slices.Contains(versions, version) {
+			versions = append(versions, version)
+		}
+	}
+	if result.Sites == 0 {
+		return nil
+	}
+	result.Message = fmt.Sprintf("%d comparison site(s) in %d package(s) (%s) were not evaluated because go.mod declares %s and probes require go 1.18+; pass --full or --source-only to evaluate source mutations without probes",
+		result.Sites, len(names), summarizeList(names, 5), strings.Join(versions, ", "))
+	return result
 }
 
 func (s *session) warnNoSites(ctx context.Context, scope target.Scope) {
@@ -2050,6 +2199,22 @@ func splitTestRunPattern(pattern string) []string {
 
 func normalizeTestRunSegment(seg string) string {
 	return strings.ReplaceAll(seg, " ", "_")
+}
+
+// ValidateSkipTest checks a --skip-test expression the way go test reads it:
+// alternatives and "/" levels are separate regular expressions.
+func ValidateSkipTest(pattern string) error {
+	if strings.ContainsRune(pattern, 0) {
+		return fmt.Errorf("invalid --skip-test %q: NUL character", pattern)
+	}
+	for _, alternative := range splitTestRunAlternatives(pattern) {
+		for _, segment := range alternative {
+			if _, err := regexp.Compile(normalizeTestRunSegment(segment)); err != nil {
+				return fmt.Errorf("invalid --skip-test %q: %w", pattern, err)
+			}
+		}
+	}
+	return nil
 }
 
 func validateTestRunMatch(testRun string, inventory map[string][]string) error {
@@ -2340,6 +2505,16 @@ func checkpointReportMeta(report *Report) map[string]string {
 			out["weakened_checks"] = string(raw)
 		}
 	}
+	if report.UnsupportedGo != nil {
+		// Generation metadata is size-limited, so the package list is left out;
+		// the message names the first packages.
+		if raw, err := json.Marshal(UnsupportedGoVersion{Message: report.UnsupportedGo.Message, Sites: report.UnsupportedGo.Sites}); err == nil && len(raw) < 2048 {
+			out["unsupported_go_version"] = string(raw)
+		}
+	}
+	if report.Sites > 0 {
+		out["sites"] = strconv.Itoa(report.Sites)
+	}
 	if report.Unreached > 0 {
 		out["unreached"] = strconv.Itoa(report.Unreached)
 	}
@@ -2379,18 +2554,7 @@ func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*co
 	if s.journal == nil {
 		return nil
 	}
-	type observation struct {
-		Package string
-		Summary analysis.Summary
-	}
-	var trace []observation
-	if site != nil {
-		for _, bin := range reached {
-			trace = append(trace, observation{Package: bin.pkg, Summary: bin.seen[site.ID]})
-		}
-		slices.SortFunc(trace, func(a, b observation) int { return strings.Compare(a.Package, b.Package) })
-	}
-	key := stableHash(f.ID, s.baselineKey, trace)
+	key := s.cachedEditKey(f, site, reached)
 	s.annotateFindingLikelyEquivalent(&result)
 	return s.journal.Put(key, s.cachedSnapshot(result))
 }
@@ -3375,11 +3539,13 @@ func (s *session) buildTestOptional(ctx context.Context, overlay string, bin *co
 }
 
 func (s *session) runBinary(ctx context.Context, bin *consumer, trace, mutation, test string) commandResult {
-	pattern := s.cfg.TestRun
-	if test != "" {
-		pattern = exactTestPattern(test)
+	if test == "" {
+		return s.runBinaryPattern(ctx, bin, trace, mutation, s.cfg.TestRun)
 	}
-	return s.runBinaryPattern(ctx, bin, trace, mutation, pattern)
+	// A named test is one this tool generated, which --skip-test must not match.
+	unfiltered := *s
+	unfiltered.cfg.SkipTest = ""
+	return unfiltered.runBinaryPattern(ctx, bin, trace, mutation, exactTestPattern(test))
 }
 
 func (s *session) runBinaryPattern(ctx context.Context, bin *consumer, trace, mutation, pattern string) commandResult {
@@ -3398,7 +3564,14 @@ func (s *session) runBinaryOptionsWithTimeout(ctx context.Context, bin *consumer
 	if pattern != "" {
 		args = append(args, "-test.run="+pattern)
 	}
-	return s.recordTestResult(runCommandIsolated(ctx, timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...))
+	if s.cfg.SkipTest != "" {
+		args = append(args, "-test.skip="+s.cfg.SkipTest)
+	}
+	run := runCommandIsolated(ctx, timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
+	if failfast { // only mutant runs stop at the first failure
+		s.attributeInitPanic(&run)
+	}
+	return s.recordTestResult(run)
 }
 
 func (s *session) killGrace() time.Duration {
@@ -3656,12 +3829,22 @@ func warnDirtyWorkingTree(ctx context.Context, dir string, before map[string][32
 func (s *session) goTestBaselineWithCover(ctx context.Context, coverProfile string, coverPkgs []string, patterns ...string) commandResult {
 	args := []string{"test", "-json", "-count=1", "-timeout=" + s.cfg.Timeout.String(), "-p=" + strconv.Itoa(s.cfg.Jobs),
 		"-coverpkg=" + strings.Join(coverPkgs, ","), "-coverprofile=" + coverProfile}
-	if s.cfg.TestRun != "" {
-		args = append(args, "-run="+s.cfg.TestRun)
-	}
+	args = append(args, s.testFilterFlags()...)
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
 	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, testEnv(), "go", args...))
+}
+
+// testFilterFlags returns the go test flags for --test and --skip-test.
+func (s *session) testFilterFlags() []string {
+	var flags []string
+	if s.cfg.TestRun != "" {
+		flags = append(flags, "-run="+s.cfg.TestRun)
+	}
+	if s.cfg.SkipTest != "" {
+		flags = append(flags, "-skip="+s.cfg.SkipTest)
+	}
+	return flags
 }
 
 func (s *session) buildFlags() []string {
@@ -3692,9 +3875,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	if failfast {
 		args = append(args, "-failfast")
 	}
-	if s.cfg.TestRun != "" {
-		args = append(args, "-run="+s.cfg.TestRun)
-	}
+	args = append(args, s.testFilterFlags()...)
 	if overlay != "" {
 		// The ordinary baseline has already passed vet. A source mutation can
 		// be executable Go even when a static quality check rejects it.
@@ -3706,7 +3887,11 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	if flags, ok := overlayGoFlags(s.env.GOFLAGS, overlay); ok && s.propagateOverlay {
 		env = testEnv("GOFLAGS=" + flags)
 	}
-	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, env, "go", args...))
+	run := runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, env, "go", args...)
+	if failfast { // only mutant runs stop at the first failure
+		s.attributeInitPanic(&run)
+	}
+	return s.recordTestResult(run)
 }
 
 func (s *session) reachedConsumers() [][]*consumer {
@@ -3895,14 +4080,17 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 			f.Status, f.Detail = run.kind, run.detail
 			return result
 		}
-		if job.site.IsSchemata() {
-			if flags&8 == 0 || (run.kind == "failed" && flags&16 == 0) {
-				f.Status, f.Detail = "unstable", "replay disagreed with baseline observations"
-				return result
-			}
-		} else if flags&8 == 0 || (flags&16 != 0) == job.predicted ||
-			run.kind == "failed" && job.predicted {
-			f.Status, f.Detail = "unstable", "replay disagreed with baseline observations"
+		failed := run.kind == "failed"
+		activated, infected := flags&8 != 0, flags&16 != 0
+		disagreed := !activated || failed && !infected
+		if !job.site.IsSchemata() {
+			disagreed = !activated || infected == job.predicted || failed && job.predicted
+		}
+		if disagreed {
+			// Keep the tests that failed: they are the lead to a resource
+			// shared between parallel test processes.
+			f.Status, f.Detail, f.Tests = "unstable", "replay disagreed with baseline observations", run.failed
+			result.failedPkg = bin.pkg
 			return result
 		}
 		if run.kind == "passed" && !sameInventory(bin.tests, run.events) {
@@ -3911,6 +4099,7 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 		}
 		if run.kind == "failed" {
 			result.signalKilled = run.signalKilled
+			result.failedPkg = bin.pkg
 			f.Status, f.Tests = "killed", run.failed
 			if run.crashed {
 				if run.crashReason != "" {
@@ -3997,7 +4186,7 @@ func (s *session) recordVerdict(r *Report, f Finding, timedOutKilled, ignored bo
 		}
 		s.killedIgnored[ignoreLocation{file: f.File, line: f.Line}]++
 	}
-	if (timedOutKilled || f.Detail == "killed by timeout") && f.Status == "killed" {
+	if f.Status == "killed" && (timedOutKilled || isTimeoutKill(f)) {
 		r.TimedOut++
 	}
 	r.add(f, s.cfg.KilledFindings)

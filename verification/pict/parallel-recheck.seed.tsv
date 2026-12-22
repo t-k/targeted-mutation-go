@@ -1,0 +1,11 @@
+Parallel	Serial	Collider	Origin	Journal	Results	ResumeJobs
+killed	survived	unknown	fresh	no	many	none
+killed	survived	known	fresh	yes	many	none
+killed	killed	unknown	fresh	yes	many	none
+killed	survived	unknown	resumed	yes	one	4
+unstable	survived	unknown	fresh	no	many	none
+unstable	unstable	unknown	fresh	no	many	none
+killed	killed	unknown	fresh	yes	one	none
+build-error	killed	unknown	fresh	yes	many	none
+killed	survived	unknown	resumed	yes	many	1
+killed	killed	unknown	resumed	yes	many	1

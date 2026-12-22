@@ -81,6 +81,7 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		return nil
 	})
 	options.StringVar(&cfg.TestRun, "test", "", "select tests with a Go -run expression")
+	options.StringVar(&cfg.SkipTest, "skip-test", "", "skip tests matching a Go -skip expression (can be combined with --test)")
 	options.StringVar(&cfg.Comparison, "comparison", "all", "comparison rules (all, boundary, or negation)")
 	options.StringVar(&cfg.Tags, "tags", "", "comma-separated Go build tags")
 	options.IntVar(&cfg.Jobs, "jobs", min(4, runtime.GOMAXPROCS(0)), "maximum concurrent build or mutation workers")
@@ -207,6 +208,10 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		cfg.KillGraceExplicit = true
 	}
 	if err := validateReportFormat(*format, *markdownSummary); err != nil {
+		fmt.Fprintln(safeErr, err)
+		return 1
+	}
+	if err := campaign.ValidateSkipTest(cfg.SkipTest); err != nil {
 		fmt.Fprintln(safeErr, err)
 		return 1
 	}
@@ -362,7 +367,7 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		return 1
 	}
 	if report.Interrupted {
-		fmt.Fprintf(safeErr, "warning: interrupted; wrote partial report (%d unevaluated)\n", report.Unevaluated)
+		fmt.Fprintf(safeErr, "warning: interrupted; wrote partial report (%s)\n", unfinishedCounts(report))
 	}
 	if report.KillGraceExpired > 0 && !cfg.Quiet {
 		fmt.Fprintf(safeErr, "warning: %d process(es) exceeded --kill-grace (%s) and required SIGKILL (raise --kill-grace or handle SIGTERM in TestMain)\n",
@@ -382,7 +387,7 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		} else {
 			explicitNarrowPatterns := len(cfg.Patterns) > 0 && !slices.Equal(cfg.Patterns, []string{"./..."})
 			narrowComparison := cfg.Comparison != "" && cfg.Comparison != "all"
-			scoped := report.Scoped || explicitNarrowPatterns || len(cfg.Lines) > 0 || cfg.Since != "" || cfg.Shard != "" || len(cfg.ExcludeFiles) > 0 || len(cfg.ExcludeRules) > 0 || cfg.TestRun != "" || narrowComparison || cfg.Tags != "" || cfg.SourceOnly || cfg.IncludeGenerated || cfg.Conventional
+			scoped := report.Scoped || explicitNarrowPatterns || len(cfg.Lines) > 0 || cfg.Since != "" || cfg.Shard != "" || len(cfg.ExcludeFiles) > 0 || len(cfg.ExcludeRules) > 0 || cfg.TestRun != "" || cfg.SkipTest != "" || narrowComparison || cfg.Tags != "" || cfg.SourceOnly || cfg.IncludeGenerated || cfg.Conventional
 			res, err := reporting.WriteBaselineWithOptions(*writeBaselinePath, report, findingID, reporting.WriteBaselineOptions{Scoped: scoped, ComparisonOnly: !cfg.Full && !cfg.SourceOnly, Dir: cfg.Dir})
 			if err != nil {
 				fmt.Fprintln(safeErr, err)
@@ -494,6 +499,17 @@ func validateReportFormat(format string, markdownSummary bool) error {
 	return nil
 }
 
+// unfinishedCounts names both counts, because candidates can lack a verdict
+// although all of them ran: a timeout still waiting for its serial recheck is
+// incomplete, not unevaluated.
+func unfinishedCounts(report campaign.Report) string {
+	counts := fmt.Sprintf("%d unevaluated", report.Unevaluated)
+	if report.Incomplete > 0 {
+		counts += fmt.Sprintf(", %d incomplete", report.Incomplete)
+	}
+	return counts
+}
+
 func exitCodeForReport(report campaign.Report, isBaselineCmd, ignoreLikelyEquiv bool) int {
 	if report.Incomplete != 0 {
 		return 3
@@ -595,37 +611,55 @@ func verifiedCheckKey(f campaign.Finding) (string, bool) {
 	return "", false
 }
 
+// thresholdsText names the constants the tests cannot tell apart, or is empty.
+func thresholdsText(finding campaign.Finding) string {
+	bounds := finding.Interval
+	if len(bounds) != 2 {
+		return ""
+	}
+	if len(finding.DisplayInterval) == 2 {
+		bounds = finding.DisplayInterval
+	}
+	return fmt.Sprintf("observed-equivalent thresholds: %s..%s", SanitizeInline(bounds[0]), SanitizeInline(bounds[1]))
+}
+
+// witnessText names the call or operand value that tells the mutant apart.
+func witnessText(witness *campaign.Witness) string {
+	if witness.Call != "" {
+		return fmt.Sprintf("add a check for %s == %t (mutant: %t)", SanitizeInline(witness.Call), witness.Original, witness.Mutant)
+	}
+	input := witness.Input
+	if witness.DisplayInput != "" {
+		input = witness.DisplayInput
+	}
+	return fmt.Sprintf("distinguishing operand: %s = %s (original: %t, mutant: %t)",
+		SanitizeInline(witness.Operand), SanitizeInline(input), witness.Original, witness.Mutant)
+}
+
+func sourceWitnessText(witness *campaign.SourceWitness) string {
+	return fmt.Sprintf("verified with %s (original %s, mutant %s)",
+		SanitizeInline(witness.Call), SanitizeInline(witness.Original), SanitizeInline(witness.Mutated))
+}
+
 func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix string, includeWitness bool, mergedFiles map[string]bool) {
 	label := strings.ToUpper(strings.ReplaceAll(SanitizeInline(finding.Status), "-", " "))
 	fmt.Fprintf(text, "%s%s %s\n", prefix, label, reporting.FormatLocation(SanitizeInline(finding.File), finding.Line, finding.Column))
 	if finding.Expression != "" {
 		fmt.Fprintf(text, "  expression: %s\n", SanitizeInline(finding.Expression))
 	}
-	if finding.Mutation != "" {
+	if mutation := finding.MutationText(); mutation != "" {
 		if finding.Evidence != "" {
-			fmt.Fprintf(text, "  mutation: %s [%s]\n", SanitizeInline(finding.Mutation), SanitizeInline(finding.Evidence))
+			fmt.Fprintf(text, "  mutation: %s [%s]\n", SanitizeInline(mutation), SanitizeInline(finding.Evidence))
 		} else {
-			fmt.Fprintf(text, "  mutation: %s\n", SanitizeInline(finding.Mutation))
+			fmt.Fprintf(text, "  mutation: %s\n", SanitizeInline(mutation))
 		}
 	}
-	if len(finding.Interval) == 2 {
-		lo, hi := finding.Interval[0], finding.Interval[1]
-		if len(finding.DisplayInterval) == 2 {
-			lo, hi = finding.DisplayInterval[0], finding.DisplayInterval[1]
-		}
-		fmt.Fprintf(text, "  observed-equivalent thresholds: %s..%s\n", SanitizeInline(lo), SanitizeInline(hi))
+	if thresholds := thresholdsText(finding); thresholds != "" {
+		fmt.Fprintf(text, "  %s\n", thresholds)
 	}
 	if includeWitness {
 		if witness := finding.Witness; witness != nil {
-			if witness.Call != "" {
-				fmt.Fprintf(text, "  add a check for %s == %t (mutant: %t)", SanitizeInline(witness.Call), witness.Original, witness.Mutant)
-			} else {
-				input := witness.Input
-				if witness.DisplayInput != "" {
-					input = witness.DisplayInput
-				}
-				fmt.Fprintf(text, "  distinguishing operand: %s = %s (original: %t, mutant: %t)", SanitizeInline(witness.Operand), SanitizeInline(input), witness.Original, witness.Mutant)
-			}
+			text.WriteString("  " + witnessText(witness))
 			if witness.Verified {
 				text.WriteString(" [verified]")
 			}
@@ -633,8 +667,7 @@ func writeFindingBody(text *strings.Builder, finding campaign.Finding, prefix st
 			writeSuggestion(text, witness.Code)
 		}
 		if witness := finding.SourceWitness; witness != nil {
-			fmt.Fprintf(text, "  verified with %s (original %s, mutant %s)\n",
-				SanitizeInline(witness.Call), SanitizeInline(witness.Original), SanitizeInline(witness.Mutated))
+			fmt.Fprintf(text, "  %s\n", sourceWitnessText(witness))
 			if witness.SuggestedFile != "" {
 				fmt.Fprintf(text, "  suggested file: %s\n", SanitizeInline(witness.SuggestedFile))
 			}
@@ -747,9 +780,9 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 				for _, sub := range subs {
 					subLoc := reporting.FormatLocation(SanitizeInline(sub.File), sub.Line, sub.Column)
 					if sub.ID != "" {
-						fmt.Fprintf(&text, "    - %s: %s (id: %s)\n", subLoc, SanitizeInline(sub.Mutation), SanitizeInline(sub.ID))
+						fmt.Fprintf(&text, "    - %s: %s (id: %s)\n", subLoc, SanitizeInline(sub.MutationText()), SanitizeInline(sub.ID))
 					} else {
-						fmt.Fprintf(&text, "    - %s: %s\n", subLoc, SanitizeInline(sub.Mutation))
+						fmt.Fprintf(&text, "    - %s: %s\n", subLoc, SanitizeInline(sub.MutationText()))
 					}
 				}
 			}
@@ -888,6 +921,9 @@ func writeText(out io.Writer, report campaign.Report, showNonViable bool) error 
 		text.WriteByte('\n')
 		_, err := io.WriteString(out, text.String())
 		return err
+	}
+	if report.UnsupportedGo != nil {
+		fmt.Fprintf(&text, "NOT EVALUATED %s\n", SanitizeInline(report.UnsupportedGo.Message))
 	}
 	fmt.Fprintf(&text, "%d sites, %d test binaries, %d probe replays (%d avoided), %d source runs, %d killed",
 		report.Sites, report.Builds, report.Replays, report.Skipped, report.SourceRuns, report.Killed)

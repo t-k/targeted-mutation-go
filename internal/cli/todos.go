@@ -180,8 +180,11 @@ func emitTodosFile(path string, report campaign.Report) (int, int, error) {
 		if g.Expression != "" {
 			fmt.Fprintf(&buf, "// expression: %s\n", SanitizeInline(g.Expression))
 		}
-		if g.Mutation != "" {
-			fmt.Fprintf(&buf, "// mutation: %s\n", SanitizeInline(g.Mutation))
+		if mutation := g.MutationText(); mutation != "" {
+			fmt.Fprintf(&buf, "// mutation: %s\n", SanitizeInline(mutation))
+		}
+		for _, hint := range todoHints(g) {
+			fmt.Fprintf(&buf, "// %s\n", hint)
 		}
 		if len(g.Packages) > 0 {
 			pkgs := make([]string, len(g.Packages))
@@ -233,6 +236,27 @@ func emitTodosFile(path string, report campaign.Report) (int, int, error) {
 		return 0, 0, fmt.Errorf("close --emit-todos file %q: %w", path, err)
 	}
 	return len(stubs), skipped, nil
+}
+
+// todoHints returns what the report knows about the input that closes the gap.
+func todoHints(g campaign.Finding) []string {
+	var hints []string
+	if thresholds := thresholdsText(g); thresholds != "" {
+		hints = append(hints, thresholds)
+	}
+	if g.Witness != nil {
+		hints = append(hints, witnessText(g.Witness))
+	}
+	if g.SourceWitness != nil {
+		hints = append(hints, sourceWitnessText(g.SourceWitness))
+	}
+	// Comparisons without a constant have their hint only in the detail.
+	for line := range strings.FieldsFuncSeq(g.Detail, func(r rune) bool { return r == '\n' || r == ';' }) {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "distinguishing ") {
+			hints = append(hints, SanitizeInline(line))
+		}
+	}
+	return hints
 }
 
 func inferTestPackageName(dir string) string {

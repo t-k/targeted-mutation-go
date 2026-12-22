@@ -327,11 +327,11 @@ func formatExplainFinding(b *strings.Builder, f campaign.Finding) {
 	if f.Expression != "" {
 		fmt.Fprintf(b, "  expression: %s\n", SanitizeInline(f.Expression))
 	}
-	if f.Mutation != "" {
+	if mutation := f.MutationText(); mutation != "" {
 		if f.Evidence != "" {
-			fmt.Fprintf(b, "  mutation: %s [%s]\n", SanitizeInline(f.Mutation), SanitizeInline(f.Evidence))
+			fmt.Fprintf(b, "  mutation: %s [%s]\n", SanitizeInline(mutation), SanitizeInline(f.Evidence))
 		} else {
-			fmt.Fprintf(b, "  mutation: %s\n", SanitizeInline(f.Mutation))
+			fmt.Fprintf(b, "  mutation: %s\n", SanitizeInline(mutation))
 		}
 	}
 	if len(f.Interval) == 2 {

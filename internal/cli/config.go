@@ -19,6 +19,7 @@ type fileConfig struct {
 	ExcludeRules           []string
 	ExcludeFiles           []string
 	TestRun                *string
+	SkipTest               *string
 	Comparison             *string
 	Tags                   *string
 	Jobs                   *int
@@ -199,6 +200,12 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		cfg.TestRun = &s
+	case "skip_test":
+		s, err := parseTOMLString(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.SkipTest = &s
 	case "comparison":
 		s, err := parseTOMLString(val)
 		if err != nil {
@@ -475,6 +482,9 @@ func (fc fileConfig) apply(cfg *campaign.Config, format, baselinePath *string, s
 	}
 	if fc.TestRun != nil && !setFlags["test"] {
 		cfg.TestRun = *fc.TestRun
+	}
+	if fc.SkipTest != nil && !setFlags["skip-test"] {
+		cfg.SkipTest = *fc.SkipTest
 	}
 	if fc.Comparison != nil && !setFlags["comparison"] {
 		cfg.Comparison = *fc.Comparison

@@ -96,6 +96,99 @@ mutants = {
         'mode.testdata = mode.testdata || name == "testdata"\n\tmode.full = mode.full || mode.testdata || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".")',
         "_ = name",
     ),
+    "parallel recheck covers inconclusive verdicts": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckPICT$",
+        "case inconclusiveInParallel(r.finding.Status) && !r.resumed:", "case false:",
+    ),
+    "parallel recheck confirms provisional kills of an interrupted run": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckPICT$",
+        "(!r.resumed || r.provisional)", "!r.resumed",
+    ),
+    "serial run does not reuse provisional kills": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestParallelRecheckPICT$",
+        "\tif s.cfg.Jobs > 1 {\n\t\tkeys = append(", "\tif true {\n\t\tkeys = append(",
+    ),
+    "unconfirmed kills stay provisional": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckSettlesOnlyCheckedKills$",
+        "if results[i].provisional && !unconfirmed[i] {", "if results[i].provisional {",
+    ),
+    "inconclusive collision checks are counted": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckSettlesOnlyCheckedKills$",
+        'if run.kind != "passed" && run.kind != "failed" {', "if false {",
+    ),
+    "collision check patterns are split": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestBatchTestNamesFitsOnACommandLine$",
+        "if i > start && size+added > maxBatchPatternBytes {", "if false {",
+    ),
+    "skipped module next to an evaluated one is incomplete": (
+        "internal/campaign/campaign.go", "./internal/cli", "^TestMixedWorkspaceReportsTheUnevaluatedModule$",
+        "\ts.applyKillGraceStats(report)\n\ts.recordUnsupportedGoVersion(report)\n", "\ts.applyKillGraceStats(report)\n",
+    ),
+    "unchanged sites of a skipped module are out of scope": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestMixedWorkspaceSince$",
+        "if unchangedCount || s.productionScope.Contains(path, span.Start, span.End) {",
+        "if unchangedCount || s.productionScope.Contains(path, span.Start, span.End) || true {",
+    ),
+    "parallel kill is saved as provisional": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestParallelRecheckPICT$",
+        'if s.cfg.Jobs > 1 && result.finding.Status == "killed" {', "if false {",
+    ),
+    "tests that pass alone are colliders": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckLearnsFromUnchangedVerdicts$",
+        "\t\t\ts.collisions.suspect(names)\n", "",
+    ),
+    "kills beyond the budget are checked for collisions": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckFindsCollidersBeyondBudget$",
+        "\t\t\tskipped = append(skipped, &results[i])\n", "",
+    ),
+    "unconfirmed timeout kills are not saved": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestTimeoutCachePICT$",
+        "if isTimeoutKill(result.finding) && !timedOutKilled {", "if false {",
+    ),
+    "confirmed timeout kills are saved": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestTimeoutCachePICT$",
+        "if isTimeoutKill(result.finding) && !timedOutKilled {", "if isTimeoutKill(result.finding) {",
+    ),
+    "executable bit is part of the fingerprint": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestBatch2CheckpointNamesChangedFiles$",
+        "info.Mode().Perm()&0o111 != 0", "false",
+    ),
+    "audit sample alternates files": (
+        "internal/campaign/audit.go", "./internal/campaign", "^TestBatch2AuditSample",
+        "cmp.Or(a.fileRound-b.fileRound, byHash(a, b))", "cmp.Or(a.index-b.index, byHash(a, b))",
+    ),
+    "subprocess confirmation counts as a source run": (
+        "internal/campaign/subprocess_verify.go", "./internal/campaign", "^TestBatch2SubprocessConfirmationsAreSourceRuns$",
+        "\tres.runs += checked.runs\n", "\tres.replays += checked.runs\n",
+    ),
+    "init panic needs a frame of the target module": (
+        "internal/campaign/process.go", "./internal/campaign", "^TestBatch1InitPanicAttribution$",
+        "!slices.ContainsFunc(res.initPanics, s.inTargetModule)", "len(res.initPanics) == 0",
+    ),
+    "old go version without evaluation is incomplete": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestDogfoodV094OldGoVersionNoticeAndListRequireReached$",
+        "report.Incomplete += unsupported.Sites", "report.Incomplete += 0",
+    ),
+    "suggestion search keeps the tests of a failed batch": (
+        "internal/campaign/suggestion_search.go", "./internal/campaign", "^TestBatch3AssertionSearchMissesNothing$",
+        "if seen == siteClean {", "if seen != siteInfected {",
+    ),
+    "skipped tests stay out of test binaries": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestSkipTestPICT$",
+        'args = append(args, "-test.skip="+s.cfg.SkipTest)', "_ = args",
+    ),
+    "skipped tests stay out of go test": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestSkipTestPICT$",
+        'flags = append(flags, "-skip="+s.cfg.SkipTest)', "_ = flags",
+    ),
+    "skip expression does not hide generated witness tests": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestBatch3SkipTestKeepsWitnesses$",
+        '\tunfiltered.cfg.SkipTest = ""\n', "",
+    ),
+    "formatted program names may be executed": (
+        "internal/campaign/coverage.go", "./internal/campaign", "^TestBatch3ProgramNameReadsAreNotSubprocessTests$",
+        "if isTestingValue(receiver, testingNames) {", "if true {",
+    ),
 }
 
 

@@ -535,9 +535,13 @@ func diffMetadata(prev, curr map[string]string) string {
 		if pv == cv {
 			continue
 		}
-		if strings.HasSuffix(k, "_hash") {
+		switch {
+		case k == FileDigestsKey: // files_hash reports the names.
+		case k == "files_hash":
+			diffs = append(diffs, "files changed"+describeChangedFiles(prev[FileDigestsKey], curr[FileDigestsKey]))
+		case strings.HasSuffix(k, "_hash"):
 			diffs = append(diffs, strings.TrimSuffix(k, "_hash")+" changed")
-		} else {
+		default:
 			diffs = append(diffs, fmt.Sprintf("%s: %s -> %s", k, pv, cv))
 		}
 	}

@@ -210,9 +210,10 @@ func TestCheckpointFinalReportPICT(t *testing.T) {
 	}
 }
 
-// Without --since, verdicts that cannot be resumed used to be missing from
-// --report-only. They must be saved for reports and still never be reused.
-func TestCheckpointReportKeepsVerdictsThatAreNotResumable(t *testing.T) {
+// Without --since, timeout kills and untested findings used to be missing from
+// --report-only. Timeout kills are confirmed serially, so a second run also
+// reuses them.
+func TestCheckpointReportKeepsTimeoutKillsAndUntestedFindings(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module example.org/notresumable\n\ngo 1.26.0\n")
@@ -234,8 +235,8 @@ func TestCheckpointReportKeepsVerdictsThatAreNotResumable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if evaluated := first.Killed + first.Survived + first.Rejected; second.TimedOut != first.TimedOut || second.Resumed != evaluated-first.TimedOut {
-		t.Errorf("resumed %d of %d verdicts with %d timeouts; timeouts must run again", second.Resumed, evaluated, second.TimedOut)
+	if evaluated := first.Killed + first.Survived + first.Rejected; second.TimedOut != first.TimedOut || second.Resumed != evaluated || second.Replays != 0 {
+		t.Errorf("resumed %d of %d verdicts with %d timeouts and %d replays", second.Resumed, evaluated, second.TimedOut, second.Replays)
 	}
 	expectSameReport(t, "resumed run", second, readSavedReport(t, cfg))
 }

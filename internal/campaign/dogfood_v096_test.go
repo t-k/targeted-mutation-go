@@ -679,7 +679,7 @@ func TestDogfoodV096ProgressBreakdownFormatting(t *testing.T) {
 func TestDogfoodV096Round1ReviewRegressions(t *testing.T) {
 	skipSlowInShort(t)
 	// 1. Deferred threshold assertion-gap survivor must be counted once in weakened_checks.evaluated (not double-counted).
-	t.Run("deferred_threshold_survivor_not_double_counted", func(t *testing.T) {
+	t.Run("observed_threshold_survivor_not_double_counted", func(t *testing.T) {
 		dir := t.TempDir()
 		initRepoV096(t, dir, map[string]string{
 			"go.mod": "module example.org/defdedup\n\ngo 1.26.0\n",
@@ -701,7 +701,7 @@ func TestFree(t *testing.T) {
 `,
 		})
 		// Weaken assertion on 49 by calling Free(49) without asserting its return value!
-		// PlanSite skips threshold a >= 49 because 49 was observed; previousCandidates replays it via deferred.
+		// 49 was observed, so the plan replays threshold a >= 49 and finds an assertion gap to compare with the old tests.
 		fixture(t, dir, "rules_test.go", `package defdedup
 
 import "testing"
@@ -727,7 +727,7 @@ func TestFree(t *testing.T) {
 		}
 		// Site `a >= 50` has exactly 3 comparison candidates: `a > 50` (boundary), `a >= 49` (threshold), `a < 50` (negation).
 		if rep.WeakenedChecks == nil || rep.WeakenedChecks.Evaluated != 3 || rep.WeakenedChecks.Weakened != 1 {
-			t.Fatalf("expected Evaluated=3 and Weakened=1 without double-counting deferred candidate, got %+v", rep.WeakenedChecks)
+			t.Fatalf("expected Evaluated=3 and Weakened=1 without double-counting the observed threshold, got %+v", rep.WeakenedChecks)
 		}
 	})
 

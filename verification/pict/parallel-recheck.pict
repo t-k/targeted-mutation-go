@@ -1,0 +1,10 @@
+Parallel: killed, unstable, build-error
+Serial: killed, survived, unstable
+Collider: unknown, known
+Origin: fresh, resumed
+Journal: no, yes
+Results: one, many
+ResumeJobs: none, 1, 4
+
+IF [Origin] = "resumed" THEN [Parallel] = "killed" AND [Journal] = "yes";
+IF [Origin] = "resumed" THEN [ResumeJobs] <> "none" ELSE [ResumeJobs] = "none";

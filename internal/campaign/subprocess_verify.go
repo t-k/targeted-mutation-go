@@ -36,8 +36,8 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 	default:
 		return res
 	}
-	data, ok := s.siteSources[job.site.File]
-	if job.candidate.Kind == "margin" || !ok {
+	srcJob, ok := s.probeSourceJob(job, res.finding)
+	if !ok {
 		res.finding.Detail = appendDetail(res.finding.Detail, subprocessSurvivorNote+" (not source-verified)")
 		return res
 	}
@@ -45,10 +45,8 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		res.finding.Detail = appendDetail(res.finding.Detail, subprocessSurvivorNote+" (not source-verified: GOFLAGS cannot carry the overlay path)")
 		return res
 	}
-	site := job.site
-	edit := target.Edit{File: site.File, Start: site.Start, End: site.End, Before: site.Expression, After: "(" + res.finding.Mutation + ")"}
-	checked := s.runSource(ctx, sourceJob{source: data, edit: &edit, finding: res.finding, pkgPath: s.sitePkgs[site.ID]}, baseline)
-	res.replays += checked.runs
+	checked := s.runSource(ctx, srcJob, baseline)
+	res.runs += checked.runs
 	if checked.err != nil {
 		res.err = checked.err
 		return res
@@ -60,6 +58,7 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		res.finding.Witness = nil
 		res.finding.Detail = appendDetail(checked.finding.Detail, "killed by source edit; "+subprocessSurvivorNote)
 		res.signalKilled = checked.signalKilled
+		res.failedPkg = checked.failedPkg
 	case "source-survivor", "assertion-gap":
 		note := subprocessSurvivorNote + "; confirmed by source edit"
 		if res.finding.Status == "input-gap" {
@@ -78,7 +77,8 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		// unresolved run stays incomplete and is not cached as a gap.
 		res.finding.Status, res.finding.Evidence = checked.finding.Status, "source-replay"
 		res.finding.Detail = appendDetail(checked.finding.Detail, subprocessSurvivorNote+"; source verification did not confirm the probe verdict")
-		res.finding.Witness = nil
+		res.finding.Witness, res.finding.Tests = nil, checked.finding.Tests
+		res.failedPkg = checked.failedPkg
 		res.deadlineExceeded = checked.deadlineExceeded
 		res.signalKilled = checked.signalKilled
 		// The timeout now comes from a binary whose only difference from
@@ -87,6 +87,24 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		res.activatedChanged = checked.finding.Status == "timeout" && checked.deadlineExceeded
 	}
 	return res
+}
+
+// confirmsWithSource reports whether a survivor of job is checked with a source
+// run, which the time estimate has to include.
+func (s *session) confirmsWithSource(job probeJob) bool {
+	return job.candidate.Kind != "margin" && s.siteSubprocessTested(job.site)
+}
+
+// probeSourceJob returns the source edit equivalent to a comparison probe.
+// Margins have no single-edit form.
+func (s *session) probeSourceJob(job probeJob, f Finding) (sourceJob, bool) {
+	site := job.site
+	data, ok := s.siteSources[site.File]
+	if job.candidate.Kind == "margin" || !ok {
+		return sourceJob{}, false
+	}
+	edit := target.Edit{File: site.File, Start: site.Start, End: site.End, Before: site.Expression, After: "(" + f.Mutation + ")"}
+	return sourceJob{source: data, edit: &edit, finding: f, pkgPath: s.sitePkgs[site.ID]}, true
 }
 
 func appendDetail(detail, note string) string {

@@ -1,5 +1,7 @@
 package campaign
 
+import "strings"
+
 type SurvivorBreakdown struct {
 	Reported   int `json:"reported"`
 	Suppressed int `json:"suppressed"`
@@ -39,6 +41,7 @@ type BaselinePackageStatus struct {
 	FailedTests        []string `json:"failed_tests,omitempty"`
 	TimedOutTests      []string `json:"timed_out_tests,omitempty"`
 	PanicLines         []string `json:"panic_lines,omitempty"`
+	FailureLines       []string `json:"failure_lines,omitempty"`
 	OnlyInBaseline     []string `json:"only_in_baseline,omitempty"`
 	OnlyInInstrumented []string `json:"only_in_instrumented,omitempty"`
 }
@@ -48,6 +51,25 @@ type BaselineFailure struct {
 	Kind     string                  `json:"kind"`
 	Message  string                  `json:"message"`
 	Packages []BaselinePackageStatus `json:"packages,omitempty"`
+}
+
+// EvaluationUnsupportedGo marks a run that evaluated nothing because every
+// comparison site is in a module whose go directive rules out probes. When other
+// modules were evaluated, only Report.UnsupportedGo tells.
+const EvaluationUnsupportedGo = "unsupported-go-version"
+
+// UnsupportedGoVersion lists the packages probes skipped because of their go
+// directive, and how many comparison sites were therefore not evaluated.
+type UnsupportedGoVersion struct {
+	Message  string                 `json:"message"`
+	Sites    int                    `json:"sites"`
+	Packages []UnsupportedGoPackage `json:"packages,omitempty"`
+}
+
+type UnsupportedGoPackage struct {
+	Package   string `json:"package"`
+	GoVersion string `json:"go_version"`
+	Sites     int    `json:"sites"`
 }
 
 type Capabilities struct {
@@ -63,7 +85,9 @@ type Report struct {
 	Capabilities      *Capabilities          `json:"capabilities,omitempty"`
 	Evaluation        string                 `json:"evaluation,omitempty"`
 	BaselineFailure   *BaselineFailure       `json:"baseline_failure,omitempty"`
+	UnsupportedGo     *UnsupportedGoVersion  `json:"unsupported_go_version,omitempty"`
 	Shard             *ShardInfo             `json:"shard,omitempty"`
+	Timings           *PhaseTimings          `json:"timings,omitempty"`
 	MutantsRun        int                    `json:"mutants_run"`
 	Survived          int                    `json:"survived"`
 	WeakenedTests     int                    `json:"weakened_tests,omitempty"`
@@ -73,6 +97,7 @@ type Report struct {
 	Suppressed        int                    `json:"suppressed,omitempty"`
 	Resumed           int                    `json:"resumed,omitempty"`
 	Audited           int                    `json:"audited,omitempty"`
+	AuditedIDs        []string               `json:"audited_ids,omitempty"`
 	PreviousRuns      int                    `json:"previous_test_runs,omitempty"`
 	Sites             int                    `json:"sites"`
 	Builds            int                    `json:"instrumented_builds"`
@@ -142,18 +167,20 @@ func isGapStatus(status string) bool {
 }
 
 type Finding struct {
-	ID               string            `json:"id,omitempty"`
-	LegacyID         string            `json:"-"`
-	IdentityFile     string            `json:"-"`
-	Status           string            `json:"status"`
-	Evidence         string            `json:"evidence,omitempty"`
-	File             string            `json:"file"`
-	Line             int               `json:"line"`
-	Column           int               `json:"column"`
-	StartLine        int               `json:"-"`
-	EndLine          int               `json:"end_line,omitempty"`
-	Expression       string            `json:"expression,omitempty"`
-	Mutation         string            `json:"mutation,omitempty"`
+	ID           string `json:"id,omitempty"`
+	LegacyID     string `json:"-"`
+	IdentityFile string `json:"-"`
+	Status       string `json:"status"`
+	Evidence     string `json:"evidence,omitempty"`
+	File         string `json:"file"`
+	Line         int    `json:"line"`
+	Column       int    `json:"column"`
+	StartLine    int    `json:"-"`
+	EndLine      int    `json:"end_line,omitempty"`
+	Expression   string `json:"expression,omitempty"`
+	// Mutation is the replacement text. It is empty for rules that delete code,
+	// so JSON always has the key; MutationText describes those cases.
+	Mutation         string            `json:"mutation"`
 	Rule             string            `json:"rule,omitempty"`
 	RuleCategory     string            `json:"rule_category,omitempty"`
 	PkgQualifier     string            `json:"pkg_qualifier,omitempty"`
@@ -173,6 +200,23 @@ type LikelyEquivalent struct {
 	Reason         string `json:"reason"`
 	Counterexample string `json:"counterexample,omitempty"`
 	IgnoreHint     string `json:"ignore_hint"`
+}
+
+// MutationText returns the replacement text, or what the rule did when it only
+// deletes code. It is empty for findings that describe no mutation.
+func (f Finding) MutationText() string {
+	switch strings.TrimSpace(f.Mutation) {
+	case "", ";": // A deleted labelled statement leaves the semicolon.
+		switch f.Rule {
+		case "statement-remove":
+			return "(delete statement)"
+		case "empty-block":
+			return "(empty block)"
+		case "empty-case":
+			return "(empty case)"
+		}
+	}
+	return f.Mutation
 }
 
 func (f Finding) spanLines() (int, int) {

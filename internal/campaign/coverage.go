@@ -247,7 +247,7 @@ func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, 
 }
 
 // detectSubprocessTestedPackages identifies target packages whose tests spawn
-// subprocesses (such as re-executing os.Args[0], running `go build`/`go run`,
+// subprocesses (such as using os.Args[0] for anything but its text, running `go build`/`go run`,
 // calling os.StartProcess/syscall.ForkExec, or testing a `main` package via
 // os/exec). Go's -coverprofile on the parent test binary does not capture
 // coverage from child processes, so coverage-only source pruning must be
@@ -336,7 +336,7 @@ func filterSubprocessTestFiles(paths []string, isMainPkg bool) []string {
 	parsed := make([]parsedFile, 0, len(paths))
 	pkgHasExecImport := false
 	for _, fullPath := range paths {
-		file, err := parser.ParseFile(fset, fullPath, nil, parser.SkipObjectResolution)
+		file, err := parser.ParseFile(fset, fullPath, nil, 0) // isTestingValue needs resolved identifiers
 		if err != nil {
 			continue
 		}
@@ -414,6 +414,7 @@ func fileHasSubprocessTest(file *ast.File, isMainPkg, pkgHasExecImport bool) boo
 	if isMainPkg && hasExecImport {
 		return true
 	}
+	textOnly := textOnlyOperands(file)
 	found := false
 	ast.Inspect(file, func(n ast.Node) bool {
 		if found || n == nil {
@@ -422,8 +423,8 @@ func fileHasSubprocessTest(file *ast.File, isMainPkg, pkgHasExecImport bool) boo
 		switch node := n.(type) {
 		case *ast.IndexExpr:
 			// Match os.Args[0] when os/exec is imported anywhere in the test package
-			// (catching split-file helpers while avoiding false positives from program-name reads).
-			if pkgHasExecImport {
+			// (catching split-file helpers), unless it is only read as text.
+			if pkgHasExecImport && !textOnly[node] {
 				if sel, ok := node.X.(*ast.SelectorExpr); ok {
 					if id, ok := sel.X.(*ast.Ident); ok && osNames[id.Name] && sel.Sel.Name == "Args" {
 						if lit, ok := node.Index.(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {
@@ -467,4 +468,105 @@ func fileHasSubprocessTest(file *ast.File, isMainPkg, pkgHasExecImport bool) boo
 		return true
 	})
 	return found
+}
+
+// textOnlyOperands returns the expressions of file that are used only for their
+// text, so a program path among them is not executed: comparisons, assignment
+// targets, messages of a test, and flag set names. Any other use, such as a
+// variable, a struct field or an argument of an unknown function, may lead to
+// exec.Command and is left out.
+func textOnlyOperands(file *ast.File) map[ast.Expr]bool {
+	flagNames := make(map[string]bool)
+	testingNames := make(map[string]bool)
+	for _, imp := range file.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		name := filepath.Base(path)
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		switch {
+		case path == "flag" || filepath.Base(path) == "pflag":
+			flagNames[name] = true
+		case path == "testing":
+			testingNames[name] = true
+		}
+	}
+	found := make(map[ast.Expr]bool)
+	add := func(exprs ...ast.Expr) {
+		for _, expr := range exprs {
+			found[ast.Unparen(expr)] = true
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.BinaryExpr:
+			if node.Op == token.EQL || node.Op == token.NEQ {
+				add(node.X, node.Y)
+			}
+		case *ast.AssignStmt:
+			if node.Tok == token.ASSIGN {
+				add(node.Lhs...)
+			}
+		case *ast.CallExpr:
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			receiver, ok := sel.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			switch sel.Sel.Name {
+			case "Log", "Logf", "Error", "Errorf", "Fatal", "Fatalf", "Skip", "Skipf":
+				// Other receivers may run or return their text, as fmt.Errorf does.
+				if isTestingValue(receiver, testingNames) {
+					add(node.Args...)
+				}
+			case "NewFlagSet":
+				if flagNames[receiver.Name] && len(node.Args) != 0 {
+					add(node.Args[0])
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// isTestingValue reports whether id is a parameter or variable declared in its
+// file as *testing.T, *testing.B, *testing.F or testing.TB. testingNames are the
+// names the file imports package testing under.
+func isTestingValue(id *ast.Ident, testingNames map[string]bool) bool {
+	if id.Obj == nil {
+		return false
+	}
+	var declared ast.Expr
+	switch decl := id.Obj.Decl.(type) {
+	case *ast.Field:
+		declared = decl.Type
+	case *ast.ValueSpec:
+		declared = decl.Type
+	}
+	star, pointer := declared.(*ast.StarExpr)
+	if pointer {
+		declared = star.X
+	}
+	sel, ok := declared.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok || pkg.Obj != nil || !testingNames[pkg.Name] {
+		return false
+	}
+	switch sel.Sel.Name {
+	case "T", "B", "F":
+		return pointer
+	case "TB":
+		return !pointer
+	}
+	return false
 }

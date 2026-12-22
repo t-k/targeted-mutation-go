@@ -1,0 +1,5 @@
+Select: all, top-level, subtest
+Skip: top-level, subtest
+Mode: probe, source-only
+Previous: none, changed-tests
+Jobs: 1, 2

@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.12.0] - 2026-12-23
+
+These fixes can change exit codes: gaps that were missed before now exit with `2`, and the default mode exits with `3` instead of `0` when it skips comparison sites of modules that declare a Go version below 1.18, also if other modules of the workspace were evaluated.
+
+### Added
+
+- `--skip-test <REGEX>` (`.tmt.toml`: `skip_test`) leaves tests out of every run, like `go test -skip`. It can be combined with `--test`.
+- JSON and JSONL reports have `timings`, the wall-clock seconds of each phase.
+- `--verify-witnesses` says why a gap has no synthesized test, for example because methods and generic functions are not supported.
+- `--emit-todos` stubs contain the known distinguishing input and threshold interval.
+- A warning when an `--exclude-file` pattern matches no file of the selected packages.
+
+### Changed
+
+- `--suggest-assertions` runs halves of a large test suite together instead of trying the first 32 tests by name, so it finds a single matching test among thousands. Suites small enough to try every test behave as before.
+- Tests that only compare `os.Args[0]`, print it with `testing.T`, `B`, `F` or `TB`, or name a flag set with it, no longer count as tests that spawn subprocesses.
+- The default mode no longer reports a module that declares a Go version below 1.18 as clean. Probes cannot evaluate it, so every format says that its comparison sites were not evaluated and points to `--full` and `--source-only`, JSON has `unsupported_go_version`, the sites count as `incomplete`, and the exit code is `3`. In a workspace that also has newer modules, their verdicts are reported as usual; `"evaluation": "unsupported-go-version"` means that nothing was evaluated. With `--since`, unchanged code of such a module counts only if its tests changed. A baseline cannot be saved from such a run; exclude the module or pass `--full`. `--full`, `--source-only` and `--list` are unchanged.
+- With `--jobs` above 1, verdicts that a collision between parallel test processes can explain are rechecked serially. If a verdict changes, a warning on `stderr` names the tests and suggests `--jobs 1`. Kills that could not be confirmed are not saved as final in `--checkpoint`: a later run confirms them, and `--jobs 1` evaluates them again.
+- `--checkpoint` reuses `killed by timeout` verdicts that a run without other workers confirmed, so a resumed campaign does not wait for the same timeouts again. Unconfirmed timeouts and external signal kills are still evaluated again.
+- Checkpoint fingerprints (v6) ignore file permissions except the executable bit, and a mismatch names up to five changed files. Existing checkpoints require `--checkpoint-reset-on-mismatch` or a fresh path.
+- `--audit N` samples reproducibly across files and rules instead of taking the first candidates, and JSON lists the checked IDs in `audited_ids`.
+- JSON findings always have the `mutation` key. It is empty for rules that delete code; finding IDs and baselines are unchanged.
+
+### Fixed
+
+- Text, Markdown, SARIF, `explain` and `--emit-todos` describe mutations that delete code as `(delete statement)`, `(empty block)` or `(empty case)` instead of leaving them out.
+- `--report-only` shows the number of sites of the saved run instead of 0.
+- A failed baseline now has its failure messages in JSON (`failure_lines`), and a panic summary shows locations in the user's code instead of `testing.go`.
+- Source runs that confirm a survivor in packages with subprocess tests count in `source_runs` instead of `mutation_replays`, and the time estimate includes the ones that are certain.
+- The warning about an interrupted run also shows the number of incomplete candidates, such as timeouts that were not rechecked yet.
+- Fixed false `killed` and `unstable` verdicts when tests share a fixed port, file or directory and run in several workers at once.
+- `unstable` findings now list the tests that failed.
+- Fixed missing `ASSERTION GAP` reports for adjacent `threshold` and `margin` candidates when a test passes a distinguishing value but does not check the result. `--list` already counted these candidates.
+- A mutant that panics in a package initializer of the target module is now `killed` instead of `error`, so `baseline` can be saved. A `TestMain` that exits or panics before any test starts is still an `error`.
+- A package that a running test leaves half-written below the module no longer turns a source mutation into a `build-error`.
+
 ## [0.11.0] - 2026-12-22
 
 ### Added
@@ -116,6 +152,7 @@
 
 - Initial release of targeted mutation testing for Go.
 
+[0.12.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.12.0
 [0.11.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.11.0
 [0.10.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.10.0
 [0.9.9]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.9

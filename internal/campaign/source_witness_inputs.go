@@ -20,57 +20,87 @@ const (
 )
 
 func sourceWitnessCalls(job sourceJob) []string {
-	if job.edit == nil || len(job.source) > 256*1024 || job.edit.Start < 0 ||
-		job.edit.End < job.edit.Start || job.edit.End > len(job.source) ||
-		string(job.source[job.edit.Start:job.edit.End]) != job.edit.Before {
-		return nil
+	calls, _ := planSourceWitness(job)
+	return calls
+}
+
+// planSourceWitness returns the calls to try for a source edit, or why there
+// are none.
+func planSourceWitness(job sourceJob) (calls []string, blocker string) {
+	if job.edit == nil {
+		return nil, "the mutation is not a single source edit"
 	}
+	if len(job.source) > 256*1024 {
+		return nil, "the source file is larger than 256 KiB"
+	}
+	if job.edit.Start < 0 || job.edit.End < job.edit.Start || job.edit.End > len(job.source) ||
+		string(job.source[job.edit.Start:job.edit.End]) != job.edit.Before {
+		return nil, "the edit does not match the source file"
+	}
+	const blockedImport = "the file imports a package that can have side effects, such as os or net"
 	fset := token.NewFileSet()
 	tree, err := parser.ParseFile(fset, job.edit.File, job.source, 0)
-	if err != nil || slices.ContainsFunc(tree.Imports, blockedSourceWitnessImport) {
-		return nil
+	if err != nil {
+		return nil, "the source file does not parse"
+	}
+	if slices.ContainsFunc(tree.Imports, blockedSourceWitnessImport) {
+		return nil, blockedImport
 	}
 	mutatedSource := slices.Concat(job.source[:job.edit.Start], []byte(job.edit.After), job.source[job.edit.End:])
 	mutatedTree, err := parser.ParseFile(token.NewFileSet(), job.edit.File, mutatedSource, 0)
-	if err != nil || slices.ContainsFunc(mutatedTree.Imports, blockedSourceWitnessImport) {
-		return nil
+	if err != nil {
+		return nil, "the mutated file does not parse"
+	}
+	if slices.ContainsFunc(mutatedTree.Imports, blockedSourceWitnessImport) {
+		return nil, blockedImport
 	}
 	file := fset.File(tree.Pos())
 	for _, decl := range tree.Decls {
 		funcDecl, ok := decl.(*ast.FuncDecl)
-		if !ok || funcDecl.Body == nil || funcDecl.Recv != nil || funcDecl.Type.TypeParams != nil ||
-			funcDecl.Type.Results.NumFields() != 1 || funcDecl.Type.Params.NumFields() > 3 ||
+		if !ok || funcDecl.Body == nil ||
 			job.edit.Start <= file.Offset(funcDecl.Body.Pos()) || job.edit.End >= file.Offset(funcDecl.Body.End()) {
 			continue
 		}
-		if !witnessScalar(funcDecl.Type.Results.List[0].Type) {
-			return nil
+		switch {
+		case funcDecl.Recv != nil:
+			return nil, "methods are not supported"
+		case funcDecl.Type.TypeParams != nil:
+			return nil, "generic functions are not supported"
+		case funcDecl.Type.Results.NumFields() != 1:
+			return nil, "the function does not return exactly one value"
+		case funcDecl.Type.Params.NumFields() > 3:
+			return nil, "the function has more than 3 parameters"
+		case !witnessScalar(funcDecl.Type.Results.List[0].Type):
+			return nil, "the result is not a basic scalar"
 		}
 		// The synthesized calls run both the original and the mutated function
 		// for real, so both versions must be free of side effects, including
 		// through every function they call.
 		mutatedDecl := topLevelFunc(mutatedTree, funcDecl.Name.Name)
 		if mutatedDecl == nil {
-			return nil
+			return nil, "the edit removes the function"
 		}
 		others := witnessPackageFiles(job.edit.File, tree.Name.Name)
 		if !newWitnessPurity(tree, others).pure(funcDecl, tree) || !newWitnessPurity(mutatedTree, others).pure(mutatedDecl, mutatedTree) {
-			return nil
+			return nil, "the function is not known to be free of side effects"
 		}
 		var values [][]string
 		for _, field := range funcDecl.Type.Params.List {
 			name, ok := field.Type.(*ast.Ident)
 			if !ok || !witnessScalar(name) {
-				return nil
+				return nil, "a parameter is not a basic scalar"
 			}
 			examples := witnessInputValues(name.Name, funcDecl.Body)
 			for range max(1, len(field.Names)) {
 				values = append(values, examples)
 			}
 		}
-		return sampleWitnessCalls(funcDecl.Name.Name, values)
+		if calls := sampleWitnessCalls(funcDecl.Name.Name, values); len(calls) != 0 {
+			return calls, ""
+		}
+		return nil, "no input could be generated"
 	}
-	return nil
+	return nil, "the edit is not inside a function body"
 }
 
 func blockedSourceWitnessImport(spec *ast.ImportSpec) bool {

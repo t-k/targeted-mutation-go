@@ -25,6 +25,19 @@ type sourceResult struct {
 	replays, skipped int
 	resumed          bool
 	timedOutKilled   bool
+	// serial marks a verdict that a rerun without other workers settled.
+	serial bool
+	// provisional marks a kill whose checkpoint record still has to be
+	// settled because it was seen while other workers were running.
+	provisional bool
+}
+
+// probeResult counts the runs of a probe replay as replays, which leaves runs
+// for source edits.
+func probeResult(replayed jobResult) sourceResult {
+	result := sourceResult{jobResult: replayed, replays: replayed.runs}
+	result.runs = 0
+	return result
 }
 
 func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reached []*consumer, baseline commandResult) sourceResult {
@@ -37,7 +50,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		}
 		res := sourceResult{jobResult: s.runSource(ctx, job, baseline)}
 		if res.finding.Status == "timeout" && res.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			res.finding.Status, res.finding.Detail = "killed", "killed by timeout"
+			res.finding.Status, res.finding.Detail = "killed", timeoutKillDetail
 			res.timedOutKilled = true
 		}
 		return res
@@ -105,7 +118,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		result.jobResult = s.runSource(ctx, job, baseline)
 		result.replays = replays
 		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
+			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
 			result.timedOutKilled = true
 		}
 		return result
@@ -117,7 +130,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 			return result
 		}
 		if replayed.activatedChanged && replayed.deadlineExceeded && s.cfg.Jobs == 1 {
-			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
+			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
 			result.timedOutKilled = true
 			return result
 		}
@@ -126,14 +139,14 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		}
 		result.jobResult = s.runSource(ctx, job, baseline)
 		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 {
-			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
+			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
 			result.timedOutKilled = true
 		}
 	default:
 		// An unconfirmed probe verdict must be resolved using the actual edit.
 		result.jobResult = s.runSource(ctx, job, baseline)
 		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			result.finding.Status, result.finding.Detail = "killed", "killed by timeout"
+			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
 			result.timedOutKilled = true
 		}
 	}
@@ -335,6 +348,14 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 	}
 	f := &result.finding
 	f.Evidence = "source-replay"
+	if transientBuildFailure(baseline, run) {
+		if len(run.failed) != 0 {
+			run.kind = "failed"
+		} else {
+			f.Status, f.Detail = "unstable", transientBuildDetail(baseline, run)
+			return result
+		}
+	}
 	switch {
 	case run.kind == "passed":
 		if !baselineSubsetMatches(baseline, run, selectedTests) {
@@ -346,6 +367,7 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 		}
 	case run.kind == "failed":
 		result.signalKilled = run.signalKilled
+		result.failedPkg = singleFailedPackage(run)
 		f.Status, f.Tests = "killed", run.failed
 		if run.crashed {
 			if run.crashReason != "" {
@@ -367,6 +389,52 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 		}
 	}
 	return result
+}
+
+// transientBuildFailure reports whether the only packages that failed to build
+// are ones the baseline never saw. A test that writes and removes Go files below
+// the module makes such a package visible to the ./... pattern of another
+// worker; its compiler errors say nothing about the mutant.
+func transientBuildFailure(baseline, run commandResult) bool {
+	return run.kind == "build-error" && len(transientPackages(baseline, run)) != 0
+}
+
+// transientPackages returns nil when any package of the baseline failed without
+// running a test, because that build failure can come from the mutant.
+func transientPackages(baseline, run commandResult) []string {
+	if len(baseline.packages) == 0 {
+		return nil
+	}
+	var transient []string
+	for pkg, state := range run.packages {
+		if state != "fail" || len(run.inventory[pkg]) != 0 {
+			continue
+		}
+		if _, known := baseline.packages[pkg]; known {
+			return nil
+		}
+		transient = append(transient, pkg)
+	}
+	slices.Sort(transient)
+	return transient
+}
+
+func transientBuildDetail(baseline, run commandResult) string {
+	detail := "a package that was not in the baseline failed to build: " + summarizeList(transientPackages(baseline, run), 3)
+	if len(run.diagnostics) != 0 {
+		detail += ": " + run.diagnostics[0].message
+	}
+	return detail
+}
+
+func singleFailedPackage(run commandResult) string {
+	if len(run.pkgFailedTests) != 1 {
+		return ""
+	}
+	for pkg := range run.pkgFailedTests {
+		return pkg
+	}
+	return ""
 }
 
 func (s *session) relevantTestPackages(pkgPath string, baseline commandResult) []string {

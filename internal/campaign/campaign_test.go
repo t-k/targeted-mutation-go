@@ -128,7 +128,8 @@ func TestReady(t *testing.T) {
 }
 `)
 	report, err := Run(context.Background(), Config{Dir: dir, VerifySurvivors: true})
-	if err != nil || report.Killed != 1 || report.Incomplete != 0 {
+	// The test checks Ready(1), which kills both the negation and n > 1.
+	if err != nil || report.Killed != 2 || report.Incomplete != 0 {
 		t.Fatalf("named bool/stdout was not preserved: %+v, %v", report, err)
 	}
 }

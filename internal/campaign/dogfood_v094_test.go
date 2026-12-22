@@ -583,8 +583,8 @@ func TestDogfoodV094OldGoVersionNoticeAndListRequireReached(t *testing.T) {
 	if err != nil {
 		t.Fatalf("old go run: %v", err)
 	}
-	if rep.Evaluation != "no-sites" {
-		t.Fatalf("expected no-sites, got %s", rep.Evaluation)
+	if rep.Evaluation != EvaluationUnsupportedGo || rep.Incomplete != 1 {
+		t.Fatalf("expected one site left unevaluated, got %s with %d incomplete", rep.Evaluation, rep.Incomplete)
 	}
 	if !strings.Contains(warn.String(), "go 1.12") || !strings.Contains(warn.String(), "--source-only") {
 		t.Fatalf("expected warning explaining go 1.12 probe skip and --source-only hint, got %q", warn.String())

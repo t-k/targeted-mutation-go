@@ -1,0 +1,512 @@
+package campaign
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/t-k/targeted-mutation-go/internal/target"
+)
+
+// Test processes of parallel workers share ports, files and every other host
+// resource. A test that relies on a fixed one can fail because of another
+// worker instead of the mutant, which turns a survivor into a false kill or an
+// unstable verdict. recheckParallelResults settles such verdicts without other
+// workers running.
+
+// minConfirmBudget and confirmBudgetShare bound the time one phase spends on
+// confirming kills when no collision has been seen: a tenth of the phase, but
+// at least one second.
+const (
+	minConfirmBudget   = time.Second
+	confirmBudgetShare = 10
+)
+
+// recheckJob describes how to evaluate one candidate again. confirm gets a
+// session whose test selection is narrowed to the tests that failed.
+type recheckJob struct {
+	finding Finding
+	site    *target.Site
+	reached []*consumer
+	rerun   func(*session) sourceResult
+	confirm func(*session) sourceResult
+}
+
+// collisionLog collects the tests that failed only while other workers ran.
+type collisionLog struct {
+	mu      sync.Mutex
+	changed int
+	tests   map[string]bool
+}
+
+func (c *collisionLog) add(tests []string) {
+	c.suspect(tests)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.changed++
+}
+
+// suspect records colliding tests before any verdict is known to have changed.
+func (c *collisionLog) suspect(tests []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tests == nil {
+		c.tests = make(map[string]bool)
+	}
+	for _, name := range topLevelTests(tests) {
+		c.tests[name] = true
+	}
+}
+
+// explains reports whether every failing test is known to collide, so the
+// failures are no evidence against the mutant.
+func (c *collisionLog) explains(tests []string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	names := topLevelTests(tests)
+	return len(names) != 0 && !slices.ContainsFunc(names, func(name string) bool { return !c.tests[name] })
+}
+
+// warn prints at most one line per campaign.
+func (c *collisionLog) warn(out io.Writer, jobs int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.changed == 0 || out == nil {
+		return
+	}
+	names := "no failing test was recorded"
+	if len(c.tests) != 0 {
+		names = "failed only in parallel: " + summarizeList(slices.Sorted(maps.Keys(c.tests)), 5)
+	}
+	fmt.Fprintf(out, "warning: %d verdict(s) from --jobs %d changed when rerun serially (%s); these tests probably share a fixed port, file, or directory with other workers, or are flaky. The serial verdicts are reported; pass --jobs 1 to avoid the collisions\n",
+		c.changed, jobs, names)
+}
+
+func topLevelTests(tests []string) []string {
+	var names []string
+	for _, test := range tests {
+		name, _, _ := strings.Cut(test, "/")
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func inconclusiveInParallel(status string) bool {
+	return status == "unstable" || status == "build-error"
+}
+
+// recheckParallelResults reruns, one at a time, the verdicts of a parallel
+// phase that a collision between workers can explain: every unstable or
+// build-error verdict, every kill made only by tests known to collide, and,
+// within a time budget, the failing tests of the other kills. Kills are sampled
+// so that each failing test is confirmed once before any of them is confirmed
+// again; the tests of kills the budget does not reach are checked together by
+// findCollidingTests. A kill that this check cannot vouch for stays provisional in
+// the checkpoint, so a later run evaluates or confirms it again. It stops silently
+// when ctx is done; the caller reports the partial campaign.
+func (s *session) recheckParallelResults(ctx context.Context, phase time.Duration, results []sourceResult, job func(int) recheckJob) error {
+	if s.cfg.Jobs <= 1 {
+		return nil
+	}
+	fresh := 0
+	var inconclusive, kills []int
+	for i := range results {
+		r := &results[i]
+		if r.err != nil {
+			return nil // the caller stops at this error
+		}
+		if r.finding.Status != "" && !r.resumed {
+			fresh++
+		}
+		switch {
+		case inconclusiveInParallel(r.finding.Status) && !r.resumed:
+			inconclusive = append(inconclusive, i)
+		case r.finding.Status == "killed" && !r.timedOutKilled && (!r.resumed || r.provisional):
+			kills = append(kills, i)
+		}
+	}
+	// One evaluated candidate had no other worker to collide with, unless an
+	// interrupted run left its kill behind.
+	if fresh < 2 {
+		inconclusive = nil
+		kills = slices.DeleteFunc(kills, func(i int) bool {
+			if results[i].resumed {
+				return false
+			}
+			results[i].serial = true
+			return true
+		})
+	}
+	progress := startProgress(s.cfg.Warn, "serial rechecks of parallel verdicts", len(inconclusive)+len(kills))
+	defer progress.stop()
+	for _, i := range inconclusive {
+		if err := s.rerunSerially(ctx, &results[i], job(i)); err != nil || ctx.Err() != nil {
+			return err
+		}
+		progress.record(results[i].finding.Status)
+	}
+	budget := max(minConfirmBudget, phase/confirmBudgetShare)
+	start := time.Now()
+	var skipped []*sourceResult
+	for position, kill := range killConfirmationOrder(results, kills) {
+		i := kill.index
+		// The first few tests are confirmed even if one confirmation takes
+		// longer than the budget, as with slow builds of source mutations.
+		if !s.collisions.explains(results[i].finding.Tests) && time.Since(start) >= budget && (kill.round != 0 || position >= s.cfg.Jobs) {
+			skipped = append(skipped, &results[i])
+			continue // a later kill may still be explained by a known collision
+		}
+		if err := s.confirmKill(ctx, &results[i], job(i)); err != nil || ctx.Err() != nil {
+			return err
+		}
+		progress.record(results[i].finding.Status)
+	}
+	unchecked, err := s.findCollidingTests(ctx, skipped)
+	if err != nil || ctx.Err() != nil {
+		return err
+	}
+	// Collisions found late also cast doubt on kills that were skipped or
+	// passed over earlier.
+	for again := true; again; {
+		again = false
+		for _, i := range kills {
+			r := &results[i]
+			if r.serial || r.finding.Status != "killed" || !s.collisions.explains(r.finding.Tests) {
+				continue
+			}
+			if err := s.rerunSerially(ctx, r, job(i)); err != nil || ctx.Err() != nil {
+				return err
+			}
+			again = true
+		}
+	}
+	unconfirmed := make(map[int]bool)
+	doubtful := make(map[failingTest]bool)
+	for _, i := range kills {
+		if results[i].serial || results[i].finding.Status != "killed" {
+			continue
+		}
+		for _, test := range failingTests(&results[i]) {
+			if unchecked[test] {
+				unconfirmed[i], doubtful[test] = true, true
+			}
+		}
+	}
+	if len(doubtful) != 0 && s.cfg.Warn != nil {
+		fmt.Fprintf(s.cfg.Warn, "note: the failures of %d test(s) that killed mutants with --jobs %d were not confirmed serially within %s; if tests share a fixed port or file, compare with --jobs 1\n",
+			len(doubtful), s.cfg.Jobs, budget.Round(time.Millisecond))
+	}
+	for i := range results {
+		if results[i].provisional && !unconfirmed[i] {
+			if err := s.settle(&results[i], job(i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// failingTest is a top-level test of a package. An empty name stands for a crash
+// before any test started.
+type failingTest struct{ pkg, name string }
+
+// failingTests lists what the kill r rests on. It is never empty.
+func failingTests(r *sourceResult) []failingTest {
+	names := topLevelTests(r.finding.Tests)
+	if len(names) == 0 {
+		names = []string{""}
+	}
+	tests := make([]failingTest, len(names))
+	for i, name := range names {
+		tests[i] = failingTest{pkg: r.failedPkg, name: name}
+	}
+	return tests
+}
+
+// findCollidingTests runs the tests behind the given kills on the code without a
+// mutant, in as many processes at once as there are workers. A test that fails
+// there collides with itself, so its failures say nothing about a mutant. The
+// cost is at most one run of the selected tests per package, however many kills
+// there are. It returns the tests it could not check: those it could not run, and
+// those that did not finish in every process.
+func (s *session) findCollidingTests(ctx context.Context, kills []*sourceResult) (map[failingTest]bool, error) {
+	unchecked := make(map[failingTest]bool)
+	byPackage := make(map[string][]string)
+	for _, r := range kills {
+		if s.collisions.explains(r.finding.Tests) {
+			continue
+		}
+		for _, test := range failingTests(r) {
+			byPackage[test.pkg] = append(byPackage[test.pkg], test.name)
+		}
+	}
+	for _, pkg := range slices.Sorted(maps.Keys(byPackage)) {
+		names := topLevelTests(byPackage[pkg])
+		skip := func(names []string) {
+			for _, name := range names {
+				unchecked[failingTest{pkg: pkg, name: name}] = true
+			}
+		}
+		// A --test filter with subtests cannot be narrowed to top-level names.
+		if pkg == "" || strings.Contains(s.cfg.TestRun, "/") {
+			skip(names)
+			continue
+		}
+		bin, cleanup, err := s.unmutatedTestBinary(ctx, pkg)
+		if err != nil {
+			return unchecked, err
+		}
+		if bin == nil {
+			skip(names)
+			continue
+		}
+		for _, batch := range batchTestNames(names) {
+			pattern := exactTestsPattern(batch)
+			for _, run := range parallel(ctx, s.cfg.Jobs, s.cfg.Jobs, func(int) commandResult {
+				return s.runBinaryOptions(ctx, bin, "", "", pattern, false)
+			}) {
+				if run.kind == "failed" {
+					s.collisions.suspect(run.failed)
+				}
+				skip(slices.DeleteFunc(slices.Clone(batch), func(name string) bool { return finishedIn(run, name) }))
+			}
+		}
+		cleanup()
+	}
+	return unchecked, nil
+}
+
+// finishedIn reports whether a run of a test binary says anything about the
+// named test: a timeout or an error does not, nor does a crash of another test
+// that ended the process first.
+func finishedIn(run commandResult, name string) bool {
+	if run.kind != "passed" && run.kind != "failed" {
+		return false
+	}
+	return name == "" || slices.Contains(run.failed, name) || slices.ContainsFunc([]string{"pass:", "fail:", "skip:"}, func(action string) bool {
+		return slices.Contains(run.events, action+name)
+	})
+}
+
+// batchTestNames splits names so that the pattern of each batch fits on a
+// command line.
+func batchTestNames(names []string) [][]string {
+	var batches [][]string
+	start, size := 0, len(exactTestsPattern(nil))
+	for i, name := range names {
+		added := len(regexp.QuoteMeta(name)) + len("|")
+		if i > start && size+added > maxBatchPatternBytes {
+			batches = append(batches, names[start:i])
+			start, size = i, len(exactTestsPattern(nil))
+		}
+		size += added
+	}
+	return append(batches, names[start:])
+}
+
+// unmutatedTestBinary returns the probe binary of pkg, which runs no mutant
+// unless told to, or builds an ordinary one. It returns nil if pkg has none.
+func (s *session) unmutatedTestBinary(ctx context.Context, pkg string) (*consumer, func(), error) {
+	for i := range s.consumers {
+		if s.consumers[i].pkg == pkg {
+			return &s.consumers[i], func() {}, nil
+		}
+	}
+	at := slices.IndexFunc(s.testPackages, func(candidate target.Package) bool { return candidate.Path == pkg })
+	if at < 0 {
+		return nil, nil, nil
+	}
+	dir, err := os.MkdirTemp(s.scratch, "collision-check-")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	bin := &consumer{pkg: pkg, dir: s.testDirectory(s.testPackages[at]), binary: filepath.Join(dir, "test"+exeSuffix())}
+	if ok, err := s.buildTestOptional(ctx, "", bin, 1, true); err != nil || !ok {
+		cleanup()
+		return nil, nil, nil // reported as unchecked
+	}
+	return bin, cleanup, nil
+}
+
+// rankedKill is the round-th kill of its failing tests.
+type rankedKill struct{ index, round int }
+
+// killConfirmationOrder interleaves the kills of different failing tests:
+// first one kill per test, then a second one, and so on.
+func killConfirmationOrder(results []sourceResult, kills []int) []rankedKill {
+	rounds := make(map[string]int)
+	order := make([]rankedKill, 0, len(kills))
+	for _, i := range kills {
+		key := results[i].failedPkg + "\x00" + strings.Join(topLevelTests(results[i].finding.Tests), "\x00")
+		order = append(order, rankedKill{index: i, round: rounds[key]})
+		rounds[key]++
+	}
+	slices.SortStableFunc(order, func(a, b rankedKill) int { return a.round - b.round })
+	return order
+}
+
+func (s *session) serialSession() *session {
+	serial := *s
+	serial.cfg.Jobs = 1
+	serial.workerProcs = 0
+	return &serial
+}
+
+// confirmKill runs only the tests that killed the candidate. If they fail again
+// without other workers, the kill stands as recorded; otherwise the whole
+// candidate is evaluated again.
+func (s *session) confirmKill(ctx context.Context, r *sourceResult, job recheckJob) error {
+	names := topLevelTests(r.finding.Tests)
+	// A --test filter with subtests cannot be narrowed to top-level names.
+	if job.confirm != nil && !strings.Contains(s.cfg.TestRun, "/") && !s.collisions.explains(names) {
+		narrowed := s.serialSession()
+		narrowed.cfg.TestRun = exactTestsPattern(names)
+		confirmed := job.confirm(narrowed)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if confirmed.err != nil {
+			return confirmed.err
+		}
+		if confirmed.finding.Status == "killed" {
+			r.serial = true
+			return s.settle(r, job)
+		}
+		// Another test may still kill this mutant, which leaves its verdict
+		// unchanged, but these tests failed only because of other workers. A
+		// passing run is "unstable" when it lacks the tests left out here.
+		if passed := confirmed.finding; len(passed.Tests) == 0 && (checkpointVerdict(passed.Status) || passed.Status == "unstable") {
+			s.collisions.suspect(names)
+		}
+	}
+	return s.rerunSerially(ctx, r, job)
+}
+
+// exactTestsPattern selects the named top-level tests. Without names (a crash
+// before any test started) it selects no test, which still runs package
+// initialization and TestMain.
+func exactTestsPattern(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = regexp.QuoteMeta(name)
+	}
+	return "^(" + strings.Join(quoted, "|") + ")$"
+}
+
+// rerunSerially evaluates the candidate again and adopts the result.
+func (s *session) rerunSerially(ctx context.Context, r *sourceResult, job recheckJob) error {
+	again := job.rerun(s.serialSession())
+	if ctx.Err() != nil {
+		return nil
+	}
+	if again.err != nil {
+		return again.err
+	}
+	if collided(r.finding, again.finding) {
+		// A test that also fails serially is evidence against the mutant.
+		s.collisions.add(slices.DeleteFunc(topLevelTests(r.finding.Tests), func(name string) bool {
+			return slices.Contains(topLevelTests(again.finding.Tests), name)
+		}))
+	}
+	again.runs += r.runs
+	again.replays += r.replays
+	again.skipped = r.skipped
+	again.serial = true
+	*r = again
+	return s.settle(r, job)
+}
+
+// collided reports whether the serial verdict is conclusive and contradicts the
+// parallel one.
+func collided(parallel, serial Finding) bool {
+	return checkpointVerdict(serial.Status) && parallel.Status != serial.Status
+}
+
+// settle gives the verdict its regular checkpoint record.
+func (s *session) settle(r *sourceResult, job recheckJob) error {
+	r.provisional = false
+	if s.journal == nil || !cacheableResult(r.jobResult, r.timedOutKilled) {
+		return nil
+	}
+	return s.storeCachedFinding(job.finding, job.site, job.reached, r.finding)
+}
+
+// dropSettledParallelKills removes provisional kills that also have a settled
+// verdict, which an interrupted run can leave side by side.
+func dropSettledParallelKills(saved []checkpointFinding) []checkpointFinding {
+	settled := make(map[string]bool)
+	for _, entry := range saved {
+		if !entry.ParallelKill {
+			settled[entry.ID] = true
+		}
+	}
+	return slices.DeleteFunc(saved, func(entry checkpointFinding) bool { return entry.ParallelKill && settled[entry.ID] })
+}
+
+func consumersOf(bins []*consumer, pkg string) []*consumer {
+	for _, bin := range bins {
+		if bin.pkg == pkg {
+			return []*consumer{bin}
+		}
+	}
+	return bins
+}
+
+// withTestPackage narrows source runs of target to the test package that failed.
+func (s *session) withTestPackage(targetPkg, testPkg string) *session {
+	if testPkg == "" || !slices.Contains(s.testPkgsForTarget[targetPkg], testPkg) {
+		return s
+	}
+	narrowed := *s
+	narrowed.testPkgsForTarget = maps.Clone(s.testPkgsForTarget)
+	narrowed.testPkgsForTarget[targetPkg] = []string{testPkg}
+	return &narrowed
+}
+
+func (s *session) probeRecheck(ctx context.Context, job probeJob, result sourceResult, base commandResult) recheckJob {
+	replay := func(s *session, job probeJob) sourceResult {
+		return s.confirmSubprocessSurvivor(ctx, job, probeResult(s.replay(ctx, job)), base)
+	}
+	recheck := recheckJob{finding: job.finding, site: job.site, reached: job.consumers,
+		rerun: func(s *session) sourceResult { return replay(s, job) }}
+	if edit, ok := s.probeSourceJob(job, result.finding); ok && result.finding.Evidence == "source-replay" {
+		recheck.confirm = func(s *session) sourceResult {
+			return sourceResult{jobResult: s.withTestPackage(edit.pkgPath, result.failedPkg).runSource(ctx, edit, base)}
+		}
+	} else if pkgs := result.finding.Packages; len(pkgs) != 0 {
+		// The replay stops at the package that kills the mutant.
+		narrowed := job
+		narrowed.consumers = consumersOf(job.consumers, pkgs[len(pkgs)-1])
+		recheck.confirm = func(s *session) sourceResult { return sourceResult{jobResult: s.replay(ctx, narrowed)} }
+	}
+	return recheck
+}
+
+func (s *session) sourceRecheck(ctx context.Context, job sourceJob, reached [][]*consumer, result sourceResult, base commandResult) recheckJob {
+	runSource := func(s *session) sourceResult { return sourceResult{jobResult: s.runSource(ctx, job, base)} }
+	recheck := recheckJob{finding: job.finding, rerun: runSource}
+	recheck.confirm = func(s *session) sourceResult { return runSource(s.withTestPackage(job.pkgPath, result.failedPkg)) }
+	if job.edit == nil || job.edit.Site == nil {
+		return recheck
+	}
+	recheck.site, recheck.reached = job.edit.Site, reached[job.edit.Site.ID]
+	recheck.rerun = func(s *session) sourceResult { return s.runSourceComparison(ctx, job, recheck.reached, base) }
+	if pkgs := result.finding.Packages; result.finding.Evidence == "replayed" && len(pkgs) != 0 {
+		recheck.confirm = func(s *session) sourceResult {
+			return s.runSourceComparison(ctx, job, consumersOf(recheck.reached, pkgs[len(pkgs)-1]), base)
+		}
+	}
+	return recheck
+}
