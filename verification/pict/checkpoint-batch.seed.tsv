@@ -1,0 +1,8 @@
+Items	Fault	HasCache
+zero	none	no
+many	none	yes
+many	sync1_fail	yes
+many	torn_mid_batch	yes
+many	oversize_mid_batch	yes
+many	partial_gen	yes
+many	sync2_fail	yes

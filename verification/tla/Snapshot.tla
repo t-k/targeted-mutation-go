@@ -1,26 +1,65 @@
 ------------------------------ MODULE Snapshot ------------------------------
+\* Final checkpoint snapshot parity across --since on/off, hidden verdicts
+\* (killed, suppressed gaps, unreached), timeout kills, and untested findings.
 EXTENDS FiniteSets, Naturals
-VARIABLES ignored, current, show, phase, journal
-vars == <<ignored, current, show, phase, journal>>
-Init == /\ ignored \in BOOLEAN
+
+CONSTANTS KeepWithoutSince
+
+VARIABLES since, ignored, current, showKilled, showUnreached, phase, journal
+vars == <<since, ignored, current, showKilled, showUnreached, phase, journal>>
+
+AllVerdicts == {"gap", "kill", "timeout_kill", "untested", "unreached"}
+
+Init == /\ since \in BOOLEAN
+        /\ ignored \in BOOLEAN
         /\ current = ignored
-        /\ show = FALSE
+        /\ showKilled \in BOOLEAN
+        /\ showUnreached \in BOOLEAN
         /\ phase = "record"
         /\ journal = {}
-Visible == IF ignored THEN {} ELSE {"gap"}
-Hidden == {"kill"} \cup (IF ignored THEN {"gap"} ELSE {})
+
+Visible(sk, su) ==
+    (IF ignored THEN {} ELSE {"gap"})
+    \cup {"untested"}
+    \cup (IF sk THEN {"kill", "timeout_kill"} ELSE {})
+    \cup (IF su THEN {"unreached"} ELSE {})
+
+Hidden ==
+    IF KeepWithoutSince \/ since
+       THEN (IF showKilled THEN {} ELSE {"kill", "timeout_kill"})
+            \cup (IF showUnreached THEN {} ELSE {"unreached"})
+            \cup (IF ignored THEN {"gap"} ELSE {})
+       ELSE {}
+
+\* Resume cache stores only cacheable verdicts (excludes timeout_kill, untested, unreached).
+ResumeCache == {"gap", "kill"}
+
+SavedIds ==
+    IF KeepWithoutSince \/ since
+       THEN Visible(showKilled, showUnreached) \cup Hidden
+       ELSE ResumeCache
+
 Save == /\ phase = "record"
         /\ journal' = { [id |-> i, suppress |-> (i = "gap" /\ current)]
-                         : i \in Visible \cup Hidden }
+                         : i \in SavedIds }
         /\ phase' = "saved"
-        /\ UNCHANGED <<ignored,current,show>>
+        /\ UNCHANGED <<since, ignored, current, showKilled, showUnreached>>
+
 Read == /\ phase = "saved"
         /\ current' \in BOOLEAN
-        /\ show' \in BOOLEAN
-        /\ UNCHANGED <<ignored,journal,phase>>
+        /\ showKilled' \in BOOLEAN
+        /\ showUnreached' \in BOOLEAN
+        /\ UNCHANGED <<since, ignored, journal, phase>>
+
 Spec == Init /\ [][Save \/ Read]_vars
-Displayed == {r.id : r \in {e \in journal : ~e.suppress /\ (e.id # "kill" \/ show)}}
+
+Displayed ==
+    { r.id : r \in { e \in journal :
+        /\ ~e.suppress
+        /\ (e.id \notin {"kill", "timeout_kill"} \/ showKilled)
+        /\ (e.id # "unreached" \/ showUnreached) } }
+
 Parity == phase = "saved" =>
-          /\ Cardinality(journal) = 2
-          /\ Displayed = Visible \cup (IF show THEN {"kill"} ELSE {})
+          /\ Cardinality(journal) = Cardinality(AllVerdicts)
+          /\ Displayed = Visible(showKilled, showUnreached)
 =============================================================================

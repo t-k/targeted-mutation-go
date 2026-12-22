@@ -1,0 +1,6 @@
+Format: text, json, jsonl, markdown, sarif
+Outcome: clean, gaps, incomplete
+SideEffect: none, baseline_filter, write_baseline, emit_todos
+Quiet: no, yes
+
+IF [Outcome] = "incomplete" THEN [SideEffect] <> "write_baseline";

@@ -1,0 +1,7 @@
+Path: normal, no_sites, no_tests
+Verdict: killed, timeout_killed, untested, unreached, suppressed_gap
+ShowKilled: no, yes
+ShowUnreached: no, yes
+
+IF [Path] = "no_sites" THEN [Verdict] = "untested";
+IF [Path] = "no_tests" THEN [Verdict] IN {"untested", "unreached"};

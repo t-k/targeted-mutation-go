@@ -1,0 +1,9 @@
+Location: in_pkg, sibling_dir, root_dir, other_pkg_dir, outside_mod
+Kind: non_go, testdata_go, unrelated_go, symlink_file
+Change: content, add, remove
+Override: none, exclude, include
+
+IF [Location] = "outside_mod" THEN [Override] <> "exclude";
+IF [Kind] = "unrelated_go" THEN [Location] = "other_pkg_dir";
+IF [Kind] = "testdata_go" THEN [Location] IN {"in_pkg", "sibling_dir", "root_dir"};
+IF [Override] = "include" THEN [Location] IN {"outside_mod", "other_pkg_dir"};
