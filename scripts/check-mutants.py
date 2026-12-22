@@ -91,6 +91,11 @@ mutants = {
         "if err != nil && finalErr == nil {",
         "if err != nil {",
     ),
+    "checkpoint symlinked testdata hashes go fixtures": (
+        "internal/campaign/checkpoint_inputs.go", "./internal/campaign", "^TestCheckpointSymlinkedTestdataAndPrefixDirs$",
+        'mode.testdata = mode.testdata || name == "testdata"\n\tmode.full = mode.full || mode.testdata || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".")',
+        "_ = name",
+    ),
 }
 
 

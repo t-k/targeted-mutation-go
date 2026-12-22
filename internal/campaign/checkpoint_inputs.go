@@ -68,8 +68,12 @@ func normalizeCheckpointExcludes(exclude []string) []string {
 	patterns := make([]string, 0, len(exclude))
 	for _, raw := range exclude {
 		slashed := filepath.ToSlash(raw)
-		pattern := normalizeGlobPath(slashed)
-		if strings.Contains(slashed, "/") && !strings.Contains(pattern, "/") {
+		trimmed := strings.TrimRight(slashed, "/")
+		if trimmed == "" {
+			trimmed = slashed
+		}
+		pattern := normalizeGlobPath(trimmed)
+		if strings.Contains(trimmed, "/") && !strings.Contains(pattern, "/") {
 			pattern = "./" + pattern
 		}
 		patterns = append(patterns, pattern)
@@ -370,6 +374,9 @@ func (c *fixtureCollector) addEntry(ctx context.Context, path string, kind fs.Fi
 	case kind.IsDir():
 		return c.walk(ctx, path, mode)
 	case kind.IsRegular():
+		if !mode.explicit && isCheckpointJournalFile(path) {
+			return nil
+		}
 		c.addFile(path, mode.explicit)
 	default:
 		c.notes[path] = []string{"special", kind.String()}
@@ -418,11 +425,35 @@ func (c *fixtureCollector) addSymlink(ctx context.Context, path string, mode wal
 	if slices.Contains(c.caches, real) || slices.Contains(strings.Split(filepath.ToSlash(real), "/"), ".git") {
 		return nil
 	}
+	name := filepath.Base(path)
+	mode.testdata = mode.testdata || name == "testdata"
+	mode.full = mode.full || mode.testdata || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".")
 	if !c.insideModule(real) {
 		// No go list output covers Go files outside the local modules.
 		mode.full = true
 	}
 	return c.walk(ctx, real, mode)
+}
+
+// isCheckpointJournalFile reports whether path begins with a targeted-mutation
+// checkpoint journal header so sibling shard journals in the module root do not
+// invalidate each other's fingerprints.
+func isCheckpointJournalFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var buf [256]byte
+	n, err := f.Read(buf[:])
+	if n == 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		return false
+	}
+	line := buf[:n]
+	if nl := bytes.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	return bytes.HasPrefix(line, []byte(`{"version":1,"fingerprint":"`))
 }
 
 func (c *fixtureCollector) insideModule(path string) bool {

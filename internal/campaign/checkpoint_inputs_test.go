@@ -467,3 +467,48 @@ func TestCheckpointInputOptionValidation(t *testing.T) {
 		t.Errorf("options without --checkpoint must be ignored: %v", err)
 	}
 }
+
+func TestCheckpointSymlinkedTestdataAndPrefixDirs(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"testdata", "_fixtures", ".fixtures"} {
+		t.Run(name, func(t *testing.T) {
+			p := newInputsProject(t)
+			realDir := filepath.Join(p.mod, "otherpkg")
+			fixture(t, realDir, "golden.go", "package otherpkg\nvar V = 1\n")
+			linkPath := filepath.Join(p.mod, "target", name)
+			if err := os.Symlink(filepath.Join("..", "otherpkg"), linkPath); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			before := p.mustFingerprint(t)
+			fixture(t, realDir, "golden.go", "package otherpkg\nvar V = 2\n")
+			after := p.mustFingerprint(t)
+			if before == after {
+				t.Fatalf("symlinked %s did not detect change in linked .go fixture", name)
+			}
+		})
+	}
+}
+
+func TestCheckpointExcludeTrailingSlashAndSiblingJournal(t *testing.T) {
+	t.Parallel()
+	p := newInputsProject(t)
+	fixture(t, p.mod, "build/out.txt", "v1\n")
+	p.cfg.CheckpointExclude = []string{"build/"}
+	before := p.mustFingerprint(t)
+	fixture(t, p.mod, "build/out.txt", "v2\n")
+	if after := p.mustFingerprint(t); after != before {
+		t.Fatal("trailing slash in --checkpoint-exclude build/ failed to exclude build/out.txt")
+	}
+
+	// A sibling shard checkpoint journal in the module root must not invalidate fingerprints.
+	p.cfg.CheckpointExclude = nil
+	sibling := filepath.Join(p.mod, ".tmt-shard-1.jsonl")
+	fixture(t, p.mod, ".tmt-shard-1.jsonl", "{\"version\":1,\"fingerprint\":\"deadbeef\"}\n")
+	fp1 := p.mustFingerprint(t)
+	if err := os.WriteFile(sibling, []byte("{\"version\":1,\"fingerprint\":\"deadbeef\"}\n{\"key\":\"k1\",\"result\":{}}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if fp2 := p.mustFingerprint(t); fp2 != fp1 {
+		t.Fatal("append to sibling checkpoint journal in module root invalidated fingerprint")
+	}
+}

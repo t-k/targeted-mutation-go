@@ -116,6 +116,7 @@
 
 - Initial release of targeted mutation testing for Go.
 
+[0.11.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.11.0
 [0.10.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.10.0
 [0.9.9]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.9
 [0.9.8]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.9.8
