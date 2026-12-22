@@ -81,6 +81,17 @@ jobs:
             java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-$config" -config "verification/tla/$config.cfg" verification/tla/ProcessRetry.tla
           done
           java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-baseline" -config internal/reporting/formal/BaselineSnapshot.cfg internal/reporting/formal/BaselineSnapshot.tla
+          check_neg() {
+            if java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-$1" -config "verification/tla/$1.cfg" "verification/tla/$2.tla" >"$RUNNER_TEMP/tlc-$1.log" 2>&1; then
+              echo "TLC negative unexpectedly passed: $1"; exit 1
+            fi
+            if ! grep -q "Invariant $3 is violated" "$RUNNER_TEMP/tlc-$1.log"; then
+              cat "$RUNNER_TEMP/tlc-$1.log"; echo "TLC negative $1 did not violate $3"; exit 1
+            fi
+          }
+          check_neg CheckpointNoFirstSync Checkpoint CommittedBatchComplete
+          check_neg CheckpointEarlyAck Checkpoint AcknowledgedPublishSurvives
+          check_neg SnapshotSinceOnly Snapshot Parity
       - name: Check generated PICT rows
         run: |
           git clone --quiet --depth 1 --branch v3.7.4 https://github.com/microsoft/pict.git "$RUNNER_TEMP/pict"

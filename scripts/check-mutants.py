@@ -46,11 +46,11 @@ mutants = {
     ),
     "checkpoint latest generation must be committed": (
         "internal/checkpoint/journal.go", "./internal/checkpoint", "^TestReadLatestIgnoresReportsOfUncommittedGeneration$",
-        "if latestOnly && committedGen[maxGen] {", "if latestOnly {",
+        "if latestOnly && maxGen > 0 && records.lastCommit == maxGen {", "if latestOnly {",
     ),
     "checkpoint latest generation filter": (
         "internal/checkpoint/journal.go", "./internal/checkpoint", "^TestGenerationReadLatest$",
-        "if latestOnly && latestGen[key] != maxGen {", "if false {",
+        "if g := keyGens[key]; latestOnly && g.latest != maxGen && g.committed != maxGen {", "if false {",
     ),
     "cancelled results are not checkpoint verdicts": (
         "internal/campaign/resume.go", "./internal/campaign", "^TestCachedEditPersistsOnlyCheckpointVerdicts$",
@@ -75,6 +75,21 @@ mutants = {
     "operand drop keeps the last read of a local": (
         "internal/target/discover.go", "./internal/target", "^TestForcedComparisonProbePICT$",
         "if usedInExpr[v] >= total {", "if usedInExpr[v] > total {",
+    ),
+    "checkpoint retains hidden verdicts without since": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestCheckpointSnapshotRetention$",
+        'if s.journal != nil && ((f.Status == "killed" && !s.cfg.KilledFindings) || (ignored && isGapStatus(f.Status))) {',
+        'if s.journal != nil && s.cfg.Since != "" && ((f.Status == "killed" && !s.cfg.KilledFindings) || (ignored && isGapStatus(f.Status))) {',
+    ),
+    "checkpoint batch publish syncs reports before marker": (
+        "internal/checkpoint/journal.go", "./internal/checkpoint", "^TestPublishBatchPICT$",
+        "\tif err := buf.Flush(); err != nil {\n\t\treturn err\n\t}\n\treturn w.Sync()",
+        "\tif err := buf.Flush(); err != nil {\n\t\treturn err\n\t}\n\treturn nil",
+    ),
+    "cli renders report on final checkpoint save failure": (
+        "internal/cli/cli.go", "./internal/cli", "^TestFinalCheckpointFailurePICT$",
+        "if err != nil && finalErr == nil {",
+        "if err != nil {",
     ),
 }
 
