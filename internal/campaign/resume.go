@@ -488,11 +488,14 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		restored.LegacyID = f.LegacyID
 		restored.IdentityFile = f.IdentityFile
 		restored.RuleCategory = f.RuleCategory
+		restored.Observed = f.Observed
 		restored.StartLine = f.StartLine
 		if restored.EndLine == 0 {
 			restored.EndLine = f.EndLine
 		}
-		return sourceResult{jobResult: jobResult{finding: restored}, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
+		// The record does not tell which test crashed.
+		unattributed := strings.HasPrefix(restored.Detail, crashKillDetail) && len(topLevelTests(restored.Tests)) > 1
+		return sourceResult{jobResult: jobResult{finding: restored, unattributed: unattributed}, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
 	}
 	result := run()
 	if cacheableResult(result.jobResult, result.timedOutKilled) {
@@ -521,7 +524,10 @@ func cacheableResult(result jobResult, timedOutKilled bool) bool {
 	return result.err == nil && checkpointVerdict(result.finding.Status) && !result.signalKilled
 }
 
-const timeoutKillDetail = "killed by timeout"
+const (
+	timeoutKillDetail = "killed by timeout"
+	crashKillDetail   = "killed by crash"
+)
 
 func isTimeoutKill(f Finding) bool {
 	return f.Status == "killed" && f.Detail == timeoutKillDetail

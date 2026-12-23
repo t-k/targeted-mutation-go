@@ -1,0 +1,12 @@
+Output	Panic	Crasher	Body	Waiting	Running
+direct	library	serial	test	many	alone
+json	library	serial	test	many	alone
+direct	library	parallel	test	many	others
+json	library	parallel	test	many	others
+direct	goroutine	parallel	test	many	others
+json	test	parallel	test	many	others
+direct	test	parallel	subtest	none	alone
+json	goroutine	parallel	subtest	none	others
+json	goroutine	serial	test	none	alone
+json	test	serial	subtest	many	alone
+json	library	parallel	subtest	none	others

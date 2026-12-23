@@ -58,7 +58,7 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		res.finding.Witness = nil
 		res.finding.Detail = appendDetail(checked.finding.Detail, "killed by source edit; "+subprocessSurvivorNote)
 		res.signalKilled = checked.signalKilled
-		res.failedPkg = checked.failedPkg
+		res.blameLike(checked)
 	case "source-survivor", "assertion-gap":
 		note := subprocessSurvivorNote + "; confirmed by source edit"
 		if res.finding.Status == "input-gap" {
@@ -78,7 +78,7 @@ func (s *session) confirmSubprocessSurvivor(ctx context.Context, job probeJob, r
 		res.finding.Status, res.finding.Evidence = checked.finding.Status, "source-replay"
 		res.finding.Detail = appendDetail(checked.finding.Detail, subprocessSurvivorNote+"; source verification did not confirm the probe verdict")
 		res.finding.Witness, res.finding.Tests = nil, checked.finding.Tests
-		res.failedPkg = checked.failedPkg
+		res.blameLike(checked)
 		res.deadlineExceeded = checked.deadlineExceeded
 		res.signalKilled = checked.signalKilled
 		// The timeout now comes from a binary whose only difference from

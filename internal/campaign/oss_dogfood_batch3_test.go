@@ -495,7 +495,7 @@ func TestBatch3ProgramNameReadsAreNotSubprocessTests(t *testing.T) {
 			dir := t.TempDir()
 			fixture(t, dir, "a_test.go", "package p\n\nimport (\n\t\"os\"\n\t\"testing\"\n\t"+tc.imports+"\n)\n\nfunc TestA(t *testing.T) {\n\t"+tc.body+"\n}\n")
 			fixture(t, dir, "b_test.go", "package p\n\nimport \"os/exec\"\n\nfunc spawn(bin string) { _ = exec.Command(bin).Run() }\n")
-			got := filterSubprocessTestFiles([]string{filepath.Join(dir, "a_test.go"), filepath.Join(dir, "b_test.go")}, false)
+			got := filterSubprocessTestFiles([]string{filepath.Join(dir, "a_test.go"), filepath.Join(dir, "b_test.go")}, false, testFilter{})
 			if (len(got) != 0) != tc.want {
 				t.Errorf("detected %v, want %t", got, tc.want)
 			}

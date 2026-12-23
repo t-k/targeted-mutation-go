@@ -70,7 +70,10 @@ type commandResult struct {
 	deadlineExceeded   bool
 	testTimedOut       bool
 	crashed            bool
-	crashReason        string
+	// culprits are the top-level tests a crash can be traced to. failed then
+	// lists every unfinished test, most of which only waited for their turn.
+	culprits    []string
+	crashReason string
 	// initPanics lists the package initializers on the stack of a panic that
 	// ended a test binary before any of its tests started.
 	initPanics     []string
@@ -335,6 +338,7 @@ func classifyCommandResult(result *commandResult, err error, output *commandOutp
 			result.crashed = true
 			result.crashReason = output.failedCrashReason()
 			result.failed = output.inflightTests()
+			result.culprits = output.crashCulprits()
 		} else {
 			result.kind = "error"
 			result.preTestFailed = output.hasPreTestPackageFailure() || (len(output.startedTests) == 0)
@@ -585,9 +589,13 @@ type commandOutput struct {
 	diagnostics      []compilerDiagnostic
 	moreDiagnostics  bool
 	failedBuilds     map[string]bool
-	pkgElapsed       map[string]time.Duration
-	maxTestElapsed   time.Duration
-	hasTestElapsed   bool
+	// pausedTests holds tests that wait in t.Parallel, and crashStacks the test
+	// named by the goroutine that crashed, both to find crashCulprits.
+	pausedTests    map[string]bool
+	crashStacks    map[string]*crashStack
+	pkgElapsed     map[string]time.Duration
+	maxTestElapsed time.Duration
+	hasTestElapsed bool
 	// pendingSignals holds tests whose last output looked like a t.Log header
 	// ending with a signal report. A later test event of the same package,
 	// or the package passing, means it was a real log line; otherwise it was
@@ -928,6 +936,8 @@ func (o *commandOutput) finish() {
 				}
 				o.testOutputLines[key] = lines
 			}
+		case "pause", "cont":
+			o.markPaused(event.Package, event.Test, event.Action == "pause")
 		case "run", "pass", "skip", "fail":
 			if o.inventory == nil {
 				o.inventory = make(map[string][]string)
@@ -994,6 +1004,7 @@ func (o *commandOutput) finish() {
 			o.pendingSignals[event.Package+"\x00"+event.Test] = true
 		}
 		o.noteCrash(event.Package, event.Output)
+		o.noteCrashStack(event.Package, event.Output)
 		if event.Test == "" {
 			o.noteInitFrame(event.Package, event.Output)
 		}
@@ -1023,6 +1034,7 @@ func (o *commandOutput) recordBinary(line string) {
 		return
 	}
 	o.noteCrash("", line)
+	o.noteCrashStack("", line)
 	o.noteInitFrame("", line)
 	_, framed, ok := strings.Cut(line, "\x16")
 	if !ok {
@@ -1035,6 +1047,12 @@ func (o *commandOutput) recordBinary(line string) {
 		o.startedTests = append(o.startedTests, test)
 		o.events = append(o.events, "run:"+test)
 		return
+	}
+	for marker, paused := range map[string]bool{"=== PAUSE ": true, "=== CONT  ": false} {
+		if test, ok := strings.CutPrefix(framed, marker); ok {
+			o.markPaused("", strings.TrimSpace(test), paused)
+			return
+		}
 	}
 	for _, status := range []string{"PASS", "SKIP", "FAIL"} {
 		test, ok := strings.CutPrefix(framed, "--- "+status+": ")

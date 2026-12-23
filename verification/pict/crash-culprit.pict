@@ -1,0 +1,10 @@
+# Which tests a crash is traced to (v0.12.1)
+Output: direct, json
+Panic: test, goroutine, library
+Crasher: serial, parallel
+Body: test, subtest
+Waiting: none, many
+Running: alone, others
+
+# A serial test runs alone.
+IF [Crasher] = "serial" THEN [Running] = "alone";

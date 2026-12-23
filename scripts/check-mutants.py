@@ -135,7 +135,7 @@ mutants = {
     ),
     "tests that pass alone are colliders": (
         "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckLearnsFromUnchangedVerdicts$",
-        "\t\t\ts.collisions.suspect(names)\n", "",
+        "\t\t\ts.collisions.suspect(r.colliders())\n", "",
     ),
     "kills beyond the budget are checked for collisions": (
         "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckFindsCollidersBeyondBudget$",
@@ -188,6 +188,70 @@ mutants = {
     "formatted program names may be executed": (
         "internal/campaign/coverage.go", "./internal/campaign", "^TestBatch3ProgramNameReadsAreNotSubprocessTests$",
         "if isTestingValue(receiver, testingNames) {", "if true {",
+    ),
+    "waiting tests are no crash culprits": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashCulpritPICT$",
+        'return o.pausedTests[pkg+"\\x00"+name]', "return false",
+    ),
+    "a crash is traced through its stack": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashCulpritPICT$",
+        "stack.test = match[1]", "_ = match",
+    ),
+    "only the first goroutine of a dump crashed": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashStackReadsOnlyTheCrashedGoroutine$",
+        "if stack.dumps != 1 || stack.test", "if stack.dumps == 0 || stack.test",
+    ),
+    "a crash without a culprit incriminates no test": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestCrashDoesNotIncriminateWaitingTests$",
+        "\tif r.unattributed {\n", "\tif false {\n",
+    ),
+    "a crash leaves other tests unchecked": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestCrashLeavesOtherTestsUnchecked$",
+        "slices.Contains(failuresOf(run), name)", "slices.Contains(run.failed, name)",
+    ),
+    "explained kills are rerun within a limit": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestExplainedKillsHaveARerunLimit$",
+        "if explained && rerunSpent >= rerunLimit {", "if false {",
+    ),
+    "kills explained late are rerun within a limit": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestExplainedKillsHaveARerunLimit$",
+        "rerunSpent >= rerunLimit || !s.collisions", "!s.collisions",
+    ),
+    "explained kills beyond the limit stay provisional": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestExplainedKillsHaveARerunLimit$",
+        "\t\t\tunconfirmed[i] = true\n\t\t\texplained++\n", "\t\t\texplained++\n",
+    ),
+    "confirmed kills name the tests that failed again": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestKilledFindingsDoNotNameColliders$",
+        "r.finding.Tests = confirmed.finding.Tests", "_ = confirmed",
+    ),
+    "unconfirmed kills do not name known colliders": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestKilledFindingsDoNotNameColliders$",
+        "r.finding.Tests = tests", "_ = tests",
+    ),
+    "full replays keep the package that failed": (
+        "internal/campaign/source.go", "./internal/campaign", "^TestFullReplayKillsAreCheckedForCollisions$",
+        "\tresult.blameLike(replayed)\n", "",
+    ),
+    "subtest expressions leave out no top-level test": (
+        "internal/campaign/test_filter.go", "./internal/campaign", "^Test(SubprocessFilterPICT|TestFilterReadsExpressionsLikeGoTest)$",
+        'if expr == "" || strings.Contains(expr, "/") {', 'if expr == "" {',
+    ),
+    "test functions that other code calls may run": (
+        "internal/campaign/test_filter.go", "./internal/campaign", "^TestSubprocessFilterPICT$",
+        "mentions[fn.Name.Name] != 1 || ", "",
+    ),
+    "an interrupted run saves its counts": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestInterruptedRunKeepsItsCounts$",
+        "\tif s.journal == nil {\n\t\treturn\n\t}\n", "\tif true {\n\t\treturn\n\t}\n",
+    ),
+    "idle phases take no time": (
+        "internal/campaign/timings.go", "./internal/campaign", "^TestIdlePhasesTakeNoTime$",
+        "if !hasWork {", "if false {",
+    ),
+    "assertion gap stubs contain the known input": (
+        "internal/cli/todos.go", "./internal/cli", "^TestTodosExplainAssertionGaps$",
+        "if g.Observed != nil {", "if false {",
     ),
 }
 

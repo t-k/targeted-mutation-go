@@ -256,6 +256,14 @@ func todoHints(g campaign.Finding) []string {
 			hints = append(hints, SanitizeInline(line))
 		}
 	}
+	// Without --suggest-assertions, the tests that reach the gap are not known.
+	if g.Status == "assertion-gap" && g.Witness == nil && len(g.Tests) == 0 && !strings.Contains(g.Detail, "assertion suggestions incomplete") {
+		if g.Observed != nil {
+			hints = append(hints, witnessText(g.Observed), "a test already uses this input; pass --suggest-assertions to find it")
+		} else {
+			hints = append(hints, "pass --suggest-assertions to find the distinguishing input and the tests that use it")
+		}
+	}
 	return hints
 }
 

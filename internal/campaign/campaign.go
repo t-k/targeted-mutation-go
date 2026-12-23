@@ -110,6 +110,39 @@ type jobResult struct {
 	// failedPkg is the test package whose failure decided the verdict, when
 	// exactly one package failed.
 	failedPkg string
+	// culprits are the top-level tests that crashed, if the failure is a crash
+	// that could be traced. unattributed marks a crash that could not, so any of
+	// the tests in the finding may be a bystander.
+	culprits     []string
+	unattributed bool
+}
+
+// blame records which test package and tests decided the verdict of run.
+func (r *jobResult) blame(run commandResult, pkg string) {
+	r.failedPkg, r.culprits = pkg, run.culprits
+	r.unattributed = run.crashed && len(run.culprits) == 0 && len(topLevelTests(run.failed)) > 1
+}
+
+// blameLike copies what blame recorded in other.
+func (r *jobResult) blameLike(other jobResult) {
+	r.failedPkg, r.culprits, r.unattributed = other.failedPkg, other.culprits, other.unattributed
+}
+
+// accused returns the top-level tests the failure rests on.
+func (r *jobResult) accused() []string {
+	if len(r.culprits) != 0 {
+		return r.culprits
+	}
+	return topLevelTests(r.finding.Tests)
+}
+
+// colliders returns the tests to suspect once the failure turns out to come from
+// other workers. A crash without a known culprit incriminates no test.
+func (r *jobResult) colliders() []string {
+	if r.unattributed {
+		return nil
+	}
+	return r.accused()
 }
 
 type killGraceCounter struct {
@@ -216,7 +249,9 @@ type session struct {
 	baselineTimeout time.Duration
 	killGraceStats  *killGraceCounter
 	collisions      *collisionLog
-	abnormalHookMu  *sync.Mutex
+	// rerunLimit replaces the time limit of rerunBudget unless it is zero.
+	rerunLimit     time.Duration
+	abnormalHookMu *sync.Mutex
 }
 
 type lockedWriter struct {
@@ -879,7 +914,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		}
 	}
 	probeProgress := startSplitProgress(s.cfg.Warn, "probe replays", scopedProbeReplays, weakenedProbeReplays)
-	clock.enter(&clock.timings.Probe)
+	clock.enterIf(scopedProbeReplays+weakenedProbeReplays != 0, &clock.timings.Probe)
 	probeStart := time.Now()
 	results := parallel(ctx, cfg.Jobs, len(probeJobs), func(i int) sourceResult {
 		job := probeJobs[i]
@@ -898,21 +933,14 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, probeJobs: probeJobs, probeResults: results, sourcesPending: true})
 		return report, nil
 	}
-	clock.enter(&clock.timings.Recheck)
-	if err := s.recheckParallelResults(ctx, time.Since(probeStart), results, func(i int) recheckJob {
+	probeElapsed := time.Since(probeStart)
+	clock.enterIf(s.needsRecheck(results), &clock.timings.Recheck)
+	if err := s.recheckParallelResults(ctx, probeElapsed, results, func(i int) recheckJob {
 		return s.probeRecheck(ctx, probeJobs[i], results[i], base)
 	}); err != nil {
 		return report, err
 	}
-	probeRechecks := 0
-	if s.cfg.TimeoutRecheck == "serial" && s.cfg.Jobs > 1 {
-		for i := range results {
-			if results[i].finding.Status == "timeout" && !results[i].resumed && !results[i].serial {
-				probeRechecks++
-			}
-		}
-	}
-	probeRecheckProgress := startProgress(s.cfg.Warn, "serial timeout rechecks", probeRechecks)
+	probeRecheckProgress := startProgress(s.cfg.Warn, "serial timeout rechecks", s.countTimeoutRechecks(results))
 	for i := range results {
 		if ctx.Err() != nil {
 			probeRecheckProgress.stop()
@@ -978,7 +1006,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		}
 	}
 	sourceProgress := startSplitProgress(s.cfg.Warn, "source mutations", scopedSources, weakenedSources)
-	clock.enter(&clock.timings.Source)
+	clock.enterIf(len(s.sources) != 0, &clock.timings.Source)
 	sourceStart := time.Now()
 	sourceResults := parallel(ctx, cfg.Jobs, len(s.sources), func(i int) sourceResult {
 		job := s.sources[i]
@@ -1002,21 +1030,14 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, sourceJobs: s.sources, sourceResults: sourceResults})
 		return report, nil
 	}
-	clock.enter(&clock.timings.Recheck)
-	if err := s.recheckParallelResults(ctx, time.Since(sourceStart), sourceResults, func(i int) recheckJob {
+	sourceElapsed := time.Since(sourceStart)
+	clock.enterIf(s.needsRecheck(sourceResults), &clock.timings.Recheck)
+	if err := s.recheckParallelResults(ctx, sourceElapsed, sourceResults, func(i int) recheckJob {
 		return s.sourceRecheck(ctx, s.sources[i], reached, sourceResults[i], base)
 	}); err != nil {
 		return report, err
 	}
-	sourceRechecks := 0
-	if s.cfg.TimeoutRecheck == "serial" && s.cfg.Jobs > 1 {
-		for i := range sourceResults {
-			if sourceResults[i].finding.Status == "timeout" && !sourceResults[i].resumed && !sourceResults[i].serial {
-				sourceRechecks++
-			}
-		}
-	}
-	sourceRecheckProgress := startProgress(s.cfg.Warn, "serial timeout rechecks", sourceRechecks)
+	sourceRecheckProgress := startProgress(s.cfg.Warn, "serial timeout rechecks", s.countTimeoutRechecks(sourceResults))
 	for i := range sourceResults {
 		if ctx.Err() != nil {
 			sourceRecheckProgress.stop()
@@ -1051,6 +1072,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 					item.deadlineExceeded = rechecked.deadlineExceeded
 					item.timedOutKilled = rechecked.timedOutKilled
 					item.signalKilled = rechecked.signalKilled
+					item.blameLike(rechecked.jobResult)
 				} else {
 					rechecked := serialSession.runSource(ctx, job, base)
 					if ctx.Err() != nil {
@@ -1066,6 +1088,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 					item.finding = rechecked.finding
 					item.deadlineExceeded = rechecked.deadlineExceeded
 					item.signalKilled = rechecked.signalKilled
+					item.blameLike(rechecked)
 				}
 			}
 			if sourceTimeoutIsKill(item.jobResult) {
@@ -1101,9 +1124,10 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	sourceRecheckProgress.stop()
 	clock.enter(nil)
 	if cfg.Audit != 0 {
-		clock.enter(&clock.timings.Audit)
+		sample := auditSample(s.auditCandidates(probeJobs, results, sourceResults), cfg.Audit)
+		clock.enterIf(len(sample) != 0, &clock.timings.Audit)
 		beforeAuditLen := len(report.Findings)
-		if err := s.auditProbes(ctx, &report, probeJobs, results, sourceResults, base); err != nil {
+		if err := s.auditProbes(ctx, &report, sample, base); err != nil {
 			if ctx.Err() != nil {
 				s.finalizePartial(&report, partialState{reached: reached, observed: allObserved})
 				return report, nil
@@ -1125,7 +1149,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		}
 	}
 	if cfg.VerifyWitnesses || cfg.SuggestAssertions {
-		clock.enter(&clock.timings.Witness)
+		clock.enterIf(slices.ContainsFunc(report.Findings, func(f Finding) bool { return isGapStatus(f.Status) }), &clock.timings.Witness)
 	}
 	if cfg.SuggestAssertions {
 		s.suggestAssertions(ctx, &report, probeJobs)
@@ -1210,13 +1234,14 @@ func reportFromCheckpoint(ctx context.Context, cfg Config) (Report, error) {
 		}
 	}
 	// A generation is complete only when the run that wrote it committed the
-	// generation marker with complete=true. Interrupted runs never commit,
-	// and journals from older versions lack the marker; both are reported
-	// as incomplete so the exit code and SARIF do not claim a finished run.
+	// generation marker with complete=true. Interrupted runs commit
+	// complete=false, or nothing if they were killed, and journals from older
+	// versions lack the marker; all are reported as incomplete so the exit code
+	// and SARIF do not claim a finished run.
 	completeRun := latest.Committed && meta["complete"] == "true"
 	if cfg.Warn != nil {
 		switch {
-		case !latest.Committed:
+		case !latest.Committed || meta["complete"] == "false":
 			fmt.Fprintf(cfg.Warn, "warning: the latest checkpoint run was interrupted; showing %d cached verdict(s), remaining candidates have no saved verdict (report marked incomplete)\n", len(saved))
 		case !completeRun:
 			fmt.Fprintln(cfg.Warn, "warning: checkpoint was written by an older version without a completion marker; report marked incomplete (rerun without --report-only to refresh it)")
@@ -1416,6 +1441,7 @@ func (s *session) finalizePartial(report *Report, st partialState) {
 	s.warnKilledIgnored()
 	slices.SortStableFunc(report.Findings, compareFindings)
 	report.Reconcile()
+	s.markInterrupted(report)
 }
 
 func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consumer, allObserved []Finding, probeJobs []probeJob, probeResults []sourceResult, sourceJobs []sourceJob, sourceResults []sourceResult, sourcesPending, beforePlan bool) {
@@ -1555,6 +1581,7 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 	s.warnKilledIgnored()
 	slices.SortStableFunc(report.Findings, compareFindings)
 	report.Reconcile()
+	s.markInterrupted(report)
 }
 
 // probeTimeoutIsKill decides whether a serial probe replay that still timed
@@ -2493,13 +2520,10 @@ func checkpointReportMeta(report *Report) map[string]string {
 	if report == nil {
 		return nil
 	}
-	// complete marks a generation written by a run that finished (generation
-	// markers are only written on non-interrupted paths); --report-only treats
-	// committed generations without it (older versions) as incomplete.
-	out := map[string]string{}
-	if !report.Interrupted {
-		out["complete"] = "true"
-	}
+	// complete tells a run that finished from an interrupted one that still
+	// recorded how far it got; --report-only treats committed generations
+	// without it (older versions) as incomplete.
+	out := map[string]string{"complete": strconv.FormatBool(!report.Interrupted)}
 	if report.WeakenedChecks != nil {
 		if raw, err := json.Marshal(report.WeakenedChecks); err == nil {
 			out["weakened_checks"] = string(raw)
@@ -2544,6 +2568,18 @@ func (s *session) publishFinalCheckpoint(report *Report) error {
 		}{Key: fmt.Sprintf("%d:%s", i, f.ID), Result: s.snapshot(f)})
 	}
 	return s.journal.PublishFinalWithMeta(items, checkpointReportMeta(report))
+}
+
+// markInterrupted records the counts of a partial report for --report-only. The
+// verdicts are in the journal already. A run that is killed before it gets here
+// leaves no counts, which --report-only shows as at least one incomplete candidate.
+func (s *session) markInterrupted(report *Report) {
+	if s.journal == nil {
+		return
+	}
+	if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(report)); err != nil && s.cfg.Warn != nil {
+		fmt.Fprintf(s.cfg.Warn, "warning: could not save the number of unevaluated candidates to checkpoint %s: %v\n", s.cfg.Checkpoint, err)
+	}
 }
 
 func (s *session) isProvisionalUnchanged(f Finding) bool {
@@ -3989,6 +4025,9 @@ func (s *session) describe(job probeJob, seen analysis.Summary) Finding {
 		f.Mutation = fmt.Sprintf("%s %s %s", site.Left, c.Op, site.Right)
 	}
 	s.identify(&f)
+	if !job.predicted && site.Domain != nil {
+		f.Observed = observedWitness(job, seen)
+	}
 	if job.predicted {
 		f.Status, f.Evidence = "input-gap", "observed"
 		switch {
@@ -4090,7 +4129,7 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 			// Keep the tests that failed: they are the lead to a resource
 			// shared between parallel test processes.
 			f.Status, f.Detail, f.Tests = "unstable", "replay disagreed with baseline observations", run.failed
-			result.failedPkg = bin.pkg
+			result.blame(run, bin.pkg)
 			return result
 		}
 		if run.kind == "passed" && !sameInventory(bin.tests, run.events) {
@@ -4099,13 +4138,13 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 		}
 		if run.kind == "failed" {
 			result.signalKilled = run.signalKilled
-			result.failedPkg = bin.pkg
+			result.blame(run, bin.pkg)
 			f.Status, f.Tests = "killed", run.failed
 			if run.crashed {
 				if run.crashReason != "" {
-					f.Detail = "killed by crash: " + run.crashReason
+					f.Detail = crashKillDetail + ": " + run.crashReason
 				} else {
-					f.Detail = "killed by crash"
+					f.Detail = crashKillDetail
 				}
 			}
 			return result

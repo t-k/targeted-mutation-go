@@ -420,7 +420,7 @@ func TestInactiveSubprocess(t *testing.T) {
 		t.Fatalf("inactive build-tagged test file should not trigger subprocess detection, got:\n%s", warn.String())
 	}
 	// Fallback directory scan must also honor build constraints.
-	if got := dirSubprocessTestFiles(dir, false, ""); len(got) != 0 {
+	if got := dirSubprocessTestFiles(dir, false, "", testFilter{}); len(got) != 0 {
 		t.Fatalf("expected dirSubprocessTestFiles fallback to skip inactive build-tagged file, got %v", got)
 	}
 }

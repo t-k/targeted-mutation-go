@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `--emit-todos` stubs of an `ASSERTION GAP` contain an input that tells the mutant apart also without `--suggest-assertions`, or say that the flag finds it.
+- `--checkpoint` saves the number of unevaluated and incomplete candidates of an interrupted run, so `--report-only` shows the same counts. A run that was killed, or saved by an older version, still shows at least one incomplete candidate.
+
+### Fixed
+
+- A panic in a goroutine no longer marks every unfinished `t.Parallel` test as colliding with other workers, which made the serial recheck run the whole suite for almost every kill. Only the test that crashed is recorded, if the output tells which one it was.
+- Serial reruns of kills that a known collision explains have a time limit: the time the phase would take with `--jobs 1`, but at least two minutes. A warning reports the kills beyond it, and `--checkpoint` keeps them as unconfirmed.
+- `--full` with `--jobs` above 1 no longer prints "not confirmed serially" for tests that do not collide. Kills from probe replays and crashes now take part in the check for colliding tests.
+- `killed` findings no longer list tests that failed only because of another worker.
+- A subprocess test that `--skip-test` or `--test` leaves out completely no longer turns on source rechecks for its package, so `INPUT GAP` findings and their inputs are kept. Helpers, `TestMain`, `init`, variables and subtest expressions still count.
+- `timings` of a phase without any work are exactly `0`.
+
 ## [0.12.0] - 2026-12-23
 
 These fixes can change exit codes: gaps that were missed before now exit with `2`, and the default mode exits with `3` instead of `0` when it skips comparison sites of modules that declare a Go version below 1.18, also if other modules of the workspace were evaluated.

@@ -180,16 +180,19 @@ type Finding struct {
 	Expression   string `json:"expression,omitempty"`
 	// Mutation is the replacement text. It is empty for rules that delete code,
 	// so JSON always has the key; MutationText describes those cases.
-	Mutation         string            `json:"mutation"`
-	Rule             string            `json:"rule,omitempty"`
-	RuleCategory     string            `json:"rule_category,omitempty"`
-	PkgQualifier     string            `json:"pkg_qualifier,omitempty"`
-	Detail           string            `json:"detail,omitempty"`
-	Packages         []string          `json:"packages,omitempty"`
-	Tests            []string          `json:"tests,omitempty"`
-	Interval         []string          `json:"threshold_interval,omitempty"`
-	DisplayInterval  []string          `json:"display_interval,omitempty"`
-	Witness          *Witness          `json:"witness,omitempty"`
+	Mutation        string   `json:"mutation"`
+	Rule            string   `json:"rule,omitempty"`
+	RuleCategory    string   `json:"rule_category,omitempty"`
+	PkgQualifier    string   `json:"pkg_qualifier,omitempty"`
+	Detail          string   `json:"detail,omitempty"`
+	Packages        []string `json:"packages,omitempty"`
+	Tests           []string `json:"tests,omitempty"`
+	Interval        []string `json:"threshold_interval,omitempty"`
+	DisplayInterval []string `json:"display_interval,omitempty"`
+	Witness         *Witness `json:"witness,omitempty"`
+	// Observed is an input that tests already pass and that tells an assertion
+	// gap apart. Reports show it only once --suggest-assertions named the tests.
+	Observed         *Witness          `json:"-"`
 	SourceWitness    *SourceWitness    `json:"source_witness,omitempty"`
 	LikelyEquivalent *LikelyEquivalent `json:"likely_equivalent,omitempty"`
 }

@@ -251,7 +251,8 @@ func (s *session) resolveTestPackageDeps(ctx context.Context) (map[string]bool, 
 // calling os.StartProcess/syscall.ForkExec, or testing a `main` package via
 // os/exec). Go's -coverprofile on the parent test binary does not capture
 // coverage from child processes, so coverage-only source pruning must be
-// disabled for these packages.
+// disabled for these packages. Test functions that --test or --skip-test leave
+// out completely do not count.
 //
 // Only mutation target packages (s.packages) are marked affected; standard
 // library packages and external/non-target dependencies are excluded.
@@ -270,6 +271,7 @@ func (s *session) detectSubprocessTestedPackages() (map[string]bool, []string) {
 	if len(targetPkgs) == 0 {
 		return nil, nil
 	}
+	filter := newTestFilter(s.cfg.TestRun, s.cfg.SkipTest)
 	subprocessFilesByPkg := make(map[string][]string)
 	for _, tp := range s.testPackages {
 		if tp.Dir == "" || tp.Path == "" {
@@ -278,9 +280,9 @@ func (s *session) detectSubprocessTestedPackages() (map[string]bool, []string) {
 		isMainPkg := tp.Name == "main" || mainTargetPkgs[tp.Path]
 		var files []string
 		if s.activeTestFiles != nil {
-			files = filterSubprocessTestFiles(s.activeTestFiles[tp.Path], isMainPkg)
+			files = filterSubprocessTestFiles(s.activeTestFiles[tp.Path], isMainPkg, filter)
 		} else {
-			files = dirSubprocessTestFiles(tp.Dir, isMainPkg, s.cfg.Tags)
+			files = dirSubprocessTestFiles(tp.Dir, isMainPkg, s.cfg.Tags, filter)
 		}
 		if len(files) > 0 {
 			subprocessFilesByPkg[tp.Path] = files
@@ -324,7 +326,7 @@ func (s *session) detectSubprocessTestedPackages() (map[string]bool, []string) {
 	return affected, triggers
 }
 
-func filterSubprocessTestFiles(paths []string, isMainPkg bool) []string {
+func filterSubprocessTestFiles(paths []string, isMainPkg bool, filter testFilter) []string {
 	if len(paths) == 0 {
 		return nil
 	}
@@ -350,6 +352,11 @@ func filterSubprocessTestFiles(paths []string, isMainPkg bool) []string {
 			}
 		}
 	}
+	files := make([]*ast.File, len(parsed))
+	for i, pf := range parsed {
+		files[i] = pf.file
+	}
+	removeExcludedTests(files, filter)
 	var matches []string
 	for _, pf := range parsed {
 		if fileHasSubprocessTest(pf.file, isMainPkg, pkgHasExecImport) {
@@ -359,7 +366,7 @@ func filterSubprocessTestFiles(paths []string, isMainPkg bool) []string {
 	return matches
 }
 
-func dirSubprocessTestFiles(dir string, isMainPkg bool, tags string) []string {
+func dirSubprocessTestFiles(dir string, isMainPkg bool, tags string, filter testFilter) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -378,7 +385,7 @@ func dirSubprocessTestFiles(dir string, isMainPkg bool, tags string) []string {
 		}
 		paths = append(paths, filepath.Join(dir, entry.Name()))
 	}
-	return filterSubprocessTestFiles(paths, isMainPkg)
+	return filterSubprocessTestFiles(paths, isMainPkg, filter)
 }
 
 func fileHasSubprocessTest(file *ast.File, isMainPkg, pkgHasExecImport bool) bool {
