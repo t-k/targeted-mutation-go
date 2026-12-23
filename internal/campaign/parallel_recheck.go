@@ -30,6 +30,24 @@ const (
 	confirmBudgetShare = 10
 )
 
+// minRerunBudget keeps short phases from leaving explained kills unconfirmed.
+const minRerunBudget = 2 * time.Minute
+
+// rerunLimitDetail explains the unstable verdict of a kill beyond rerunBudget.
+const rerunLimitDetail = "killed only by tests that collide with other workers, and not confirmed serially within the limit for reruns; pass --jobs 1 to evaluate it without other workers"
+
+// rerunBudget bounds the time one phase spends on evaluating kills again that a
+// known collision explains: the phase times the number of workers. This is only
+// an estimate of --jobs 1, because colliding tests end a parallel run early and
+// resumed kills take no time. Without a rerun such a kill may be false, so the
+// kills beyond the limit are reported as unstable.
+func (s *session) rerunBudget(phase time.Duration) time.Duration {
+	if s.cfg.RerunLimit != 0 {
+		return s.cfg.RerunLimit
+	}
+	return max(minRerunBudget, phase*time.Duration(s.cfg.Jobs))
+}
+
 // recheckJob describes how to evaluate one candidate again. confirm gets a
 // session whose test selection is narrowed to the tests that failed.
 type recheckJob struct {
@@ -44,14 +62,19 @@ type recheckJob struct {
 type collisionLog struct {
 	mu      sync.Mutex
 	changed int
+	// crashed counts changed verdicts from crashes that no test can be blamed for.
+	crashed int
 	tests   map[string]bool
 }
 
-func (c *collisionLog) add(tests []string) {
+func (c *collisionLog) add(tests []string, unattributed bool) {
 	c.suspect(tests)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.changed++
+	if unattributed {
+		c.crashed++
+	}
 }
 
 // suspect records colliding tests before any verdict is known to have changed.
@@ -75,6 +98,16 @@ func (c *collisionLog) explains(tests []string) bool {
 	return len(names) != 0 && !slices.ContainsFunc(names, func(name string) bool { return !c.tests[name] })
 }
 
+// without returns the tests that are not known to collide.
+func (c *collisionLog) without(tests []string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(tests), func(test string) bool {
+		name, _, _ := strings.Cut(test, "/")
+		return c.tests[name]
+	})
+}
+
 // warn prints at most one line per campaign.
 func (c *collisionLog) warn(out io.Writer, jobs int) {
 	c.mu.Lock()
@@ -83,6 +116,9 @@ func (c *collisionLog) warn(out io.Writer, jobs int) {
 		return
 	}
 	names := "no failing test was recorded"
+	if c.crashed != 0 {
+		names = "a test process crashed and did not tell which test caused it"
+	}
 	if len(c.tests) != 0 {
 		names = "failed only in parallel: " + summarizeList(slices.Sorted(maps.Keys(c.tests)), 5)
 	}
@@ -112,19 +148,126 @@ func inconclusiveInParallel(status string) bool {
 // within a time budget, the failing tests of the other kills. Kills are sampled
 // so that each failing test is confirmed once before any of them is confirmed
 // again; the tests of kills the budget does not reach are checked together by
-// findCollidingTests. A kill that this check cannot vouch for stays provisional in
-// the checkpoint, so a later run evaluates or confirms it again. It stops silently
-// when ctx is done; the caller reports the partial campaign.
+// findCollidingTests. The kills of colliding tests have a larger budget of their
+// own; those beyond it become unstable, because nothing supports them. A kill that
+// neither a rerun nor the check can vouch for stays provisional in the checkpoint,
+// so a later run evaluates or confirms it again. It stops silently when ctx is
+// done; the caller reports the partial campaign.
 func (s *session) recheckParallelResults(ctx context.Context, phase time.Duration, results []sourceResult, job func(int) recheckJob) error {
-	if s.cfg.Jobs <= 1 {
+	inconclusive, kills, ok := s.selectRechecks(results)
+	if !ok {
 		return nil
 	}
+	progress := startProgress(s.cfg.Warn, "serial rechecks of parallel verdicts", len(inconclusive)+len(kills))
+	defer progress.stop()
+	for _, i := range inconclusive {
+		if err := s.rerunSerially(ctx, &results[i], job(i)); err != nil || ctx.Err() != nil {
+			return err
+		}
+		progress.record(results[i].finding.Status)
+	}
+	budget := max(minConfirmBudget, phase/confirmBudgetShare)
+	start := time.Now()
+	rerunLimit, rerunSpent := s.rerunBudget(phase), time.Duration(0)
+	var skipped []*sourceResult
+	for position, kill := range killConfirmationOrder(results, kills) {
+		i := kill.index
+		explained := s.collisions.explains(results[i].accused())
+		if explained && rerunSpent >= rerunLimit {
+			continue // reported below
+		}
+		// The first few tests are confirmed even if one confirmation takes
+		// longer than the budget, as with slow builds of source mutations.
+		if !explained && time.Since(start) >= budget && (kill.round != 0 || position >= s.cfg.Jobs) {
+			skipped = append(skipped, &results[i])
+			continue // a later kill may still be explained by a known collision
+		}
+		began := time.Now()
+		if err := s.confirmKill(ctx, &results[i], job(i)); err != nil || ctx.Err() != nil {
+			return err
+		}
+		if explained {
+			rerunSpent += time.Since(began)
+		}
+		progress.record(results[i].finding.Status)
+	}
+	unchecked, err := s.findCollidingTests(ctx, skipped)
+	if err != nil || ctx.Err() != nil {
+		return err
+	}
+	// Collisions found late also cast doubt on kills that were skipped or
+	// passed over earlier.
+	for again := true; again; {
+		again = false
+		for _, i := range kills {
+			r := &results[i]
+			if r.serial || r.finding.Status != "killed" || rerunSpent >= rerunLimit || !s.collisions.explains(r.accused()) {
+				continue
+			}
+			began := time.Now()
+			if err := s.rerunSerially(ctx, r, job(i)); err != nil || ctx.Err() != nil {
+				return err
+			}
+			rerunSpent += time.Since(began)
+			again = true
+		}
+	}
+	unconfirmed := make(map[int]bool)
+	doubtful := make(map[failingTest]bool)
+	explained := 0
+	for _, i := range kills {
+		r := &results[i]
+		if r.serial || r.finding.Status != "killed" {
+			continue
+		}
+		if s.collisions.explains(r.accused()) {
+			// An unstable verdict is never saved, so the checkpoint keeps the
+			// provisional kill and a later run tries again.
+			r.finding.Status, r.finding.Detail = "unstable", rerunLimitDetail
+			explained++
+			continue
+		}
+		for _, test := range failingTests(r) {
+			if unchecked[test] {
+				unconfirmed[i], doubtful[test] = true, true
+			}
+		}
+		// Other tests keep the verdict; those that collide do not support it.
+		if tests := s.collisions.without(r.finding.Tests); len(tests) != 0 {
+			r.finding.Tests = tests
+		}
+	}
+	progress.stop()
+	if explained != 0 && s.cfg.Warn != nil {
+		fmt.Fprintf(s.cfg.Warn, "warning: %d kill(s) made only by tests that collide with other workers were not rerun serially within %s; they are reported as unstable, which makes the run incomplete. Pass --jobs 1, or leave the colliding tests out with --skip-test\n",
+			explained, rerunLimit.Round(time.Millisecond))
+	}
+	if len(doubtful) != 0 && s.cfg.Warn != nil {
+		fmt.Fprintf(s.cfg.Warn, "note: the failures of %d test(s) that killed mutants with --jobs %d were not confirmed serially within %s; if tests share a fixed port or file, compare with --jobs 1\n",
+			len(doubtful), s.cfg.Jobs, budget.Round(time.Millisecond))
+	}
+	for i := range results {
+		if results[i].provisional && !unconfirmed[i] {
+			if err := s.settle(&results[i], job(i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// selectRechecks returns the verdicts that recheckParallelResults evaluates again
+// and the kills that it confirms. ok is false if there is nothing to settle: no
+// other workers ran, or the campaign stops at an error.
+func (s *session) selectRechecks(results []sourceResult) (inconclusive, kills []int, ok bool) {
+	if s.cfg.Jobs <= 1 {
+		return nil, nil, false
+	}
 	fresh := 0
-	var inconclusive, kills []int
 	for i := range results {
 		r := &results[i]
 		if r.err != nil {
-			return nil // the caller stops at this error
+			return nil, nil, false
 		}
 		if r.finding.Status != "" && !r.resumed {
 			fresh++
@@ -148,74 +291,27 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 			return true
 		})
 	}
-	progress := startProgress(s.cfg.Warn, "serial rechecks of parallel verdicts", len(inconclusive)+len(kills))
-	defer progress.stop()
-	for _, i := range inconclusive {
-		if err := s.rerunSerially(ctx, &results[i], job(i)); err != nil || ctx.Err() != nil {
-			return err
-		}
-		progress.record(results[i].finding.Status)
-	}
-	budget := max(minConfirmBudget, phase/confirmBudgetShare)
-	start := time.Now()
-	var skipped []*sourceResult
-	for position, kill := range killConfirmationOrder(results, kills) {
-		i := kill.index
-		// The first few tests are confirmed even if one confirmation takes
-		// longer than the budget, as with slow builds of source mutations.
-		if !s.collisions.explains(results[i].finding.Tests) && time.Since(start) >= budget && (kill.round != 0 || position >= s.cfg.Jobs) {
-			skipped = append(skipped, &results[i])
-			continue // a later kill may still be explained by a known collision
-		}
-		if err := s.confirmKill(ctx, &results[i], job(i)); err != nil || ctx.Err() != nil {
-			return err
-		}
-		progress.record(results[i].finding.Status)
-	}
-	unchecked, err := s.findCollidingTests(ctx, skipped)
-	if err != nil || ctx.Err() != nil {
-		return err
-	}
-	// Collisions found late also cast doubt on kills that were skipped or
-	// passed over earlier.
-	for again := true; again; {
-		again = false
-		for _, i := range kills {
-			r := &results[i]
-			if r.serial || r.finding.Status != "killed" || !s.collisions.explains(r.finding.Tests) {
-				continue
-			}
-			if err := s.rerunSerially(ctx, r, job(i)); err != nil || ctx.Err() != nil {
-				return err
-			}
-			again = true
-		}
-	}
-	unconfirmed := make(map[int]bool)
-	doubtful := make(map[failingTest]bool)
-	for _, i := range kills {
-		if results[i].serial || results[i].finding.Status != "killed" {
-			continue
-		}
-		for _, test := range failingTests(&results[i]) {
-			if unchecked[test] {
-				unconfirmed[i], doubtful[test] = true, true
+	return inconclusive, kills, true
+}
+
+// needsRecheck reports whether the recheck phase has anything to run: a parallel
+// verdict to confirm, or a timeout that no serial run confirmed.
+func (s *session) needsRecheck(results []sourceResult) bool {
+	inconclusive, kills, _ := s.selectRechecks(results)
+	return len(inconclusive)+len(kills)+s.countTimeoutRechecks(results) != 0
+}
+
+// countTimeoutRechecks counts the parallel timeouts to evaluate again serially.
+func (s *session) countTimeoutRechecks(results []sourceResult) int {
+	count := 0
+	if s.cfg.TimeoutRecheck == "serial" && s.cfg.Jobs > 1 {
+		for i := range results {
+			if results[i].finding.Status == "timeout" && !results[i].resumed && !results[i].serial {
+				count++
 			}
 		}
 	}
-	progress.stop()
-	if len(doubtful) != 0 && s.cfg.Warn != nil {
-		fmt.Fprintf(s.cfg.Warn, "note: the failures of %d test(s) that killed mutants with --jobs %d were not confirmed serially within %s; if tests share a fixed port or file, compare with --jobs 1\n",
-			len(doubtful), s.cfg.Jobs, budget.Round(time.Millisecond))
-	}
-	for i := range results {
-		if results[i].provisional && !unconfirmed[i] {
-			if err := s.settle(&results[i], job(i)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return count
 }
 
 // failingTest is a top-level test of a package. An empty name stands for a crash
@@ -224,7 +320,7 @@ type failingTest struct{ pkg, name string }
 
 // failingTests lists what the kill r rests on. It is never empty.
 func failingTests(r *sourceResult) []failingTest {
-	names := topLevelTests(r.finding.Tests)
+	names := r.accused()
 	if len(names) == 0 {
 		names = []string{""}
 	}
@@ -245,7 +341,7 @@ func (s *session) findCollidingTests(ctx context.Context, kills []*sourceResult)
 	unchecked := make(map[failingTest]bool)
 	byPackage := make(map[string][]string)
 	for _, r := range kills {
-		if s.collisions.explains(r.finding.Tests) {
+		if s.collisions.explains(r.accused()) {
 			continue
 		}
 		for _, test := range failingTests(r) {
@@ -278,7 +374,7 @@ func (s *session) findCollidingTests(ctx context.Context, kills []*sourceResult)
 				return s.runBinaryOptions(ctx, bin, "", "", pattern, false)
 			}) {
 				if run.kind == "failed" {
-					s.collisions.suspect(run.failed)
+					s.collisions.suspect(failuresOf(run))
 				}
 				skip(slices.DeleteFunc(slices.Clone(batch), func(name string) bool { return finishedIn(run, name) }))
 			}
@@ -288,14 +384,26 @@ func (s *session) findCollidingTests(ctx context.Context, kills []*sourceResult)
 	return unchecked, nil
 }
 
+// failuresOf returns the tests that failed by themselves. A crash also ends the
+// tests that were running or waiting next to the one that crashed.
+func failuresOf(run commandResult) []string {
+	if run.crashed {
+		return run.culprits
+	}
+	return run.failed
+}
+
 // finishedIn reports whether a run of a test binary says anything about the
-// named test: a timeout or an error does not, nor does a crash of another test
-// that ended the process first.
+// named test: a timeout or an error does not, nor does a crash that ended the
+// process before the test, or a goroutine that the test had left behind.
 func finishedIn(run commandResult, name string) bool {
 	if run.kind != "passed" && run.kind != "failed" {
 		return false
 	}
-	return name == "" || slices.Contains(run.failed, name) || slices.ContainsFunc([]string{"pass:", "fail:", "skip:"}, func(action string) bool {
+	if slices.Contains(run.leaked, name) {
+		return false // its goroutine crashed after it had passed
+	}
+	return name == "" || slices.Contains(failuresOf(run), name) || slices.ContainsFunc([]string{"pass:", "fail:", "skip:"}, func(action string) bool {
 		return slices.Contains(run.events, action+name)
 	})
 }
@@ -350,7 +458,7 @@ func killConfirmationOrder(results []sourceResult, kills []int) []rankedKill {
 	rounds := make(map[string]int)
 	order := make([]rankedKill, 0, len(kills))
 	for _, i := range kills {
-		key := results[i].failedPkg + "\x00" + strings.Join(topLevelTests(results[i].finding.Tests), "\x00")
+		key := results[i].failedPkg + "\x00" + strings.Join(results[i].accused(), "\x00")
 		order = append(order, rankedKill{index: i, round: rounds[key]})
 		rounds[key]++
 	}
@@ -365,11 +473,11 @@ func (s *session) serialSession() *session {
 	return &serial
 }
 
-// confirmKill runs only the tests that killed the candidate. If they fail again
-// without other workers, the kill stands as recorded; otherwise the whole
-// candidate is evaluated again.
+// confirmKill runs only the tests that killed the candidate. If some of them fail
+// again without other workers, the kill stands and rests on those; otherwise the
+// whole candidate is evaluated again.
 func (s *session) confirmKill(ctx context.Context, r *sourceResult, job recheckJob) error {
-	names := topLevelTests(r.finding.Tests)
+	names := r.accused()
 	// A --test filter with subtests cannot be narrowed to top-level names.
 	if job.confirm != nil && !strings.Contains(s.cfg.TestRun, "/") && !s.collisions.explains(names) {
 		narrowed := s.serialSession()
@@ -383,13 +491,16 @@ func (s *session) confirmKill(ctx context.Context, r *sourceResult, job recheckJ
 		}
 		if confirmed.finding.Status == "killed" {
 			r.serial = true
+			if len(confirmed.finding.Tests) != 0 {
+				r.finding.Tests = confirmed.finding.Tests
+			}
 			return s.settle(r, job)
 		}
 		// Another test may still kill this mutant, which leaves its verdict
 		// unchanged, but these tests failed only because of other workers. A
 		// passing run is "unstable" when it lacks the tests left out here.
 		if passed := confirmed.finding; len(passed.Tests) == 0 && (checkpointVerdict(passed.Status) || passed.Status == "unstable") {
-			s.collisions.suspect(names)
+			s.collisions.suspect(r.colliders())
 		}
 	}
 	return s.rerunSerially(ctx, r, job)
@@ -417,9 +528,9 @@ func (s *session) rerunSerially(ctx context.Context, r *sourceResult, job rechec
 	}
 	if collided(r.finding, again.finding) {
 		// A test that also fails serially is evidence against the mutant.
-		s.collisions.add(slices.DeleteFunc(topLevelTests(r.finding.Tests), func(name string) bool {
+		s.collisions.add(slices.DeleteFunc(slices.Clone(r.colliders()), func(name string) bool {
 			return slices.Contains(topLevelTests(again.finding.Tests), name)
-		}))
+		}), r.unattributed)
 	}
 	again.runs += r.runs
 	again.replays += r.replays

@@ -1,0 +1,4 @@
+# Whether --test and --skip-test leave a subprocess test out of the detection (v0.12.1)
+Place: test, example, fuzz, benchmark, testmain, helper, method, init, variable, mentioned, two-packages
+Filter: none, skip, skip-other, skip-subtest, select, select-other, select-subtest
+Launch: go-command, program, main-package

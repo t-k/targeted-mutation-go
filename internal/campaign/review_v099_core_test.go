@@ -291,13 +291,17 @@ func TestReviewV099ReportOnlyCompletionPICT(t *testing.T) {
 			if marker == "complete" {
 				meta["complete"] = "true"
 			}
+			if marker == "interrupted" {
+				meta["complete"] = "false"
+			}
 			if unevaluated == "positive" {
 				meta["unevaluated"] = "4"
 			}
 			saved := checkpointFinding{Finding: Finding{ID: "id-1", Status: "killed", File: "a.go", Line: 1}, ProvisionalUnchanged: provisional == "some"}
 			path := filepath.Join(t.TempDir(), "cp.jsonl")
 			writeReportOnlyJournal(t, path, []checkpointFinding{saved}, latest, meta)
-			report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"./..."}, Checkpoint: path, ReportOnly: true, Warn: &bytes.Buffer{}})
+			var warn bytes.Buffer
+			report, err := Run(context.Background(), Config{Dir: dir, Patterns: []string{"./..."}, Checkpoint: path, ReportOnly: true, Warn: &warn})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -307,6 +311,9 @@ func TestReviewV099ReportOnlyCompletionPICT(t *testing.T) {
 			}
 			if unevaluated == "positive" && report.Unevaluated != 4 && latest == "committed" {
 				t.Fatalf("recorded unevaluated count not restored: %d", report.Unevaluated)
+			}
+			if interrupted := latest != "committed" || marker == "interrupted"; strings.Contains(warn.String(), "was interrupted") != interrupted {
+				t.Fatalf("interrupted %t, but the warning is %q", interrupted, &warn)
 			}
 			if len(report.Findings) == 0 && saved.Status != "killed" {
 				t.Fatal("cached verdict missing")

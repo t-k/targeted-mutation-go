@@ -92,3 +92,73 @@ func TestBatch3TodosContainInputHints(t *testing.T) {
 		t.Errorf("stub repeats a tool diagnostic:\n%s", data)
 	}
 }
+
+// semver: without --suggest-assertions, the stub of an assertion gap still says
+// which input tells the mutant apart, or how to find it.
+func TestTodosExplainAssertionGaps(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.org/todo\n\ngo 1.26.0\n",
+		"limit.go": `package todo
+
+type Box struct{ size int }
+
+func Limit(n int) bool { return n > 5 }
+
+func (b Box) Full() bool { return b.size > 7 }
+
+func Less(a, b int) bool { return a < b }
+`,
+		"limit_test.go": `package todo
+
+import "testing"
+
+func TestLimit(t *testing.T) {
+	if Limit(5) || !Limit(100) {
+		t.Fatal("limit")
+	}
+	_ = Limit(6)
+	if (Box{7}).Full() || !(Box{100}).Full() {
+		t.Fatal("full")
+	}
+	_ = Box{8}.Full()
+	if !Less(1, 2) || Less(2, 1) {
+		t.Fatal("less")
+	}
+	_ = Less(3, 3)
+}
+`})
+	run := func(name string, args ...string) (string, string) {
+		path := filepath.Join(t.TempDir(), name+"_test.go")
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), append([]string{"analyze", "--dir", dir, "--format", "json", "--emit-todos", path}, append(args, ".")...), &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("exit %d:\n%s%s", code, &stdout, &stderr)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data), stdout.String()
+	}
+	checkpoint := filepath.Join(t.TempDir(), "run.jsonl")
+	for _, pass := range []string{"first run", "resumed run"} {
+		todos, report := run("plain", "--checkpoint", checkpoint)
+		for _, want := range []string{
+			"// ASSERTION GAP at limit.go:5",
+			"// add a check for Limit(6) == true (mutant: false)\n// a test already uses this input; pass --suggest-assertions to find it\n",
+			"// distinguishing operand: b.size = 8 (original: true, mutant: false)\n// a test already uses this input; pass --suggest-assertions to find it\n",
+			"// pass --suggest-assertions to find the distinguishing input and the tests that use it\n",
+		} {
+			if !strings.Contains(todos, want) {
+				t.Errorf("%s: missing %q in:\n%s", pass, want, todos)
+			}
+		}
+		if strings.Contains(report, `"input": "6"`) || strings.Contains(report, "Observed") {
+			t.Errorf("%s: the JSON report changed:\n%s", pass, report)
+		}
+	}
+	if todos, _ := run("suggested", "--suggest-assertions"); strings.Contains(todos, "pass --suggest-assertions") || !strings.Contains(todos, "source tests: TestLimit") {
+		t.Errorf("--suggest-assertions already answers the hint:\n%s", todos)
+	}
+}

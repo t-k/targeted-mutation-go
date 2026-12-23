@@ -332,7 +332,7 @@ func TestDogfoodV094BlockCommentIgnoredInBuildConstraintAndSplitSubprocess(t *te
 	bPath := filepath.Join(dir, "b_test.go")
 	fixture(t, dir, "a_test.go", "package p\n\nimport \"os\"\n\nfunc helper() string { return os.Args[0] }\n")
 	fixture(t, dir, "b_test.go", "package p\n\nimport \"os/exec\"\n\nfunc spawn(bin string) *exec.Cmd { return exec.Command(bin) }\n")
-	matches := filterSubprocessTestFiles([]string{aPath, bPath}, false)
+	matches := filterSubprocessTestFiles([]string{aPath, bPath}, false, testFilter{})
 	if len(matches) == 0 {
 		t.Fatal("expected split-file os.Args[0] + os/exec helper to be detected as subprocess test")
 	}

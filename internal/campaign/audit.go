@@ -95,9 +95,9 @@ func (s *session) auditCandidates(probes []probeJob, completed []sourceResult, s
 	return candidates
 }
 
-// auditProbes checks a sample of the probe verdicts with real source edits.
-func (s *session) auditProbes(ctx context.Context, report *Report, probes []probeJob, completed []sourceResult, sourceCompleted []sourceResult, baseline commandResult) error {
-	for _, candidate := range auditSample(s.auditCandidates(probes, completed, sourceCompleted), s.cfg.Audit) {
+// auditProbes checks the sampled probe verdicts with real source edits.
+func (s *session) auditProbes(ctx context.Context, report *Report, sample []auditCandidate, baseline commandResult) error {
+	for _, candidate := range sample {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

@@ -135,7 +135,7 @@ mutants = {
     ),
     "tests that pass alone are colliders": (
         "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckLearnsFromUnchangedVerdicts$",
-        "\t\t\ts.collisions.suspect(names)\n", "",
+        "\t\t\ts.collisions.suspect(r.colliders())\n", "",
     ),
     "kills beyond the budget are checked for collisions": (
         "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckFindsCollidersBeyondBudget$",
@@ -188,6 +188,107 @@ mutants = {
     "formatted program names may be executed": (
         "internal/campaign/coverage.go", "./internal/campaign", "^TestBatch3ProgramNameReadsAreNotSubprocessTests$",
         "if isTestingValue(receiver, testingNames) {", "if true {",
+    ),
+    "a crash next to waiting tests has no culprit": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashCulpritPICT$",
+        'case named == "" && len(inflight) == 1:\n\t\t\tculprits = append(culprits, inflight...)',
+        'case named == "" && len(inflight) != 0:\n\t\t\tculprits = append(culprits, inflight[0])',
+    ),
+    "finished tests are no crash culprits": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrash(CulpritPICT|IsTracedOnlyToUnfinishedTests)$",
+        "case slices.Contains(inflight, named):", "case slices.Contains(started[pkg], named):",
+    ),
+    "a stack without a running test has no culprit": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashIsTracedOnlyToUnfinishedTests$",
+        'case named == "" && len(inflight) == 1:', "case len(inflight) == 1:",
+    ),
+    "a leaked crash rests on its launcher": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestLeakedCrashIsConfirmedWithItsLauncher$",
+        "slices.Concat(r.finding.Tests, r.leaked)", "r.finding.Tests",
+    ),
+    "a leaked crash does not vouch for its launcher": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestLeakedCrashIsConfirmedWithItsLauncher$",
+        "if slices.Contains(run.leaked, name) {", "if false {",
+    ),
+    "a resumed kill remembers the leaked crash": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestLeakedCrashIsConfirmedWithItsLauncher$",
+        "entry.Unattributed, entry.Leaked = result.unattributed, result.leaked", "_ = entry",
+    ),
+    "a crash is traced through its stack": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashCulpritPICT$",
+        "stack.test = match[1]", "_ = match",
+    ),
+    "only the first goroutine of a dump crashed": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashStackReadsOnlyTheCrashedGoroutine$",
+        "if stack.dumps != 1 || stack.test", "if stack.dumps == 0 || stack.test",
+    ),
+    "a crash without a culprit incriminates no test": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestCrashDoesNotIncriminateWaitingTests$",
+        "\tif r.unattributed {\n", "\tif false {\n",
+    ),
+    "a crash leaves other tests unchecked": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestCrashLeavesOtherTestsUnchecked$",
+        "slices.Contains(failuresOf(run), name)", "slices.Contains(run.failed, name)",
+    ),
+    "explained kills are rerun within a limit": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestExplainedKillsHaveARerunLimit$",
+        "if explained && rerunSpent >= rerunLimit {", "if false {",
+    ),
+    "kills explained late are rerun within a limit": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestExplainedKillsHaveARerunLimit$",
+        "rerunSpent >= rerunLimit || !s.collisions", "!s.collisions",
+    ),
+    "explained kills beyond the limit stay provisional": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestExplainedKillsHaveARerunLimit$",
+        'case "killed", "non-viable", "input-gap"', 'case "killed", "unstable", "non-viable", "input-gap"',
+    ),
+    "explained kills beyond the limit are unstable": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^Test(ExplainedKillsHaveARerunLimit|KillsBeyondTheRerunLimitMakeTheRunIncomplete)$",
+        'r.finding.Status, r.finding.Detail = "unstable", rerunLimitDetail', "_ = rerunLimitDetail",
+    ),
+    "test expressions treat all white space alike": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestTestFilterReadsExpressionsLikeGoTest$",
+        "case unicode.IsSpace(r):", "case unicode.IsSpace(r) && r == ' ':",
+    ),
+    "an early interrupt keeps the last report": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestEarlyInterruptKeepsTheLastReport$",
+        "if s.journal == nil || s.journal.OnlyEarlierRuns() {", "if s.journal == nil {",
+    ),
+    "a new checkpoint saves the counts of an early interrupt": (
+        "internal/checkpoint/journal.go", "./internal/campaign", "^TestEarlyInterruptKeepsTheLastReport$",
+        "if j.gen == 1 && len(j.results) == 0 {", "if false {",
+    ),
+    "confirmed kills name the tests that failed again": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestKilledFindingsDoNotNameColliders$",
+        "r.finding.Tests = confirmed.finding.Tests", "_ = confirmed",
+    ),
+    "unconfirmed kills do not name known colliders": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestKilledFindingsDoNotNameColliders$",
+        "r.finding.Tests = tests", "_ = tests",
+    ),
+    "full replays keep the package that failed": (
+        "internal/campaign/source.go", "./internal/campaign", "^TestFullReplayKillsAreCheckedForCollisions$",
+        "\tresult.blameLike(replayed)\n", "",
+    ),
+    "subtest expressions leave out no top-level test": (
+        "internal/campaign/test_filter.go", "./internal/campaign", "^Test(SubprocessFilterPICT|TestFilterReadsExpressionsLikeGoTest)$",
+        'if expr == "" || strings.Contains(expr, "/") {', 'if expr == "" {',
+    ),
+    "test functions that other code calls may run": (
+        "internal/campaign/test_filter.go", "./internal/campaign", "^TestSubprocessFilterPICT$",
+        "mentions[fn.Name.Name] != 1 || ", "",
+    ),
+    "an interrupted run saves its counts": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestInterruptedRunKeepsItsCounts$",
+        "\tif s.journal == nil || s.journal.OnlyEarlierRuns() {\n", "\tif true {\n",
+    ),
+    "idle phases take no time": (
+        "internal/campaign/timings.go", "./internal/campaign", "^TestIdlePhasesTakeNoTime$",
+        "if !hasWork {", "if false {",
+    ),
+    "assertion gap stubs contain the known input": (
+        "internal/cli/todos.go", "./internal/cli", "^TestTodosExplainAssertionGaps$",
+        "if g.Observed != nil {", "if false {",
     ),
 }
 

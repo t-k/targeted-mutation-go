@@ -3,7 +3,9 @@ committed	complete	zero	none
 uncommitted	absent	zero	none
 committed	absent	zero	none
 committed	complete	positive	none
-legacy-ungenerated	absent	positive	some
-committed	complete	zero	some
-legacy-ungenerated	absent	zero	none
+committed	interrupted	positive	none
 uncommitted	absent	positive	some
+legacy-ungenerated	absent	zero	none
+committed	complete	zero	some
+committed	interrupted	zero	some
+legacy-ungenerated	absent	positive	some

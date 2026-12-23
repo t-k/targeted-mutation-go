@@ -103,6 +103,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 	}
 	result.finding = replayed.finding
 	result.signalKilled = replayed.signalKilled
+	result.blameLike(replayed)
 	if result.finding.Status == "assertion-gap" {
 		result.finding.Status = "source-survivor"
 	}
@@ -367,13 +368,13 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 		}
 	case run.kind == "failed":
 		result.signalKilled = run.signalKilled
-		result.failedPkg = singleFailedPackage(run)
+		result.blame(run, singleFailedPackage(run))
 		f.Status, f.Tests = "killed", run.failed
 		if run.crashed {
 			if run.crashReason != "" {
-				f.Detail = "killed by crash: " + run.crashReason
+				f.Detail = crashKillDetail + ": " + run.crashReason
 			} else {
-				f.Detail = "killed by crash"
+				f.Detail = crashKillDetail
 			}
 		}
 	case run.kind == "build-error" && job.edit != nil:
@@ -427,14 +428,21 @@ func transientBuildDetail(baseline, run commandResult) string {
 	return detail
 }
 
+// singleFailedPackage returns the only package with a failed test. A crash leaves
+// no failed test behind, so then it is the only package that failed.
 func singleFailedPackage(run commandResult) string {
-	if len(run.pkgFailedTests) != 1 {
+	failed := slices.Collect(maps.Keys(run.pkgFailedTests))
+	if len(failed) == 0 {
+		for pkg, state := range run.packages {
+			if state == "fail" {
+				failed = append(failed, pkg)
+			}
+		}
+	}
+	if len(failed) != 1 {
 		return ""
 	}
-	for pkg := range run.pkgFailedTests {
-		return pkg
-	}
-	return ""
+	return failed[0]
 }
 
 func (s *session) relevantTestPackages(pkgPath string, baseline commandResult) []string {

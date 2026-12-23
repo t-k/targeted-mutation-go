@@ -3,3 +3,4 @@ committed	complete	zero	none
 uncommitted	absent	zero	none
 committed	absent	zero	none
 committed	complete	positive	none
+committed	interrupted	positive	none

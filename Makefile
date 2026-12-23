@@ -69,6 +69,9 @@ check-tla:
 	check_neg ParallelRecheckTimeoutSave ParallelRecheck SettledRecordsAreTrue; \
 	check_neg ParallelRecheckSerialResume ParallelRecheck SerialVerdicts; \
 	check_neg ParallelRecheckSettleUnconfirmed ParallelRecheck SettledRecordsAreTrue; \
+	check_neg ParallelRecheckBlameBystanders ParallelRecheck OnlyCollidersKnown; \
+	check_neg ParallelRecheckNoRerunLimit ParallelRecheck RerunsWithinLimit; \
+	check_neg ParallelRecheckKilledBeyondLimit ParallelRecheck ExplainedKillsAreConfirmed; \
 	check_neg ProcessRetryAnyPanic ProcessRetry NoFalseKillBeforeTestStart
 
 check: vet test check-pict check-mutants check-tla

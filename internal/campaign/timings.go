@@ -54,6 +54,15 @@ func (c *phaseClock) enter(phase *float64) {
 	c.current, c.switched = phase, now
 }
 
+// enterIf starts the given phase if it has work to do, so the time of a phase
+// that did not run stays exactly 0.
+func (c *phaseClock) enterIf(hasWork bool, phase *float64) {
+	if !hasWork {
+		phase = nil
+	}
+	c.enter(phase)
+}
+
 func (c *phaseClock) finish() *PhaseTimings {
 	c.enter(nil)
 	c.timings.Total = c.switched.Sub(c.began).Seconds()

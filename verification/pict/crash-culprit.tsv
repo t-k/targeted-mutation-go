@@ -1,0 +1,17 @@
+Output	Panic	Crasher	Body	Waiting	Running	Launcher
+direct	library	serial	test	many	alone	running
+json	library	serial	test	many	alone	running
+direct	library	parallel	test	many	others	running
+json	library	parallel	test	many	others	running
+direct	goroutine	parallel	test	many	others	running
+json	test	parallel	test	many	others	running
+direct	library	serial	test	none	alone	waiting
+json	library	serial	test	none	alone	waiting
+direct	goroutine	serial	test	none	alone	finished
+json	goroutine	serial	test	none	alone	finished
+direct	test	parallel	subtest	none	alone	running
+direct	library	parallel	test	many	others	finished
+json	goroutine	parallel	subtest	many	others	running
+json	goroutine	serial	test	many	alone	waiting
+direct	library	parallel	subtest	none	others	running
+json	test	serial	subtest	many	alone	running

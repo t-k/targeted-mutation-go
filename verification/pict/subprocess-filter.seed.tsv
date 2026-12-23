@@ -1,0 +1,9 @@
+Place	Filter	Launch
+test	none	go-command
+test	skip	go-command
+test	select-other	go-command
+test	skip-subtest	go-command
+test	skip	main-package
+testmain	skip	go-command
+helper	skip	program
+mentioned	skip	go-command
