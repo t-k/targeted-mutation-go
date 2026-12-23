@@ -1,19 +1,19 @@
 # Changelog
 
-## [Unreleased]
+## [0.12.1] - 2026-12-23
 
 ### Changed
 
 - `--emit-todos` stubs of an `ASSERTION GAP` contain an input that tells the mutant apart also without `--suggest-assertions`, or say that the flag finds it.
-- `--checkpoint` saves the number of unevaluated and incomplete candidates of an interrupted run, so `--report-only` shows the same counts. A run that was killed, or saved by an older version, still shows at least one incomplete candidate.
+- `--checkpoint` saves the number of unevaluated and incomplete candidates of an interrupted run, so `--report-only` shows the same counts. A run that was killed, or saved by an older version, still shows at least one incomplete candidate. A run interrupted before its first verdict keeps the report of the previous run.
 
 ### Fixed
 
-- A panic in a goroutine no longer marks every unfinished `t.Parallel` test as colliding with other workers, which made the serial recheck run the whole suite for almost every kill. Only the test that crashed is recorded, if the output tells which one it was.
-- Serial reruns of kills that a known collision explains have a time limit: the time the phase would take with `--jobs 1`, but at least two minutes. A warning reports the kills beyond it, and `--checkpoint` keeps them as unconfirmed.
+- A panic in a goroutine no longer marks every unfinished `t.Parallel` test as colliding with other workers, which made the serial recheck run the whole suite for almost every kill. Only the test that crashed is recorded, and none if the output does not tell which one it was, for example because other tests were waiting in `t.Parallel` or the goroutine belonged to a test that had already finished.
+- Serial reruns of kills that a known collision explains have a time limit: `--jobs` times the duration of the phase, but at least two minutes. Kills beyond it are reported as `unstable` instead of `killed`, so they count as `incomplete`, the exit code is `3` and no baseline can be saved. `--checkpoint` keeps them as unconfirmed: a later run confirms them, and `--jobs 1` evaluates them again.
 - `--full` with `--jobs` above 1 no longer prints "not confirmed serially" for tests that do not collide. Kills from probe replays and crashes now take part in the check for colliding tests.
 - `killed` findings no longer list tests that failed only because of another worker.
-- A subprocess test that `--skip-test` or `--test` leaves out completely no longer turns on source rechecks for its package, so `INPUT GAP` findings and their inputs are kept. Helpers, `TestMain`, `init`, variables and subtest expressions still count.
+- A subprocess test that `--skip-test` or `--test` leaves out completely no longer turns on source rechecks for its package, so `INPUT GAP` findings and their inputs are kept. Helpers, `TestMain`, `init`, variables and subtest expressions still count. White space in an expression matches `_`, as in `go test`.
 - `timings` of a phase without any work are exactly `0`.
 
 ## [0.12.0] - 2026-12-23
@@ -168,6 +168,7 @@ These fixes can change exit codes: gaps that were missed before now exit with `2
 
 - Initial release of targeted mutation testing for Go.
 
+[0.12.1]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.12.1
 [0.12.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.12.0
 [0.11.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.11.0
 [0.10.0]: https://github.com/t-k/targeted-mutation-go/releases/tag/v0.10.0

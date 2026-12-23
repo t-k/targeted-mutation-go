@@ -688,6 +688,23 @@ func (j *Journal[T]) Touch(key string) error {
 	return nil
 }
 
+// OnlyEarlierRuns reports whether the journal holds the work of earlier runs but
+// no verdict of the current one. A generation marker would then hide what
+// --report-only shows of those runs.
+func (j *Journal[T]) OnlyEarlierRuns() bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	if j.gen == 1 && len(j.results) == 0 {
+		return false // a new journal
+	}
+	for _, gen := range j.recordGen {
+		if gen >= j.gen {
+			return false
+		}
+	}
+	return true
+}
+
 func validMetaMap(meta map[string]string) bool {
 	for k, v := range meta {
 		if !validText(k) || !utf8.ValidString(v) {

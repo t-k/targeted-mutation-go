@@ -189,9 +189,30 @@ mutants = {
         "internal/campaign/coverage.go", "./internal/campaign", "^TestBatch3ProgramNameReadsAreNotSubprocessTests$",
         "if isTestingValue(receiver, testingNames) {", "if true {",
     ),
-    "waiting tests are no crash culprits": (
+    "a crash next to waiting tests has no culprit": (
         "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashCulpritPICT$",
-        'return o.pausedTests[pkg+"\\x00"+name]', "return false",
+        'case named == "" && len(inflight) == 1:\n\t\t\tculprits = append(culprits, inflight...)',
+        'case named == "" && len(inflight) != 0:\n\t\t\tculprits = append(culprits, inflight[0])',
+    ),
+    "finished tests are no crash culprits": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrash(CulpritPICT|IsTracedOnlyToUnfinishedTests)$",
+        "case slices.Contains(inflight, named):", "case slices.Contains(started[pkg], named):",
+    ),
+    "a stack without a running test has no culprit": (
+        "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashIsTracedOnlyToUnfinishedTests$",
+        'case named == "" && len(inflight) == 1:', "case len(inflight) == 1:",
+    ),
+    "a leaked crash rests on its launcher": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestLeakedCrashIsConfirmedWithItsLauncher$",
+        "slices.Concat(r.finding.Tests, r.leaked)", "r.finding.Tests",
+    ),
+    "a leaked crash does not vouch for its launcher": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestLeakedCrashIsConfirmedWithItsLauncher$",
+        "if slices.Contains(run.leaked, name) {", "if false {",
+    ),
+    "a resumed kill remembers the leaked crash": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestLeakedCrashIsConfirmedWithItsLauncher$",
+        "entry.Unattributed, entry.Leaked = result.unattributed, result.leaked", "_ = entry",
     ),
     "a crash is traced through its stack": (
         "internal/campaign/crash_culprit.go", "./internal/campaign", "^TestCrashCulpritPICT$",
@@ -218,8 +239,24 @@ mutants = {
         "rerunSpent >= rerunLimit || !s.collisions", "!s.collisions",
     ),
     "explained kills beyond the limit stay provisional": (
-        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestExplainedKillsHaveARerunLimit$",
-        "\t\t\tunconfirmed[i] = true\n\t\t\texplained++\n", "\t\t\texplained++\n",
+        "internal/campaign/resume.go", "./internal/campaign", "^TestExplainedKillsHaveARerunLimit$",
+        'case "killed", "non-viable", "input-gap"', 'case "killed", "unstable", "non-viable", "input-gap"',
+    ),
+    "explained kills beyond the limit are unstable": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^Test(ExplainedKillsHaveARerunLimit|KillsBeyondTheRerunLimitMakeTheRunIncomplete)$",
+        'r.finding.Status, r.finding.Detail = "unstable", rerunLimitDetail', "_ = rerunLimitDetail",
+    ),
+    "test expressions treat all white space alike": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestTestFilterReadsExpressionsLikeGoTest$",
+        "case unicode.IsSpace(r):", "case unicode.IsSpace(r) && r == ' ':",
+    ),
+    "an early interrupt keeps the last report": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestEarlyInterruptKeepsTheLastReport$",
+        "if s.journal == nil || s.journal.OnlyEarlierRuns() {", "if s.journal == nil {",
+    ),
+    "a new checkpoint saves the counts of an early interrupt": (
+        "internal/checkpoint/journal.go", "./internal/campaign", "^TestEarlyInterruptKeepsTheLastReport$",
+        "if j.gen == 1 && len(j.results) == 0 {", "if false {",
     ),
     "confirmed kills name the tests that failed again": (
         "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestKilledFindingsDoNotNameColliders$",
@@ -243,7 +280,7 @@ mutants = {
     ),
     "an interrupted run saves its counts": (
         "internal/campaign/campaign.go", "./internal/campaign", "^TestInterruptedRunKeepsItsCounts$",
-        "\tif s.journal == nil {\n\t\treturn\n\t}\n", "\tif true {\n\t\treturn\n\t}\n",
+        "\tif s.journal == nil || s.journal.OnlyEarlierRuns() {\n", "\tif true {\n",
     ),
     "idle phases take no time": (
         "internal/campaign/timings.go", "./internal/campaign", "^TestIdlePhasesTakeNoTime$",

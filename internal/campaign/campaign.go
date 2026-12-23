@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/t-k/targeted-mutation-go/internal/analysis"
 	"github.com/t-k/targeted-mutation-go/internal/checkpoint"
@@ -83,6 +84,9 @@ type Config struct {
 	// configuration, which must not count as test inputs.
 	ExcludeCheckpointPaths []string  `json:"-"`
 	Warn                   io.Writer `json:"-"`
+	// RerunLimit replaces the time limit of rerunBudget unless it is zero. Only
+	// tests set it.
+	RerunLimit time.Duration `json:"-"`
 }
 
 type consumer struct {
@@ -112,20 +116,22 @@ type jobResult struct {
 	failedPkg string
 	// culprits are the top-level tests that crashed, if the failure is a crash
 	// that could be traced. unattributed marks a crash that could not, so any of
-	// the tests in the finding may be a bystander.
+	// the tests in the finding may be a bystander. leaked are tests that were over
+	// when a goroutine they had started crashed.
 	culprits     []string
+	leaked       []string
 	unattributed bool
 }
 
 // blame records which test package and tests decided the verdict of run.
 func (r *jobResult) blame(run commandResult, pkg string) {
-	r.failedPkg, r.culprits = pkg, run.culprits
-	r.unattributed = run.crashed && len(run.culprits) == 0 && len(topLevelTests(run.failed)) > 1
+	r.failedPkg, r.culprits, r.leaked = pkg, run.culprits, run.leaked
+	r.unattributed = run.crashed && len(run.culprits) == 0
 }
 
 // blameLike copies what blame recorded in other.
 func (r *jobResult) blameLike(other jobResult) {
-	r.failedPkg, r.culprits, r.unattributed = other.failedPkg, other.culprits, other.unattributed
+	r.failedPkg, r.culprits, r.leaked, r.unattributed = other.failedPkg, other.culprits, other.leaked, other.unattributed
 }
 
 // accused returns the top-level tests the failure rests on.
@@ -133,7 +139,7 @@ func (r *jobResult) accused() []string {
 	if len(r.culprits) != 0 {
 		return r.culprits
 	}
-	return topLevelTests(r.finding.Tests)
+	return topLevelTests(slices.Concat(r.finding.Tests, r.leaked))
 }
 
 // colliders returns the tests to suspect once the failure turns out to come from
@@ -175,6 +181,10 @@ type checkpointFinding struct {
 	// ParallelKill marks a kill seen while other workers were running and not
 	// settled yet. A run that resumes it still has to confirm it serially.
 	ParallelKill bool `json:"parallel_kill,omitempty"`
+	// Unattributed and Leaked keep what is known about the crash behind a
+	// ParallelKill for the run that confirms it.
+	Unattributed bool     `json:"unattributed,omitempty"`
+	Leaked       []string `json:"leaked,omitempty"`
 }
 
 func (s *session) snapshot(f Finding) checkpointFinding {
@@ -249,9 +259,7 @@ type session struct {
 	baselineTimeout time.Duration
 	killGraceStats  *killGraceCounter
 	collisions      *collisionLog
-	// rerunLimit replaces the time limit of rerunBudget unless it is zero.
-	rerunLimit     time.Duration
-	abnormalHookMu *sync.Mutex
+	abnormalHookMu  *sync.Mutex
 }
 
 type lockedWriter struct {
@@ -2224,8 +2232,23 @@ func splitTestRunPattern(pattern string) []string {
 	return splitPatternOutsideGroups(pattern, '/')
 }
 
+// normalizeTestRunSegment rewrites an expression like the testing package does
+// before matching: white space becomes "_", and other characters that can not be
+// printed become their escape sequences.
 func normalizeTestRunSegment(seg string) string {
-	return strings.ReplaceAll(seg, " ", "_")
+	var b strings.Builder
+	for _, r := range seg {
+		switch {
+		case unicode.IsSpace(r):
+			b.WriteByte('_')
+		case !strconv.IsPrint(r):
+			quoted := strconv.QuoteRune(r)
+			b.WriteString(quoted[1 : len(quoted)-1])
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // ValidateSkipTest checks a --skip-test expression the way go test reads it:
@@ -2573,8 +2596,10 @@ func (s *session) publishFinalCheckpoint(report *Report) error {
 // markInterrupted records the counts of a partial report for --report-only. The
 // verdicts are in the journal already. A run that is killed before it gets here
 // leaves no counts, which --report-only shows as at least one incomplete candidate.
+// A run that stops before its first verdict leaves the report of an earlier run in
+// place instead of replacing it with an empty one.
 func (s *session) markInterrupted(report *Report) {
-	if s.journal == nil {
+	if s.journal == nil || s.journal.OnlyEarlierRuns() {
 		return
 	}
 	if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(report)); err != nil && s.cfg.Warn != nil {

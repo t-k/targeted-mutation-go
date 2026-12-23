@@ -5,6 +5,11 @@ Crasher: serial, parallel
 Body: test, subtest
 Waiting: none, many
 Running: alone, others
+Launcher: running, waiting, finished
 
 # A serial test runs alone.
 IF [Crasher] = "serial" THEN [Running] = "alone";
+# Another test than the running one can only crash in a goroutine it started.
+IF [Launcher] <> "running" THEN [Panic] <> "test" AND [Body] = "test";
+# It surely still waits in t.Parallel only while a serial test runs.
+IF [Launcher] = "waiting" THEN [Crasher] = "serial";

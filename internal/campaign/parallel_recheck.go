@@ -33,13 +33,17 @@ const (
 // minRerunBudget keeps short phases from leaving explained kills unconfirmed.
 const minRerunBudget = 2 * time.Minute
 
+// rerunLimitDetail explains the unstable verdict of a kill beyond rerunBudget.
+const rerunLimitDetail = "killed only by tests that collide with other workers, and not confirmed serially within the limit for reruns; pass --jobs 1 to evaluate it without other workers"
+
 // rerunBudget bounds the time one phase spends on evaluating kills again that a
-// known collision explains. Without a rerun such a kill may be false, so the
-// limit is what the phase takes at most with --jobs 1: beyond it, that is the
-// cheaper way to get the same verdicts.
+// known collision explains: the phase times the number of workers. This is only
+// an estimate of --jobs 1, because colliding tests end a parallel run early and
+// resumed kills take no time. Without a rerun such a kill may be false, so the
+// kills beyond the limit are reported as unstable.
 func (s *session) rerunBudget(phase time.Duration) time.Duration {
-	if s.rerunLimit != 0 {
-		return s.rerunLimit
+	if s.cfg.RerunLimit != 0 {
+		return s.cfg.RerunLimit
 	}
 	return max(minRerunBudget, phase*time.Duration(s.cfg.Jobs))
 }
@@ -145,9 +149,10 @@ func inconclusiveInParallel(status string) bool {
 // so that each failing test is confirmed once before any of them is confirmed
 // again; the tests of kills the budget does not reach are checked together by
 // findCollidingTests. The kills of colliding tests have a larger budget of their
-// own. A kill that neither a rerun nor the check can vouch for stays provisional in
-// the checkpoint, so a later run evaluates or confirms it again. It stops silently
-// when ctx is done; the caller reports the partial campaign.
+// own; those beyond it become unstable, because nothing supports them. A kill that
+// neither a rerun nor the check can vouch for stays provisional in the checkpoint,
+// so a later run evaluates or confirms it again. It stops silently when ctx is
+// done; the caller reports the partial campaign.
 func (s *session) recheckParallelResults(ctx context.Context, phase time.Duration, results []sourceResult, job func(int) recheckJob) error {
 	inconclusive, kills, ok := s.selectRechecks(results)
 	if !ok {
@@ -216,7 +221,9 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 			continue
 		}
 		if s.collisions.explains(r.accused()) {
-			unconfirmed[i] = true
+			// An unstable verdict is never saved, so the checkpoint keeps the
+			// provisional kill and a later run tries again.
+			r.finding.Status, r.finding.Detail = "unstable", rerunLimitDetail
 			explained++
 			continue
 		}
@@ -232,7 +239,7 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 	}
 	progress.stop()
 	if explained != 0 && s.cfg.Warn != nil {
-		fmt.Fprintf(s.cfg.Warn, "warning: %d kill(s) made only by tests that collide with other workers were not rerun serially within %s; they are reported as killed but may be false. Pass --jobs 1, or leave the colliding tests out with --skip-test\n",
+		fmt.Fprintf(s.cfg.Warn, "warning: %d kill(s) made only by tests that collide with other workers were not rerun serially within %s; they are reported as unstable, which makes the run incomplete. Pass --jobs 1, or leave the colliding tests out with --skip-test\n",
 			explained, rerunLimit.Round(time.Millisecond))
 	}
 	if len(doubtful) != 0 && s.cfg.Warn != nil {
@@ -387,11 +394,14 @@ func failuresOf(run commandResult) []string {
 }
 
 // finishedIn reports whether a run of a test binary says anything about the
-// named test: a timeout or an error does not, nor does a crash of another test
-// that ended the process first.
+// named test: a timeout or an error does not, nor does a crash that ended the
+// process before the test, or a goroutine that the test had left behind.
 func finishedIn(run commandResult, name string) bool {
 	if run.kind != "passed" && run.kind != "failed" {
 		return false
+	}
+	if slices.Contains(run.leaked, name) {
+		return false // its goroutine crashed after it had passed
 	}
 	return name == "" || slices.Contains(failuresOf(run), name) || slices.ContainsFunc([]string{"pass:", "fail:", "skip:"}, func(action string) bool {
 		return slices.Contains(run.events, action+name)

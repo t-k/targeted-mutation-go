@@ -48,17 +48,13 @@ func (o *commandOutput) noteCrashStack(pkg, line string) {
 	}
 }
 
-func (o *commandOutput) markPaused(pkg, test string, paused bool) {
-	if o.pausedTests == nil {
-		o.pausedTests = make(map[string]bool)
-	}
-	o.pausedTests[pkg+"\x00"+test] = paused
-}
-
-// crashCulprits returns the top-level tests that crashed: the test on the stack
-// of the crash, or else the only one that was running. It returns nil if several
-// tests were running in a package and the stack names none of them.
-func (o *commandOutput) crashCulprits() []string {
+// crashCulprits returns the top-level tests that crashed: the unfinished test on
+// the stack of the crash, or else the only unfinished one. Tests that wait in
+// t.Parallel count as unfinished, because a goroutine they started before may have
+// crashed. culprits is nil if any package leaves the choice open. finished then
+// holds the tests on the stack that were over already, whose goroutine crashed
+// while others ran.
+func (o *commandOutput) crashCulprits() (culprits, finished []string) {
 	unfinished := make(map[string][]string)
 	started := o.startedByPkg
 	if o.direct {
@@ -66,22 +62,31 @@ func (o *commandOutput) crashCulprits() []string {
 		started = map[string][]string{"": o.startedTests}
 	} else {
 		for pkg, state := range o.packages {
-			if tests := o.inflightForPkg(pkg); state == "fail" && len(tests) != 0 {
-				unfinished[pkg] = tests
+			if state == "fail" {
+				unfinished[pkg] = o.inflightForPkg(pkg)
 			}
 		}
 	}
-	var culprits []string
+	unknown := false
 	for _, pkg := range slices.Sorted(maps.Keys(unfinished)) {
-		if stack := o.crashStacks[pkg]; stack != nil && slices.Contains(started[pkg], stack.test) {
-			culprits = append(culprits, stack.test)
-			continue
+		inflight, named := topLevelTests(unfinished[pkg]), ""
+		if stack := o.crashStacks[pkg]; stack != nil {
+			named = stack.test
 		}
-		running := slices.DeleteFunc(topLevelTests(unfinished[pkg]), func(name string) bool { return o.pausedTests[pkg+"\x00"+name] })
-		if len(running) != 1 {
-			return nil
+		switch {
+		case slices.Contains(inflight, named):
+			culprits = append(culprits, named)
+		case named == "" && len(inflight) == 1:
+			culprits = append(culprits, inflight...)
+		default:
+			unknown = true
+			if slices.Contains(started[pkg], named) {
+				finished = append(finished, named)
+			}
 		}
-		culprits = append(culprits, running...)
 	}
-	return topLevelTests(culprits)
+	if unknown {
+		return nil, topLevelTests(finished)
+	}
+	return topLevelTests(culprits), nil
 }

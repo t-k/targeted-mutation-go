@@ -32,7 +32,7 @@ func mode(name string) bool {
 	return err == nil && strings.Contains(string(data), name)
 }
 
-var busy = make(chan bool)
+var busy, crashNow = make(chan bool), make(chan bool)
 
 func TestMain(m *testing.M) {
 	flag.Set("test.parallel", map[bool]string{true: "2", false: "1"}[mode("others")])
@@ -41,6 +41,21 @@ func TestMain(m *testing.M) {
 
 func wait(t *testing.T) {
 	if mode("many") {
+		t.Parallel()
+	}
+}
+
+// TestLaunch leaves a goroutine behind that crashes while TestCrash runs.
+func TestLaunch(t *testing.T) {
+	if !mode("waiting") && !mode("finished") {
+		return
+	}
+	if mode("goroutine") {
+		go func() { <-crashNow; panic("port in use") }()
+	} else {
+		StartLater(crashNow)
+	}
+	if mode("waiting") {
 		t.Parallel()
 	}
 }
@@ -66,6 +81,9 @@ func TestCrash(t *testing.T) {
 	}
 	crash := func(t *testing.T) {
 		switch {
+		case mode("waiting"), mode("finished"):
+			close(crashNow)
+			time.Sleep(time.Minute)
 		case mode("goroutine"):
 			go func() { panic(fmt.Sprint("port in use")) }()
 			time.Sleep(time.Minute)
@@ -84,13 +102,15 @@ func TestCrash(t *testing.T) {
 `
 
 // A crash is blamed on the test that caused it, or on none, but never on the
-// tests that ran or waited next to it.
+// tests that ran or waited next to it. Only a goroutine that a finished test left
+// behind, and whose stack names no test, can not be told from the one test that
+// is still running.
 func TestCrashCulpritPICT(t *testing.T) {
 	skipSlowInShort(t)
 	const pkg = "example.org/crash"
 	dir := t.TempDir()
 	fixture(t, dir, "go.mod", "module "+pkg+"\n\ngo 1.26.0\n")
-	fixture(t, dir, "crash.go", "package crash\n\nfunc Start() { go listen() }\n\nfunc listen() { panic(\"port in use\") }\n")
+	fixture(t, dir, "crash.go", "package crash\n\nfunc Start() { go listen(nil) }\n\nfunc StartLater(now chan bool) { go listen(now) }\n\nfunc listen(now chan bool) {\n\tif now != nil {\n\t\t<-now\n\t}\n\tpanic(\"port in use\")\n}\n")
 	fixture(t, dir, "crash_test.go", crashFixture)
 	env, err := environment(t.Context(), dir)
 	if err != nil {
@@ -101,9 +121,9 @@ func TestCrashCulpritPICT(t *testing.T) {
 	if ok, err := s.buildTestOptional(t.Context(), "", bin, 1, true); err != nil || !ok {
 		t.Fatalf("build: %t, %v", ok, err)
 	}
-	for _, row := range loadPICTTable(t, "crash-culprit.tsv", "Output", "Panic", "Crasher", "Body", "Waiting", "Running") {
+	for _, row := range loadPICTTable(t, "crash-culprit.tsv", "Output", "Panic", "Crasher", "Body", "Waiting", "Running", "Launcher") {
 		t.Run(strings.Join(row, "/"), func(t *testing.T) {
-			output, cause, others := row[0], row[1], row[5] == "others"
+			output, cause, others, launcher := row[0], row[1], row[5] == "others", row[6]
 			fixture(t, dir, "mode.txt", strings.Join(row[1:], " "))
 			var run commandResult
 			if output == "direct" {
@@ -117,12 +137,24 @@ func TestCrashCulpritPICT(t *testing.T) {
 			var result jobResult
 			result.blame(run, singleFailedPackage(run))
 			result.finding.Tests = run.failed
-			want := []string{"TestCrash"}
-			if cause == "library" && others {
-				want = nil
+			unfinished := topLevelTests(run.failed)
+			want, accused := []string{"TestCrash"}, []string{"TestCrash"}
+			switch {
+			case cause == "library" && len(unfinished) > 1:
+				want, accused = nil, unfinished
+			case cause == "goroutine" && launcher == "waiting":
+				want, accused = []string{"TestLaunch"}, []string{"TestLaunch"}
+			case cause == "goroutine" && launcher == "finished":
+				want, accused = nil, topLevelTests(append(slices.Clone(unfinished), "TestLaunch"))
+			}
+			if cause != "test" && (others || launcher == "waiting") && len(unfinished) < 2 {
+				t.Errorf("the fixture left only %v unfinished", unfinished)
 			}
 			if got := result.colliders(); !slices.Equal(got, want) {
 				t.Errorf("blamed %v, want %v; unfinished tests: %v", got, want, run.failed)
+			}
+			if got := result.accused(); !slices.Equal(got, accused) {
+				t.Errorf("the kill rests on %v, want %v", got, accused)
 			}
 			if result.unattributed != (want == nil) || !slices.Contains(topLevelTests(run.failed), "TestCrash") {
 				t.Errorf("unattributed %t with %v", result.unattributed, run.failed)
@@ -130,7 +162,7 @@ func TestCrashCulpritPICT(t *testing.T) {
 			if output == "json" && result.failedPkg != pkg {
 				t.Errorf("the crash is in %s, got %q", pkg, result.failedPkg)
 			}
-			if row[4] == "many" && cause == "library" && !others && row[2] == "serial" && len(topLevelTests(run.failed)) != 4 {
+			if row[4] == "many" && cause == "library" && !others && row[2] == "serial" && len(unfinished) != 4 {
 				t.Errorf("the fixture has no waiting tests: %v", run.failed)
 			}
 		})
@@ -151,9 +183,87 @@ func TestCrashStackReadsOnlyTheCrashedGoroutine(t *testing.T) {
 		for _, line := range []string{"\x16=== RUN   TestA", "\x16=== RUN   TestB", "fatal error: concurrent map writes", "goroutine 9 [running]:", frame, "goroutine 8 [chan receive]:", "example.org/p.TestA(0x1)"} {
 			o.recordBinary(line)
 		}
-		if got := o.crashCulprits(); !slices.Equal(got, want) {
-			t.Errorf("%s: blamed %v, want %v", frame, got, want)
+		if got, leaked := o.crashCulprits(); !slices.Equal(got, want) || leaked != nil {
+			t.Errorf("%s: blamed %v (leaked %v), want %v", frame, got, leaked, want)
 		}
+	}
+}
+
+// Without a test on the stack, only a test that is alone can have crashed. A test
+// that waits in t.Parallel may have started the goroutine, and one that is over
+// is never blamed, but the kill rests on it as well.
+func TestCrashIsTracedOnlyToUnfinishedTests(t *testing.T) {
+	const run, pause, pass = "\x16=== RUN   ", "\x16=== PAUSE ", "\x16--- PASS: "
+	for name, tc := range map[string]struct {
+		lines          []string
+		frame          string
+		want, leaked   []string
+		accused, known []string
+	}{
+		"alone":            {lines: []string{run + "TestA", pass + "TestA (0.00s)", run + "TestB"}, frame: "p.listen()", want: []string{"TestB"}, accused: []string{"TestB"}, known: []string{"TestB"}},
+		"next to a waiter": {lines: []string{run + "TestA", pause + "TestA", run + "TestB"}, frame: "p.listen()", accused: []string{"TestA", "TestB"}},
+		"named waiter":     {lines: []string{run + "TestA", pause + "TestA", run + "TestB"}, frame: "p.TestA.func1()", want: []string{"TestA"}, accused: []string{"TestA"}, known: []string{"TestA"}},
+		"named, finished":  {lines: []string{run + "TestA", pass + "TestA (0.00s)", run + "TestB"}, frame: "p.TestA.func1()", leaked: []string{"TestA"}, accused: []string{"TestA", "TestB"}},
+		"all finished":     {lines: []string{run + "TestA", pass + "TestA (0.00s)"}, frame: "p.TestA.func1()", leaked: []string{"TestA"}, accused: []string{"TestA"}},
+		"named, no test":   {lines: []string{run + "TestB"}, frame: "p.TestHelper()", accused: []string{"TestB"}},
+	} {
+		o := &commandOutput{direct: true}
+		for _, line := range append(tc.lines, "panic: port in use", "goroutine 9 [running]:", tc.frame) {
+			o.recordBinary(line)
+		}
+		culprits, leaked := o.crashCulprits()
+		if !slices.Equal(culprits, tc.want) || !slices.Equal(leaked, tc.leaked) {
+			t.Errorf("%s: blamed %v, leaked %v, want %v and %v", name, culprits, leaked, tc.want, tc.leaked)
+		}
+		var result jobResult
+		result.blame(commandResult{crashed: true, culprits: culprits, leaked: leaked}, "p")
+		result.finding.Tests = o.inflightTests()
+		if got := result.accused(); !slices.Equal(got, tc.accused) {
+			t.Errorf("%s: the kill rests on %v, want %v", name, got, tc.accused)
+		}
+		if got := result.colliders(); !slices.Equal(got, tc.known) {
+			t.Errorf("%s: %v would count as colliding, want %v", name, got, tc.known)
+		}
+	}
+}
+
+// A goroutine that a finished test left behind crashed in the next test. The kill
+// is confirmed with both tests, also after it was resumed, and the next test is
+// not held for a collider if they pass.
+func TestLeakedCrashIsConfirmedWithItsLauncher(t *testing.T) {
+	journal, err := checkpoint.Open[checkpointFinding](filepath.Join(t.TempDir(), "run.jsonl"), "same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	s := &session{cfg: Config{Jobs: 2}, collisions: &collisionLog{}, journal: journal}
+	candidate := Finding{ID: "leak", File: "a.go", Line: 1}
+	crash := func() sourceResult {
+		r := killedBy("leak", crashKillDetail, "TestNext")
+		r.leaked, r.unattributed = []string{"TestLeak"}, true
+		return r
+	}
+	s.cachedEdit(candidate, nil, nil, crash)
+	for name, r := range map[string]sourceResult{"fresh": crash(), "resumed": s.cachedEdit(candidate, nil, nil, crash)} {
+		if name == "resumed" != r.resumed {
+			t.Fatalf("%s: resumed %t", name, r.resumed)
+		}
+		var pattern string
+		survived := sourceResult{jobResult: jobResult{finding: Finding{ID: "leak", Status: "assertion-gap"}}}
+		if err := (&session{cfg: Config{Jobs: 2}, collisions: s.collisions}).confirmKill(t.Context(), &r, recheckJob{
+			confirm: func(s *session) sourceResult { pattern = s.cfg.TestRun; return survived },
+			rerun:   func(*session) sourceResult { return survived },
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if pattern != "^(TestLeak|TestNext)$" || r.finding.Status != "assertion-gap" || len(s.collisions.tests) != 0 {
+			t.Errorf("%s: confirmed with %q as %s, colliding %v", name, pattern, r.finding.Status, s.collisions.tests)
+		}
+	}
+	// Without a mutant, the same crash does not vouch for the test that caused it.
+	run := commandResult{kind: "failed", crashed: true, leaked: []string{"TestLeak"}, failed: []string{"TestNext"}, events: []string{"run:TestLeak", "pass:TestLeak", "run:TestNext"}}
+	if finishedIn(run, "TestLeak") || finishedIn(run, "TestNext") {
+		t.Error("a crash of a leaked goroutine counts as a passing run")
 	}
 }
 
@@ -248,7 +358,8 @@ func TestCrashLeavesOtherTestsUnchecked(t *testing.T) {
 }
 
 // Kills explained by a known collision are evaluated again only within a limit.
-// The rest is reported and stays provisional in the checkpoint.
+// The rest is reported as unstable, which makes the run incomplete, and stays
+// provisional in the checkpoint.
 func TestExplainedKillsHaveARerunLimit(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		t.Run(map[bool]string{false: "known early", true: "found late"}[late], func(t *testing.T) {
@@ -258,7 +369,7 @@ func TestExplainedKillsHaveARerunLimit(t *testing.T) {
 			}
 			defer journal.Close()
 			var warn bytes.Buffer
-			s := &session{cfg: Config{Jobs: 2, Warn: &warn}, collisions: &collisionLog{}, journal: journal, baselineKey: "baseline", rerunLimit: 50 * time.Millisecond}
+			s := &session{cfg: Config{Jobs: 2, Warn: &warn, RerunLimit: 50 * time.Millisecond}, collisions: &collisionLog{}, journal: journal, baselineKey: "baseline"}
 			tests := []string{"TestShared", "TestShared", "TestShared", "TestShared", "TestShared"}
 			if late {
 				// The last kill reveals that TestShared collides, after the first one
@@ -312,7 +423,10 @@ func TestExplainedKillsHaveARerunLimit(t *testing.T) {
 				if !settled {
 					left++
 				}
-				if !ok || entry.ParallelKill == settled {
+				if got := results[i].finding; !settled && (got.Status != "unstable" || got.Detail != rerunLimitDetail) || settled && got.Status == "unstable" {
+					t.Errorf("%s: settled %t, but reported as %s (%s)", candidate.ID, settled, got.Status, got.Detail)
+				}
+				if !ok || entry.ParallelKill == settled || entry.Status == "unstable" {
 					t.Errorf("%s: found %t, provisional %t, serial %t", candidate.ID, ok, entry.ParallelKill, settled)
 				}
 				if s.serialSession().hasCachedEdit(candidate, nil, nil) != settled {
@@ -326,7 +440,56 @@ func TestExplainedKillsHaveARerunLimit(t *testing.T) {
 	}
 }
 
-func TestRerunBudgetIsTheSerialCost(t *testing.T) {
+// A whole campaign whose reruns hit the limit: nothing checks the results, so all
+// kills are false. The run is incomplete, --report-only shows the same, and
+// resuming it without the limit gives the serial verdicts.
+func TestKillsBeyondTheRerunLimitMakeTheRunIncomplete(t *testing.T) {
+	skipSlowInShort(t)
+	t.Parallel()
+	dir := parallelFixture(t, 8, `func TestValues(t *testing.T) { _ = Limit0(9) }
+
+func TestShared(t *testing.T) {
+	for _, limit := range []func(int) bool{Limit0, Limit1, Limit2, Limit3, Limit4, Limit5, Limit6, Limit7} {
+		limit(9)
+		limit(10)
+		limit(11)
+	}
+	file, err := os.OpenFile("shared.lock", os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove("shared.lock")
+	file.Close()
+	time.Sleep(60 * time.Millisecond)
+}
+`)
+	// Another worker's lock file is no input of the tests.
+	cfg := Config{Dir: dir, Patterns: []string{"."}, Jobs: 4, Timeout: 20 * time.Second, Checkpoint: filepath.Join(t.TempDir(), "run.jsonl"), CheckpointExclude: []string{"shared.lock"}, RerunLimit: 1}
+	report, err := Run(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unstable := 0
+	for _, f := range report.Findings {
+		if f.Status == "unstable" && f.Detail == rerunLimitDetail && slices.Equal(f.Tests, []string{"TestShared"}) {
+			unstable++
+		}
+	}
+	if unstable == 0 || report.Incomplete != unstable || report.Killed != 0 || report.Interrupted {
+		t.Fatalf("%d kills beyond the limit, %+v", unstable, report)
+	}
+	saved := readSavedReport(t, cfg)
+	if saved.Incomplete != unstable || saved.Killed != 0 || saved.Interrupted || !maps.Equal(verdictsByID(saved), verdictsByID(report)) {
+		t.Errorf("--report-only shows %+v, the run %+v", saved, report)
+	}
+	cfg.RerunLimit = 0
+	resumed, err := Run(t.Context(), cfg)
+	if err != nil || resumed.Incomplete != 0 || resumed.Killed != 0 || resumed.Survived != report.Survived+unstable {
+		t.Errorf("resumed: %v, %+v", err, resumed)
+	}
+}
+
+func TestRerunBudgetGrowsWithThePhase(t *testing.T) {
 	s := &session{cfg: Config{Jobs: 4}}
 	if got := s.rerunBudget(time.Second); got != minRerunBudget {
 		t.Errorf("short phase: %s", got)
@@ -593,6 +756,14 @@ func TestTestFilterReadsExpressionsLikeGoTest(t *testing.T) {
 		{"TestY", "", "TestX", true},
 		{"", "", "TestX", false},
 		{"Test(", "Test(", "TestX", false},
+		// White space becomes "_", and unprintable characters are escaped.
+		{"^(TestPlain|Test\tBuild)$", "", "Test_Build", false},
+		{"^Test\u00a0Build$|^Test\u3000Run$", "", "Test_Run", false},
+		{"", "^Test\nBuild$", "Test_Build", true},
+		{"", "^Test Build$", "Test_Build", true},
+		{"^Test\tBuild$", "", "TestBuild", true},
+		{"", "^Test[\x01B]", "TestB", true},
+		{"", "^Test\x01?$", "Test", true},
 	} {
 		if got := newTestFilter(tc.run, tc.skip).excludes(tc.name); got != tc.want {
 			t.Errorf("--test %q --skip-test %q excludes %s: %t, want %t", tc.run, tc.skip, tc.name, got, tc.want)
@@ -705,6 +876,63 @@ func TestInterruptedRunKeepsItsCounts(t *testing.T) {
 			}
 			expectSameReport(t, "after the resumed run", resumed, readSavedReport(t, cfg))
 		})
+	}
+}
+
+// A run that stops before its first verdict does not replace the report of the
+// last run with an empty one. The first run of a checkpoint still says how much
+// it left.
+func TestEarlyInterruptKeepsTheLastReport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "run.jsonl")
+	run := func(work func(*session)) {
+		journal, err := checkpoint.Open[checkpointFinding](path, "same")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer journal.Close()
+		s := &session{cfg: Config{Jobs: 1, Checkpoint: path}, journal: journal}
+		if work != nil {
+			work(s)
+		}
+	}
+	interrupt := func(s *session) {
+		report := Report{Interrupted: true, Evaluation: "incomplete", Unevaluated: 7, Incomplete: 7, Sites: 9}
+		s.markInterrupted(&report)
+	}
+	gap := Finding{ID: "gap", File: "a.go", Line: 1, Status: "assertion-gap"}
+	evaluate := func(s *session) {
+		if r := s.cachedEdit(Finding{ID: "gap", File: "a.go", Line: 1}, nil, nil, func() sourceResult { return sourceResult{jobResult: jobResult{finding: gap}} }); r.err != nil {
+			t.Fatal(r.err)
+		}
+	}
+	read := func() Report {
+		report, err := Run(t.Context(), Config{Dir: t.TempDir(), Checkpoint: path, ReportOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+
+	run(interrupt)
+	if got := read(); !got.Interrupted || got.Unevaluated != 7 {
+		t.Errorf("the first run was interrupted early, --report-only shows %+v", got)
+	}
+	run(func(s *session) {
+		evaluate(s)
+		if err := s.publishFinalCheckpoint(&Report{Sites: 1, Survived: 1, Findings: []Finding{gap}}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for range 2 {
+		run(interrupt)
+		if got := read(); got.Interrupted || got.Incomplete != 0 || got.Survived != 1 || got.Sites != 1 {
+			t.Errorf("an early interrupt hides the completed run: %+v", got)
+		}
+	}
+	// One resumed verdict is enough to be worth a report.
+	run(func(s *session) { evaluate(s); interrupt(s) })
+	if got := read(); !got.Interrupted || got.Unevaluated != 7 || got.Survived != 1 {
+		t.Errorf("a later interrupt is not shown: %+v", got)
 	}
 }
 

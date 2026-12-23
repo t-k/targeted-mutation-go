@@ -10,7 +10,8 @@
 \* One test collides ("collider"), the other does not ("clean"). A crash of the
 \* collider ends the clean test as well, and the output does not tell them apart.
 \* Kills made only by tests known to collide are evaluated again, up to a limit of
-\* their own.
+\* their own. Those beyond it are reported as unstable, which makes the run
+\* incomplete, and stay provisional in the checkpoint.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
@@ -22,7 +23,8 @@ CONSTANTS
     SettleUnconfirmed, \* TRUE: kills nobody could confirm are saved as settled
     BlameBystanders,   \* TRUE: every unfinished test of a crash counts as a collider
     LimitReruns,       \* TRUE: explained kills stop being rerun at RerunLimit
-    RerunLimit         \* time budget of these reruns, counted in reruns
+    RerunLimit,        \* time budget of these reruns, counted in reruns
+    UnstableBeyondLimit \* TRUE: explained kills nobody reran are reported as unstable
 
 VARIABLES
     truth,      \* what a serial run decides: "killed" or "survived"
@@ -156,11 +158,14 @@ LeaveUnconfirmed(m) ==
     /\ record' = IF SettleUnconfirmed THEN [record EXCEPT ![m] = "killed"] ELSE record
     /\ UNCHANGED <<truth, verdict, serial, phase, jobs, restarts, blame>>
 
+\* Colliders found late also explain kills that were left unconfirmed before.
 Finish ==
     /\ phase = "recheck"
     /\ \A m \in Mutants : ~NeedsRecheck(m)
     /\ phase' = "done"
-    /\ UNCHANGED <<truth, verdict, serial, record, jobs, unconfirmed, restarts, blame>>
+    /\ verdict' = [m \in Mutants |->
+        IF UnstableBeyondLimit /\ m \in unconfirmed /\ Explained(m) THEN "unstable" ELSE verdict[m]]
+    /\ UNCHANGED <<truth, serial, record, jobs, unconfirmed, restarts, blame>>
 
 \* The next run may use another --jobs. It may also follow a finished one.
 Restart ==
@@ -205,6 +210,9 @@ SettledRecordsAreTrue == \A m \in Mutants : record[m] = "killed" => truth[m] = "
 
 \* A test that fails only because another test crashed is never held for a collider.
 OnlyCollidersKnown == known \subseteq {"collider"}
+
+\* A kill that rests only on known colliders is reported only if a serial run made it.
+ExplainedKillsAreConfirmed == phase = "done" => \A m \in Mutants \ serial : ~Explained(m)
 
 \* However many kills the colliders explain, their reruns end at the limit.
 RerunsWithinLimit == reruns <= RerunLimit

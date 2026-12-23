@@ -72,7 +72,9 @@ type commandResult struct {
 	crashed            bool
 	// culprits are the top-level tests a crash can be traced to. failed then
 	// lists every unfinished test, most of which only waited for their turn.
-	culprits    []string
+	culprits []string
+	// leaked are tests that were over when a goroutine they had started crashed.
+	leaked      []string
 	crashReason string
 	// initPanics lists the package initializers on the stack of a panic that
 	// ended a test binary before any of its tests started.
@@ -338,7 +340,7 @@ func classifyCommandResult(result *commandResult, err error, output *commandOutp
 			result.crashed = true
 			result.crashReason = output.failedCrashReason()
 			result.failed = output.inflightTests()
-			result.culprits = output.crashCulprits()
+			result.culprits, result.leaked = output.crashCulprits()
 		} else {
 			result.kind = "error"
 			result.preTestFailed = output.hasPreTestPackageFailure() || (len(output.startedTests) == 0)
@@ -589,9 +591,8 @@ type commandOutput struct {
 	diagnostics      []compilerDiagnostic
 	moreDiagnostics  bool
 	failedBuilds     map[string]bool
-	// pausedTests holds tests that wait in t.Parallel, and crashStacks the test
-	// named by the goroutine that crashed, both to find crashCulprits.
-	pausedTests    map[string]bool
+	// crashStacks holds the test named by the goroutine that crashed, to find
+	// crashCulprits.
 	crashStacks    map[string]*crashStack
 	pkgElapsed     map[string]time.Duration
 	maxTestElapsed time.Duration
@@ -936,8 +937,6 @@ func (o *commandOutput) finish() {
 				}
 				o.testOutputLines[key] = lines
 			}
-		case "pause", "cont":
-			o.markPaused(event.Package, event.Test, event.Action == "pause")
 		case "run", "pass", "skip", "fail":
 			if o.inventory == nil {
 				o.inventory = make(map[string][]string)
@@ -1047,12 +1046,6 @@ func (o *commandOutput) recordBinary(line string) {
 		o.startedTests = append(o.startedTests, test)
 		o.events = append(o.events, "run:"+test)
 		return
-	}
-	for marker, paused := range map[string]bool{"=== PAUSE ": true, "=== CONT  ": false} {
-		if test, ok := strings.CutPrefix(framed, marker); ok {
-			o.markPaused("", strings.TrimSpace(test), paused)
-			return
-		}
 	}
 	for _, status := range []string{"PASS", "SKIP", "FAIL"} {
 		test, ok := strings.CutPrefix(framed, "--- "+status+": ")

@@ -493,9 +493,9 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		if restored.EndLine == 0 {
 			restored.EndLine = f.EndLine
 		}
-		// The record does not tell which test crashed.
-		unattributed := strings.HasPrefix(restored.Detail, crashKillDetail) && len(topLevelTests(restored.Tests)) > 1
-		return sourceResult{jobResult: jobResult{finding: restored, unattributed: unattributed}, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
+		// The record does not tell which of several tests crashed.
+		unattributed := saved.Unattributed || strings.HasPrefix(restored.Detail, crashKillDetail) && len(topLevelTests(restored.Tests)) > 1
+		return sourceResult{jobResult: jobResult{finding: restored, leaked: saved.Leaked, unattributed: unattributed}, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
 	}
 	result := run()
 	if cacheableResult(result.jobResult, result.timedOutKilled) {
@@ -503,6 +503,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		entry := s.cachedSnapshot(result.finding)
 		if s.cfg.Jobs > 1 && result.finding.Status == "killed" {
 			result.provisional, entry.ParallelKill = true, true
+			entry.Unattributed, entry.Leaked = result.unattributed, result.leaked
 			key = provisionalKillKey(key)
 		}
 		result.err = s.journal.Put(key, entry)
