@@ -589,11 +589,11 @@ mutants = {
     ),
     "a focused replay that ends decides nothing": (
         "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^hangs_after_another_test,comparison$",
-        "return run, err == nil && (run.deadlineExceeded", "return run, err == nil && (true || run.deadlineExceeded",
+        "return run, err == nil && run.kind == \"timeout\" && (run.deadlineExceeded", "return run, err == nil && (true || run.deadlineExceeded",
     ),
     "a focused source run that ends decides nothing": (
         "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^hangs_after_another_test,source$",
-        "return run, 1, run.testTimedOut &&", "return run, 1, true || run.testTimedOut &&",
+        "return run, 1, run.kind == \"timeout\" && run.testTimedOut &&", "return run, 1, true || run.testTimedOut &&",
     ),
     "only rechecked timeouts stop early": (
         "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestWatchingHangs$",
