@@ -1,0 +1,13 @@
+# Whether a serial timeout recheck may run the hanging tests before the whole package.
+# Hanging: which tests hung, among the three top-level tests of the package.
+# Elapsed: their duration in the baseline. "slow" makes their limit reach the one of the
+# package, and "unknown" means that one of them has none.
+# Control: what the same tests do alone without the mutant. "lengthens" takes longer than
+# in the baseline but leaves room, "too-long" does not, "others" runs other subtests.
+# Timeout: whether the user chose the limit. No shorter limit may undercut that one.
+Hanging: one, subtest, two, all, none
+Elapsed: fast, slow, unknown
+Filter: none, top-level, subtest
+Package: known, unknown
+Control: passes, lengthens, too-long, fails, others
+Timeout: adaptive, explicit

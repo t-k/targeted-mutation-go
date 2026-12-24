@@ -46,7 +46,7 @@ func TestCheckpointSnapshotPICT(t *testing.T) {
 				s.recordFinding(&r, f, false)
 				switch row[0] {
 				case "observed":
-					err = s.storeCachedFinding(f, nil, nil, f)
+					err = s.storeCachedFinding(f, nil, nil, f, nil)
 				case "replay":
 					err = s.cachedEdit(f, nil, nil, func() sourceResult { return sourceResult{jobResult: jobResult{finding: f}} }).err
 				}

@@ -445,6 +445,16 @@ func (s *session) cachedEditKey(f Finding, site *target.Site, reached []*consume
 	return stableHash(f.ID, s.baselineKey, trace)
 }
 
+// verdictKey separates the verdicts of runs that may confirm a timeout with the limit of
+// single tests from those that always use the limit of the package, because they can
+// differ. The number of workers itself makes no difference.
+func (s *session) verdictKey(baseline string) string {
+	if s.shortensLimits() {
+		return baseline + ":test-limits"
+	}
+	return baseline
+}
+
 // provisionalKillKey stores a kill seen while other workers were running. The
 // journal never replaces a record, so the verdict gets its regular key only
 // after settle, and an interrupted run leaves the kill to be confirmed by
@@ -496,7 +506,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		}
 		// The record does not tell which of several tests crashed.
 		unattributed := saved.Unattributed || strings.HasPrefix(restored.Detail, crashKillDetail) && len(topLevelTests(restored.Tests)) > 1
-		return sourceResult{jobResult: jobResult{finding: restored, leaked: saved.Leaked, unattributed: unattributed}, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
+		return sourceResult{jobResult: jobResult{finding: restored, leaked: saved.Leaked, unattributed: unattributed, focus: saved.Focus.run()}, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
 	}
 	result := run()
 	if cacheableResult(result.jobResult, result.timedOutKilled) {
@@ -528,11 +538,12 @@ func cacheableResult(result jobResult, timedOutKilled bool) bool {
 
 const (
 	timeoutKillDetail = "killed by timeout"
+	hangingDetail     = " (hanging: " // follows timeoutKillDetail
 	crashKillDetail   = "killed by crash"
 )
 
 func isTimeoutKill(f Finding) bool {
-	return f.Status == "killed" && f.Detail == timeoutKillDetail
+	return f.Status == "killed" && (f.Detail == timeoutKillDetail || strings.HasPrefix(f.Detail, timeoutKillDetail+hangingDetail))
 }
 
 func (s *session) warnTornCheckpointTail(path string) {

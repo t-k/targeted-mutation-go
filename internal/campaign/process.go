@@ -70,7 +70,20 @@ type commandResult struct {
 	hasTestElapsed     bool
 	deadlineExceeded   bool
 	testTimedOut       bool
-	crashed            bool
+	// hanging are the tests that were running when a run timed out.
+	hanging []string
+	// stoppedHung is set if hangWatch ended the run, which then counts as a timeout.
+	stoppedHung bool
+	// limitPanics holds, for each package, the last report of a test binary that ended
+	// at its limit. A nested go test can print one as well.
+	limitPanics map[string]limitPanic
+	// timeoutWait is how long the tests that timed out ran, without the build.
+	timeoutWait time.Duration
+	// workDir is the build directory that go test -work leaves behind.
+	workDir string
+	// testElapsed holds the duration of the top-level tests of each package.
+	testElapsed map[string]map[string]time.Duration
+	crashed     bool
 	// culprits are the top-level tests a crash can be traced to. failed then
 	// lists every unfinished test, most of which only waited for their turn.
 	culprits []string
@@ -261,6 +274,11 @@ func runCommandGrace(ctx context.Context, limit, grace time.Duration, dir string
 }
 
 func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolateNetwork bool, dir string, env []string, path string, args ...string) commandResult {
+	return runCommandWatched(ctx, limit, grace, isolateNetwork, nil, dir, env, path, args...)
+}
+
+// runCommandWatched runs a command that watch may stop early because of a hanging test.
+func runCommandWatched(ctx context.Context, limit, grace time.Duration, isolateNetwork bool, watch *hangWatch, dir string, env []string, path string, args ...string) commandResult {
 	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
@@ -272,13 +290,17 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	cmd := exec.CommandContext(ctx, execPath, execArgs...)
 	cmd.Dir = dir
 	cmd.Env = append(isolatedCommandEnv(env, isolateNetwork, runtime.GOOS == "windows"), "PWD="+dir)
-	output := commandOutput{direct: direct}
+	output := commandOutput{direct: direct, watch: watch, began: time.Now()}
+	if watch != nil {
+		watch.stop = cancel
+	}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	var outcome killGraceOutcome
 	configureProcessGraceWithOutcome(cmd, grace, &outcome)
 	start := time.Now()
 	err := runCmdWithCleanup(ctx, parentCtx, cmd, grace, &outcome)
 	endTime := time.Now()
+	hung := watch.close()
 	runCtxErr := ctx.Err()
 	parentCtxErr := parentCtx.Err()
 	outcome.mu.Lock()
@@ -297,7 +319,11 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	}
 	output.finish()
 	output.resolvePendingSignals()
-	deadlineExceeded := runCtxErr == context.DeadlineExceeded && parentCtxErr == nil
+	stoppedHung := hung != nil && runCtxErr == context.Canceled && parentCtxErr == nil
+	if stoppedHung {
+		output.noteTimeout(hung.pkg)
+	}
+	deadlineExceeded := stoppedHung || runCtxErr == context.DeadlineExceeded && parentCtxErr == nil
 	testTimedOut := output.timedOut && !output.buildFailed
 	exitCode := 0
 	if cmd.ProcessState != nil {
@@ -312,11 +338,19 @@ func runCommandIsolated(ctx context.Context, limit, grace time.Duration, isolate
 	inflightByPkg := output.allInflightByPkg()
 	inflight := output.inflightTests()
 	pkgObservedElapsed := output.observedElapsed(observedEnd)
-	result := commandResult{detail: strings.TrimSpace(output.tail.String()), failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
+	result := commandResult{detail: output.detail(), workDir: output.workDir, limitPanics: output.limitPanics, failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
 		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflight: inflight, inflightByPkg: inflightByPkg,
-		initPanics: output.preTestInitPanics(), diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut,
+		initPanics: output.preTestInitPanics(), diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut, stoppedHung: stoppedHung, testElapsed: output.testElapsed,
 		graceExited: graceExited, forcedKill: forcedKill, graceUnknown: graceUnknown, exitCode: exitCode, signalKilled: (output.signalKilled || exitCode < 0) && !output.crashed}
 	classifyCommandResult(&result, err, &output, deadlineExceeded, testTimedOut, runCtxErr, exitCode)
+	if result.kind == "timeout" {
+		result.timeoutWait = output.timeoutWait(elapsed, pkgObservedElapsed)
+		if stoppedHung {
+			result.hanging = output.hangingIn(*hung)
+		} else {
+			result.hanging = output.allHangingTests()
+		}
+	}
 	return result
 }
 
@@ -539,7 +573,7 @@ func isTestLogSignalCandidate(line string) bool {
 
 func isCrashLine(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || strings.HasPrefix(trimmed, "panic: test timed out after ") {
+	if trimmed == "" || strings.HasPrefix(trimmed, limitPanicPrefix) {
 		return "", false
 	}
 	switch trimmed {
@@ -598,6 +632,14 @@ type commandOutput struct {
 	pkgElapsed     map[string]time.Duration
 	maxTestElapsed time.Duration
 	hasTestElapsed bool
+	// testClocks holds the tests that have not ended.
+	testClocks  map[testID]*testClock
+	testElapsed map[string]map[string]time.Duration
+	watch       *hangWatch
+	limitPanics map[string]limitPanic
+	began       time.Time // when the command started
+	// workDir is what go test -work printed, and workLine the line it is in.
+	workDir, workLine string
 	// pendingSignals holds tests whose last output looked like a t.Log header
 	// ending with a signal report. A later test event of the same package,
 	// or the package passing, means it was a real log line; otherwise it was
@@ -835,6 +877,7 @@ func (o *commandOutput) finish() {
 		return
 	}
 	if line[0] != '{' {
+		o.noteWorkDir(line, line)
 		o.noteCrash("", line)
 		return
 	}
@@ -847,6 +890,7 @@ func (o *commandOutput) finish() {
 		return
 	}
 	if event.Action == "build-output" {
+		o.noteWorkDir(event.Output, line)
 		for _, diagnostic := range parseCompilerOutput(event.ImportPath, event.Output) {
 			if slices.Contains(o.diagnostics, diagnostic) {
 				continue
@@ -919,9 +963,15 @@ func (o *commandOutput) finish() {
 		}
 	}
 	if event.Test != "" {
+		at, err := time.Parse(time.RFC3339Nano, event.Time)
+		if err != nil {
+			at = time.Now()
+		}
+		o.noteTestAction(event.Package, event.Test, event.Action, at, event.Elapsed)
 		switch event.Action {
 		case "output":
 			trimmed := strings.TrimSpace(event.Output)
+			o.noteReport(testID{event.Package, event.Test}, trimmed)
 			if o.noteStackLine(event.Package, event.Test, event.Output) {
 				break // Frames must not push out the test's own messages.
 			}
@@ -987,13 +1037,10 @@ func (o *commandOutput) finish() {
 			}
 		}
 	}
-	if strings.HasPrefix(event.Output, "panic: test timed out after ") {
-		o.timedOut = true
-		if event.Package != "" {
-			if o.timedOutPkgs == nil {
-				o.timedOutPkgs = make(map[string]bool)
-			}
-			o.timedOutPkgs[event.Package] = true
+	if strings.HasPrefix(event.Output, limitPanicPrefix) {
+		o.noteTimeout(event.Package)
+		if at, err := time.Parse(time.RFC3339Nano, event.Time); err == nil {
+			o.noteLimitPanic(event.Package, event.Output, at.Sub(o.pkgStartTime[event.Package]))
 		}
 		o.notePanicLine(event.Package, event.Output)
 	} else if event.Output != "" {
@@ -1008,6 +1055,16 @@ func (o *commandOutput) finish() {
 		if event.Test == "" {
 			o.noteInitFrame(event.Package, event.Output)
 		}
+	}
+}
+
+func (o *commandOutput) noteTimeout(pkg string) {
+	o.timedOut = true
+	if pkg != "" {
+		if o.timedOutPkgs == nil {
+			o.timedOutPkgs = make(map[string]bool)
+		}
+		o.timedOutPkgs[pkg] = true
 	}
 }
 
@@ -1028,8 +1085,9 @@ func (o *commandOutput) noteStackLine(pkg, test, output string) bool {
 }
 
 func (o *commandOutput) recordBinary(line string) {
-	if strings.HasPrefix(line, "panic: test timed out after ") {
+	if strings.HasPrefix(line, limitPanicPrefix) {
 		o.timedOut = true
+		o.noteLimitPanic("", line, time.Since(o.began))
 		o.notePanicLine("", line)
 		return
 	}
@@ -1046,7 +1104,14 @@ func (o *commandOutput) recordBinary(line string) {
 		o.tests = append(o.tests, test)
 		o.startedTests = append(o.startedTests, test)
 		o.events = append(o.events, "run:"+test)
+		o.noteTestAction("", test, "run", time.Now(), nil)
 		return
+	}
+	for _, action := range []string{"pause", "cont"} {
+		if test, ok := strings.CutPrefix(framed, "=== "+strings.ToUpper(action)+" "); ok {
+			o.noteTestAction("", strings.TrimSpace(test), action, time.Now(), nil)
+			return
+		}
 	}
 	for _, status := range []string{"PASS", "SKIP", "FAIL"} {
 		test, ok := strings.CutPrefix(framed, "--- "+status+": ")
@@ -1055,6 +1120,7 @@ func (o *commandOutput) recordBinary(line string) {
 		}
 		test, _, _ = strings.Cut(test, " ")
 		o.markFinished("", test)
+		o.noteTestAction("", test, strings.ToLower(status), time.Now(), nil)
 		o.events = append(o.events, strings.ToLower(status)+":"+test)
 		if status == "FAIL" {
 			o.failed = append(o.failed, test)

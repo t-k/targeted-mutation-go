@@ -119,7 +119,7 @@ mutants = {
     ),
     "profile: the original sort does not read its slice again": (
         "internal/target/targeted_edits.go", "./internal/campaign", "^TestTargetedProfileSeesSubtleEffects$",
-        "if (len(call.Args) > 1 || e.hasProbedPart(call.Args[0])) && !noPanicExpr(call.Args[0], e.pkg.TypesInfo) {", "if false {",
+        "if !noPanicExpr(call.Args[0], e.pkg.TypesInfo) {", "if false {",
     ),
     "profile: zero times zero is not zero divided by zero": (
         "internal/target/targeted_edits.go", "./internal/target", "^TestTargetedCatalogue$",
@@ -167,7 +167,7 @@ mutants = {
     ),
     "profile: a sort in another mutant does not read its slice again": (
         "internal/target/targeted_edits.go", "./internal/campaign", "^TestTargetedProfileSeesSubtleEffects$",
-        '(len(call.Args) > 1 || e.hasProbedPart(call.Args[0]))', 'len(call.Args) > 1',
+        "if !noPanicExpr(call.Args[0], e.pkg.TypesInfo) {", "if len(call.Args) > 1 && !noPanicExpr(call.Args[0], e.pkg.TypesInfo) {",
     ),
     "profile: the ends of an empty sequence panic differently": (
         "internal/target/probe_wrap.go.txt", "./internal/campaign", "^TestTargetedProfileSeesSubtleEffects$",
@@ -570,6 +570,142 @@ mutants = {
     "joint timeouts leave room for the control": (
         "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointWorkers$",
         "min(s.cfg.Jobs-1, procs/2)", "min(s.cfg.Jobs, procs)",
+    ),
+    "hanging tests alone need a control": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedRecheckPICT$",
+        "\tif !ok {\n\t\treturn nil\n\t}\n\tif limit =", "\tif ok = true; !ok {\n\t\treturn nil\n\t}\n\tif limit =",
+    ),
+    "a slow control extends the limit": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedRecheckPICT$",
+        "adaptiveTimeout(max(total, alone))", "adaptiveTimeout(max(total, 0*alone))",
+    ),
+    "a focused run is not the whole package": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedRecheckPICT$",
+        "if len(names) >= len(", "if len(names) > len(",
+    ),
+    "the control runs the tests of the baseline": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^skips_alone,probe$",
+        "run.kind == \"passed\" && sameInventory(", "run.kind == \"passed\" || sameInventory(",
+    ),
+    "a focused replay that ends decides nothing": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^hangs_after_another_test,comparison$",
+        "return run, err == nil && (run.deadlineExceeded", "return run, err == nil && (true || run.deadlineExceeded",
+    ),
+    "a focused source run that ends decides nothing": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^hangs_after_another_test,source$",
+        "return run, 1, run.testTimedOut &&", "return run, 1, true || run.testTimedOut &&",
+    ),
+    "only rechecked timeouts stop early": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestWatchingHangs$",
+        "return !s.explicitTimeout && s.cfg.Jobs > 1 && s.cfg.rechecksTimeouts()", "return !s.explicitTimeout",
+    ),
+    "an explicit limit does not stop early": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestWatchingHangs$",
+        "return !s.explicitTimeout && ", "return ",
+    ),
+    "tests that wait for their turn do not hang": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestHangingTests$",
+        "id.pkg == pkg && !clock.paused &&", "id.pkg == pkg &&",
+    ),
+    "a test that waits for its subtest does not hang": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestHangingTests$",
+        "return strings.HasPrefix(other, name+\"/\")", "return false",
+    ),
+    "parallel subtests count for the duration of a test": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestBaselineTestDurations$",
+        "max(clock.active, time.Duration(", "max(0, time.Duration(",
+    ),
+    "a test that ended does not stop the run": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestHangWatch$",
+        "\t\ttimer.Stop()\n\t\tdelete(w.timers, id)", "",
+    ),
+    "overlapping waits count once": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestTimeoutWaits$",
+        "if span.from.Before(end) {", "if false {",
+    ),
+    "short waits are not worth a note": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestTimeoutWaits$",
+        "waited < minNotedWait || ", "",
+    ),
+    "a stopped go command leaves nothing behind": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestWatchedGoTest$",
+        "s.removeGoWorkDir(run.workDir)", "",
+    ),
+    "tests see the GOTMPDIR of the user": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestWatchedGoTest$",
+        'run := runCommandWatched(ctx, s.cfg.BuildTimeout,', 'if watch != nil {\n\t\toverrides = append(overrides, "GOTMPDIR="+s.scratch)\n\t}\n\trun := runCommandWatched(ctx, s.cfg.BuildTimeout,',
+    ),
+    "only a build directory is removed": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestRemoveGoWorkDir$",
+        " || filepath.Dir(dir) != filepath.Clean(parent)", "",
+    ),
+    "only the test beyond its limit hangs": (
+        "internal/campaign/process.go", "./internal/campaign", "^TestWatchedGoTest$",
+        "if stoppedHung {\n\t\t\tresult.hanging", "if false {\n\t\t\tresult.hanging",
+    ),
+    "a test that printed its result does not hang": (
+        "internal/campaign/process.go", "./internal/campaign", "^TestWatchedGoTest$",
+        "o.noteReport(testID{event.Package, event.Test}, trimmed)", "",
+    ),
+    "a shorter limit does not undercut --timeout": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedRecheckPICT$",
+        "\tif s.explicitTimeout {\n\t\treturn nil", "\tif false {\n\t\treturn nil",
+    ),
+    "--timeout decides alone": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestExplicitTimeoutIsNotUndercut$",
+        "\tif s.explicitTimeout {\n\t\treturn nil", "\tif false {\n\t\treturn nil",
+    ),
+    "a nested timeout names another limit": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestLimitUsedUp$",
+        "report.limit == limit.String() && ", "",
+    ),
+    "a nested timeout comes before the limit is over": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestLimitUsedUp$",
+        " && report.after >= limit", "",
+    ),
+    "a nested timeout does not confirm a replay": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^nested_timeout_alone,probe$",
+        'run.usedUp("", s.focus.limit)', "run.exceeded(s.focus.limit)",
+    ),
+    "a nested timeout does not confirm a source run": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^nested_timeout_alone,source$",
+        "run.usedUp(s.focus.pkg, s.focus.limit)", "run.exceeded(s.focus.limit)",
+    ),
+    "verdicts of shorter limits stay apart": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestShortenedLimitsInCheckpoints$/^serial_first,probe$",
+        "s.verdictKey(canonicalBaselineKey(base.packages, base.inventory))", "canonicalBaselineKey(base.packages, base.inventory)",
+    ),
+    "an audit uses the limit of the kill": (
+        "internal/campaign/audit.go", "./internal/campaign", "^TestShortenedLimitsInCheckpoints$/^parallel_first,comparison$",
+        "s.focusedOn(candidate.focus).runSource(", "s.runSource(",
+    ),
+    "an audit after a resumed run uses the limit of the kill": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestShortenedLimitsInCheckpoints$/^parallel_first,probe$",
+        "\tentry.Focus = focus.saved()\n", "",
+    ),
+    "a run that was stopped early is confirmed serially": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestStoppedRunsAreNotConfirmedJointly$",
+        "r.stoppedHung || ", "",
+    ),
+    "a replay tells that it was stopped early": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestStoppedRunsAreNotConfirmedJointly$/^source_only_false$",
+        "result.stoppedHung = run.stoppedHung", "",
+    ),
+    "a source run tells that it was stopped early": (
+        "internal/campaign/source.go", "./internal/campaign", "^TestStoppedRunsAreNotConfirmedJointly$/^source_only_true$",
+        "result.stoppedHung = run.stoppedHung", "",
+    ),
+    "waiting for a timeout does not include the build": (
+        "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestLimitUsedUp$",
+        "wait = max(wait, observed[pkg])", "wait = max(wait, observed[pkg], elapsed)",
+    ),
+    "a source edit that hangs names the test": (
+        "internal/campaign/source.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^hangs_alone,source$",
+        "f.Status, f.Detail, f.Tests = run.kind, run.detail, run.hanging", "f.Status, f.Detail = run.kind, run.detail",
+    ),
+    "a kill by timeout that names tests needs confirmation": (
+        "internal/campaign/resume.go", "./internal/campaign", "^TestTimeoutKillDetail$",
+        " || strings.HasPrefix(f.Detail, timeoutKillDetail+hangingDetail)", "",
     ),
     "gaps can be allowed": (
         "internal/cli/cli.go", "./internal/cli", "^TestFailOnGapsPICT$",

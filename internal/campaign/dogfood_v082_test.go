@@ -445,7 +445,7 @@ func TestDogfoodV082StoreCachedFindingPropagatesError(t *testing.T) {
 		journal:     j,
 		baselineKey: "test-baseline",
 	}
-	err = s.storeCachedFinding(Finding{ID: "f1"}, nil, nil, Finding{ID: "f1", Status: "killed"})
+	err = s.storeCachedFinding(Finding{ID: "f1"}, nil, nil, Finding{ID: "f1", Status: "killed"}, nil)
 	if !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("expected os.ErrClosed from storeCachedFinding on closed journal, got %v", err)
 	}

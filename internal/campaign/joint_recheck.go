@@ -121,7 +121,8 @@ func (s *session) confirmTimeoutsTogether(ctx context.Context, results []sourceR
 
 // jointCandidates groups the unconfirmed timeouts by the test package that exceeded
 // its limit. It returns the packages with several of them, and none at all if the
-// campaign is about to stop at an error.
+// campaign is about to stop at an error. A run that was stopped early has not used up
+// the limit of the package, so it is left to the serial recheck.
 func jointCandidates(results []sourceResult) (pkgs []string, timeouts map[string][]int) {
 	timeouts = make(map[string][]int)
 	for i := range results {
@@ -129,7 +130,7 @@ func jointCandidates(results []sourceResult) (pkgs []string, timeouts map[string
 		if r.err != nil {
 			return nil, nil
 		}
-		if r.finding.Status != "timeout" || r.resumed || r.serial || r.timedOutPkg == "" {
+		if r.finding.Status != "timeout" || r.resumed || r.serial || r.stoppedHung || r.timedOutPkg == "" {
 			continue
 		}
 		timeouts[r.timedOutPkg] = append(timeouts[r.timedOutPkg], i)
@@ -205,7 +206,7 @@ func (j *jointRun) confirm(ctx context.Context, workers int, timeouts []int, res
 				continue
 			}
 			again.runs, again.replays, again.skipped = r.runs, r.replays, r.skipped
-			again.finding.Status, again.finding.Detail = "killed", timeoutKillDetail
+			again.finding.killByTimeout()
 			// serial stays false and nothing is saved: no run of its own confirmed it.
 			again.timedOutKilled, again.serial = true, false
 			*r = again

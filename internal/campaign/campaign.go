@@ -128,6 +128,11 @@ type jobResult struct {
 	// timedOutPkg is the test package that exceeded its time limit, if the
 	// verdict is a timeout of exactly one package.
 	timedOutPkg string
+	// stoppedHung marks a timeout for which hangWatch stopped the run. Only a serial
+	// run may confirm it.
+	stoppedHung bool
+	// focus is the run of single tests that confirmed the timeout, if one did.
+	focus *focusedRun
 }
 
 // blame records which test package and tests decided the verdict of run.
@@ -139,7 +144,7 @@ func (r *jobResult) blame(run commandResult, pkg string) {
 // blameLike copies what blame recorded in other.
 func (r *jobResult) blameLike(other jobResult) {
 	r.failedPkg, r.culprits, r.leaked, r.unattributed = other.failedPkg, other.culprits, other.leaked, other.unattributed
-	r.timedOutPkg = other.timedOutPkg
+	r.timedOutPkg, r.stoppedHung, r.focus = other.timedOutPkg, other.stoppedHung, other.focus
 }
 
 // accused returns the top-level tests the failure rests on.
@@ -193,6 +198,8 @@ type checkpointFinding struct {
 	// ParallelKill for the run that confirms it.
 	Unattributed bool     `json:"unattributed,omitempty"`
 	Leaked       []string `json:"leaked,omitempty"`
+	// Focus is the run of single tests that confirmed a timeout, which --audit repeats.
+	Focus *savedFocus `json:"focus,omitempty"`
 }
 
 func (s *session) snapshot(f Finding) checkpointFinding {
@@ -271,6 +278,15 @@ type session struct {
 	killGraceStats  *killGraceCounter
 	collisions      *collisionLog
 	abnormalHookMu  *sync.Mutex
+	// testElapsed holds how long the top-level tests of each package took in the
+	// ordinary baseline. watchTests stops the run of a mutant once one of them takes
+	// too long, and focus runs the tests that hung before all others.
+	testElapsed     map[string]map[string]time.Duration
+	explicitTimeout bool
+	watchTests      bool
+	focus           *focusedRun
+	controls        *focusControls
+	timeoutWaits    *timeoutWaits
 }
 
 type lockedWriter struct {
@@ -499,6 +515,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	}
 	s := session{runCtx: ctx, cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, collisions: &collisionLog{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List, changedTests: previous}
 	defer s.collisions.warn(cfg.Warn, cfg.Jobs)
+	defer func() { s.noteTimeoutWaits(time.Since(clock.began)) }()
 	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
 	if testPackages != nil {
 		s.testPackages = testPackages
@@ -677,14 +694,17 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	if !base.hasTestElapsed {
 		baselineTestElapsed = base.elapsed
 	}
+	s.testElapsed, s.explicitTimeout = base.testElapsed, explicitTimeout
+	s.controls = &focusControls{binaries: make(map[string]*consumer), results: make(map[string]controlResult)}
+	s.timeoutWaits = &timeoutWaits{} // a baseline that timed out ended the campaign
 	if !explicitTimeout {
-		s.cfg.Timeout = 5*time.Second + 5*baselineTestElapsed
+		s.cfg.Timeout = adaptiveTimeout(baselineTestElapsed)
 	} else if baselineTestElapsed >= s.cfg.Timeout && s.cfg.Warn != nil {
 		fmt.Fprintf(s.cfg.Warn, "warning: baseline took %s, meeting or exceeding --timeout %s\n",
 			baselineTestElapsed.Round(time.Millisecond), s.cfg.Timeout)
 	}
 	if s.journal != nil {
-		s.baselineKey = canonicalBaselineKey(base.packages, base.inventory)
+		s.baselineKey = s.verdictKey(canonicalBaselineKey(base.packages, base.inventory))
 	}
 	if err := s.validateSnapshots(); err != nil {
 		return report, err
@@ -962,6 +982,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	probeProgress := startSplitProgress(s.cfg.Warn, "probe replays", scopedProbeReplays, weakenedProbeReplays)
 	clock.enterIf(scopedProbeReplays+weakenedProbeReplays != 0, &clock.timings.Probe)
 	probeStart := time.Now()
+	watching := s.watchingHangs()
 	results := parallel(ctx, cfg.Jobs, len(probeJobs), func(i int) sourceResult {
 		job := probeJobs[i]
 		if len(job.consumers) == 0 {
@@ -969,7 +990,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		}
 		inScope := len(previous) == 0 || s.findingInScope(productionScope, job.finding)
 		res := s.cachedEdit(job.finding, job.site, job.consumers, func() sourceResult {
-			return s.confirmSubprocessSurvivor(ctx, job, probeResult(s.replay(ctx, job)), base)
+			return watching.confirmSubprocessSurvivor(ctx, job, probeResult(watching.replay(ctx, job)), base)
 		})
 		probeProgress.recordScoped(res.finding.Status, inScope)
 		return res
@@ -1005,9 +1026,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		}
 		if item.finding.Status == "timeout" && !item.resumed && s.cfg.rechecksTimeouts() {
 			if s.cfg.Jobs > 1 && !item.serial {
-				serialSession := s
-				serialSession.cfg.Jobs = 1
-				serialSession.workerProcs = 0
+				serialSession := s.serialRecheck(ctx, item.jobResult, base.inventory)
 				confirmed := serialSession.confirmSubprocessSurvivor(ctx, probeJobs[i], probeResult(serialSession.replay(ctx, probeJobs[i])), base)
 				rechecked := confirmed.jobResult
 				item.replays += confirmed.replays
@@ -1025,12 +1044,12 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 				item.jobResult = rechecked
 			}
 			if probeTimeoutIsKill(item.jobResult) {
-				item.finding.Status, item.finding.Detail = "killed", timeoutKillDetail
+				item.finding.killByTimeout()
 				item.timedOutKilled = true
 			}
 			probeRecheckProgress.record(item.finding.Status)
 			if s.journal != nil && cacheableResult(item.jobResult, item.timedOutKilled) {
-				if err := s.storeCachedFinding(probeJobs[i].finding, probeJobs[i].site, probeJobs[i].consumers, item.finding); err != nil {
+				if err := s.storeCachedFinding(probeJobs[i].finding, probeJobs[i].site, probeJobs[i].consumers, item.finding, item.focus); err != nil {
 					probeRecheckProgress.stop()
 					return report, err
 				}
@@ -1070,11 +1089,11 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		if job.edit != nil && job.edit.Site != nil {
 			site := job.edit.Site
 			res = s.cachedEdit(job.finding, site, reached[site.ID], func() sourceResult {
-				return s.runSourceComparison(ctx, job, reached[site.ID], base)
+				return watching.runSourceComparison(ctx, job, reached[site.ID], base)
 			})
 		} else {
 			res = s.cachedEdit(job.finding, nil, nil, func() sourceResult {
-				return sourceResult{jobResult: s.runSource(ctx, job, base)}
+				return sourceResult{jobResult: watching.runSource(ctx, job, base)}
 			})
 		}
 		sourceProgress.recordScoped(res.finding.Status, inScope)
@@ -1112,9 +1131,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		job := s.sources[i]
 		if item.finding.Status == "timeout" && !item.resumed && s.cfg.rechecksTimeouts() {
 			if s.cfg.Jobs > 1 && !item.serial {
-				serialSession := s
-				serialSession.cfg.Jobs = 1
-				serialSession.workerProcs = 0
+				serialSession := s.serialRecheck(ctx, item.jobResult, base.inventory)
 				if job.edit != nil && job.edit.Site != nil {
 					rechecked := serialSession.runSourceComparison(ctx, job, reached[job.edit.Site.ID], base)
 					if ctx.Err() != nil {
@@ -1152,7 +1169,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 				}
 			}
 			if sourceTimeoutIsKill(item.jobResult) {
-				item.finding.Status, item.finding.Detail = "killed", timeoutKillDetail
+				item.finding.killByTimeout()
 				item.timedOutKilled = true
 			}
 			sourceRecheckProgress.record(item.finding.Status)
@@ -1163,7 +1180,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 					site = job.edit.Site
 					siteReached = reached[site.ID]
 				}
-				if err := s.storeCachedFinding(job.finding, site, siteReached, item.finding); err != nil {
+				if err := s.storeCachedFinding(job.finding, site, siteReached, item.finding, item.focus); err != nil {
 					sourceRecheckProgress.stop()
 					return report, err
 				}
@@ -1743,6 +1760,10 @@ func (s *session) recordKillGrace(res commandResult) commandResult {
 
 func (s *session) recordTestResult(res commandResult) commandResult {
 	res = s.recordKillGrace(res)
+	if res.timeoutWait > 0 {
+		now := time.Now()
+		s.timeoutWaits.add(now.Add(-res.timeoutWait), now)
+	}
 	if res.abnormalExit && strings.TrimSpace(s.cfg.AfterAbnormalExit) != "" && !s.campaignCancelled(res.abnormalReason) {
 		s.runAfterAbnormalExitHook(res.abnormalReason)
 	}
@@ -2663,13 +2684,15 @@ func (s *session) isProvisionalUnchanged(f Finding) bool {
 	return s.weakenedActive && !s.findingInScope(s.productionScope, f) && isGapStatus(f.Status)
 }
 
-func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*consumer, result Finding) error {
+func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*consumer, result Finding, focus *focusedRun) error {
 	if s.journal == nil {
 		return nil
 	}
 	key := s.cachedEditKey(f, site, reached)
 	s.annotateFindingLikelyEquivalent(&result)
-	return s.journal.Put(key, s.cachedSnapshot(result))
+	entry := s.cachedSnapshot(result)
+	entry.Focus = focus.saved()
+	return s.journal.Put(key, entry)
 }
 
 func (s *session) validateSnapshots() error {
@@ -3684,7 +3707,7 @@ func (s *session) runBinaryOptionsWithTimeout(ctx context.Context, bin *consumer
 	if s.cfg.SkipTest != "" {
 		args = append(args, "-test.skip="+s.cfg.SkipTest)
 	}
-	run := runCommandIsolated(ctx, timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
+	run := runCommandWatched(ctx, timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", s.newHangWatch(bin.pkg), bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
 	if failfast { // only mutant runs stop at the first failure
 		s.attributeInitPanic(&run)
 	}
@@ -3998,13 +4021,23 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 		// be executable Go even when a static quality check rejects it.
 		args = append(args, "-vet=off", "-overlay="+overlay)
 	}
+	watch := s.newHangWatch("")
+	if watch != nil {
+		// A go command that is stopped leaves its build directory behind. With -work it
+		// tells where that is, and never removes it itself. A GOTMPDIR of its own would
+		// also move the directories of t.TempDir.
+		args = append(args, "-work")
+	}
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	env := testEnv()
+	var overrides []string
 	if flags, ok := overlayGoFlags(s.env.GOFLAGS, overlay); ok && s.propagateOverlay {
-		env = testEnv("GOFLAGS=" + flags)
+		overrides = append(overrides, "GOFLAGS="+flags)
 	}
-	run := runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, env, "go", args...)
+	run := runCommandWatched(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", watch, s.cfg.Dir, testEnv(overrides...), "go", args...)
+	if watch != nil {
+		s.removeGoWorkDir(run.workDir)
+	}
 	if failfast { // only mutant runs stop at the first failure
 		s.attributeInitPanic(&run)
 	}
@@ -4074,7 +4107,7 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 					*allObserved = append(*allObserved, job.finding)
 				}
 				s.annotateFindingLikelyEquivalent(&job.finding)
-				if err := s.storeCachedFinding(job.finding, job.site, reached, job.finding); err != nil {
+				if err := s.storeCachedFinding(job.finding, job.site, reached, job.finding, nil); err != nil {
 					return nil, err
 				}
 				s.recordFinding(report, job.finding, false)
@@ -4165,7 +4198,7 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 		mode = fmt.Sprintf("%d:%d:0:0", job.site.ID, job.arithOp)
 	}
 	f.Evidence = "replayed"
-	for _, bin := range job.consumers {
+	replay := func(s *session, bin *consumer) (commandResult, uint64, error) {
 		var trace string
 		var traceErr error
 		run := s.runWithInfraRetries(ctx, "probe replay "+bin.pkg, func() commandResult {
@@ -4187,23 +4220,40 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 			if trace != "" {
 				_ = os.Remove(trace)
 			}
-			result.err = traceErr
-			return result
+			return run, 0, traceErr
 		}
 		flags, err := readFlags(trace, job.site.ID)
 		_ = os.Remove(trace)
+		return run, flags, err
+	}
+	focused, confirmed, err := s.replayFocused(job, replay)
+	if err != nil {
+		result.err = err
+		return result
+	}
+	for _, bin := range job.consumers {
+		f.Packages = append(f.Packages, bin.pkg)
+		if confirmed {
+			if bin.pkg != s.focus.pkg {
+				continue
+			}
+			result.activatedChanged, result.timedOutPkg, result.deadlineExceeded, result.focus = true, bin.pkg, true, s.focus
+			f.Status, f.Detail, f.Tests = focused.kind, focused.detail, focused.hanging
+			return result
+		}
+		run, flags, err := replay(s, bin)
 		if err != nil {
 			result.err = err
 			return result
 		}
-		f.Packages = append(f.Packages, bin.pkg)
 		if run.kind != "passed" && run.kind != "failed" {
 			result.activatedChanged = flags&24 == 24
 			if run.kind == "timeout" {
 				result.timedOutPkg = bin.pkg
 			}
-			result.deadlineExceeded = run.deadlineExceeded || (run.kind == "timeout" && run.elapsed+s.cfg.Timeout/10 >= s.cfg.Timeout)
-			f.Status, f.Detail = run.kind, run.detail
+			result.deadlineExceeded = run.deadlineExceeded || run.exceeded(s.cfg.Timeout)
+			result.stoppedHung = run.stoppedHung
+			f.Status, f.Detail, f.Tests = run.kind, run.detail, run.hanging
 			return result
 		}
 		failed := run.kind == "failed"

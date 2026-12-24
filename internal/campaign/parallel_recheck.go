@@ -555,7 +555,7 @@ func (s *session) settle(r *sourceResult, job recheckJob) error {
 	if s.journal == nil || !cacheableResult(r.jobResult, r.timedOutKilled) {
 		return nil
 	}
-	return s.storeCachedFinding(job.finding, job.site, job.reached, r.finding)
+	return s.storeCachedFinding(job.finding, job.site, job.reached, r.finding, r.focus)
 }
 
 // dropSettledParallelKills removes provisional kills that also have a settled

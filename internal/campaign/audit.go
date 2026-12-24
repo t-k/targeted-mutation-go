@@ -22,6 +22,7 @@ func auditVerdict(status string) string {
 type auditCandidate struct {
 	finding Finding
 	job     sourceJob
+	focus   *focusedRun // what confirmed a timeout, if not the whole package
 }
 
 // auditSample picks n candidates in a reproducible order that alternates
@@ -79,7 +80,7 @@ func (s *session) auditCandidates(probes []probeJob, completed []sourceResult, s
 			continue
 		}
 		if job, ok := s.probeSourceJob(probe, f); ok {
-			candidates = append(candidates, auditCandidate{finding: f, job: job})
+			candidates = append(candidates, auditCandidate{finding: f, job: job, focus: completed[i].focus})
 		}
 	}
 	for i, job := range s.sources {
@@ -90,7 +91,7 @@ func (s *session) auditCandidates(probes []probeJob, completed []sourceResult, s
 		if auditVerdict(f.Status) == "" || (f.Evidence != "replayed" && f.Evidence != "observed") {
 			continue
 		}
-		candidates = append(candidates, auditCandidate{finding: f, job: job})
+		candidates = append(candidates, auditCandidate{finding: f, job: job, focus: sourceCompleted[i].focus})
 	}
 	return candidates
 }
@@ -102,7 +103,7 @@ func (s *session) auditProbes(ctx context.Context, report *Report, sample []audi
 			return err
 		}
 		f := candidate.finding
-		result := s.runSource(ctx, candidate.job, baseline)
+		result := s.focusedOn(candidate.focus).runSource(ctx, candidate.job, baseline)
 		if result.err != nil {
 			return result.err
 		}

@@ -50,7 +50,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		}
 		res := sourceResult{jobResult: s.runSource(ctx, job, baseline)}
 		if res.finding.Status == "timeout" && res.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			res.finding.Status, res.finding.Detail = "killed", timeoutKillDetail
+			res.finding.killByTimeout()
 			res.timedOutKilled = true
 		}
 		return res
@@ -119,7 +119,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		result.jobResult = s.runSource(ctx, job, baseline)
 		result.replays = replays
 		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
+			result.finding.killByTimeout()
 			result.timedOutKilled = true
 		}
 		return result
@@ -131,7 +131,7 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 			return result
 		}
 		if replayed.activatedChanged && replayed.deadlineExceeded && s.cfg.Jobs == 1 {
-			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
+			result.finding.killByTimeout()
 			result.timedOutKilled = true
 			return result
 		}
@@ -140,14 +140,14 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 		}
 		result.jobResult = s.runSource(ctx, job, baseline)
 		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 {
-			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
+			result.finding.killByTimeout()
 			result.timedOutKilled = true
 		}
 	default:
 		// An unconfirmed probe verdict must be resolved using the actual edit.
 		result.jobResult = s.runSource(ctx, job, baseline)
 		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			result.finding.Status, result.finding.Detail = "killed", timeoutKillDetail
+			result.finding.killByTimeout()
 			result.timedOutKilled = true
 		}
 	}
@@ -302,7 +302,8 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 			return result
 		}
 	}
-	runTestSet := func() (commandResult, int) {
+	limit := s.cfg.Timeout
+	runEverything := func() (commandResult, int) {
 		// When multiple test packages cover job.pkgPath and the target's own package is first,
 		// run the local package first so fast unit tests kill mutants before slower importers.
 		if len(selectedTests) > 1 && selectedTests[0] == job.pkgPath && len(s.virtualDirs) == 0 {
@@ -335,6 +336,15 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 			return serial.goTestMutant(ctx, overlay, patterns...)
 		})
 		return res, 1
+	}
+	runTestSet := func() (commandResult, int) {
+		focused, focusedRuns, confirmed := serial.goTestFocused(ctx, overlay, selectedTests)
+		if confirmed {
+			limit, result.focus = s.focus.limit, s.focus
+			return focused, focusedRuns
+		}
+		run, runs := runEverything()
+		return run, focusedRuns + runs
 	}
 	run, nRuns := runTestSet()
 	result.runs += nRuns
@@ -386,8 +396,9 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 			f.Status, f.Detail = run.kind, run.detail
 		}
 	default:
-		f.Status, f.Detail = run.kind, run.detail
-		if run.kind == "timeout" && run.testTimedOut && run.elapsed+s.cfg.Timeout/10 >= s.cfg.Timeout {
+		f.Status, f.Detail, f.Tests = run.kind, run.detail, run.hanging
+		result.stoppedHung = run.stoppedHung
+		if run.testTimedOut && run.exceeded(limit) {
 			result.deadlineExceeded = true
 			if len(run.timedOutPkgs) == 1 {
 				for result.timedOutPkg = range run.timedOutPkgs {

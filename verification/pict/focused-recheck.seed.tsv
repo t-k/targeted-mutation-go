@@ -1,0 +1,16 @@
+Hanging	Elapsed	Filter	Package	Control	Timeout
+one	fast	none	known	passes	adaptive
+one	fast	none	known	lengthens	adaptive
+one	fast	none	known	too-long	adaptive
+one	fast	none	known	fails	adaptive
+one	fast	none	known	others	adaptive
+subtest	fast	none	known	passes	adaptive
+two	fast	top-level	known	passes	adaptive
+all	fast	none	known	passes	adaptive
+none	fast	none	known	passes	adaptive
+one	slow	none	known	passes	adaptive
+one	unknown	none	known	passes	adaptive
+one	fast	subtest	known	passes	adaptive
+one	fast	none	unknown	passes	adaptive
+one	fast	none	known	passes	explicit
+two	fast	top-level	known	lengthens	explicit

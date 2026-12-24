@@ -913,7 +913,7 @@ func TestTargetedProfileFindsWeakenedTests(t *testing.T) {
 	fixture(t, dir, "weak_test.go", "package weak\n\nimport \"testing\"\n\nfunc TestBoth(t *testing.T) {\n\tif !Both(true, true) || Both(true, false) || Both(false, true) {\n\t\tt.Fatal(\"both\")\n\t}\n}\n")
 	gitExec(t, dir, "init", "-q")
 	gitExec(t, dir, "add", ".")
-	gitExec(t, dir, "commit", "-q", "--no-gpg-sign", "-m", "initial")
+	gitExec(t, dir, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "--no-gpg-sign", "-m", "initial")
 	fixture(t, dir, "weak_test.go", "package weak\n\nimport \"testing\"\n\nfunc TestOther(t *testing.T) { Other() }\n")
 	report, err := Run(t.Context(), Config{Dir: dir, Since: "HEAD", Jobs: 2, Timeout: 30 * time.Second})
 	if err != nil {
@@ -942,7 +942,7 @@ func TestTargetedProfileKeepsUnreachedWithoutCurrentTests(t *testing.T) {
 	fixture(t, dir, "gone_test.go", "package gone\n\nimport \"testing\"\n\nfunc TestNot(t *testing.T) { Not(true) }\n")
 	gitExec(t, dir, "init", "-q")
 	gitExec(t, dir, "add", ".")
-	gitExec(t, dir, "commit", "-q", "--no-gpg-sign", "-m", "initial")
+	gitExec(t, dir, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "--no-gpg-sign", "-m", "initial")
 	fixture(t, dir, "gone.go", "package gone\n\nfunc Same(x bool) bool { return !x }\n\nconst Size = 4 * 8\n\nfunc Not(x bool) bool { return !x }\n")
 	fixture(t, dir, "gone_test.go", "package gone\n")
 	// Same is unchanged, so without it there would be nothing to compare.
