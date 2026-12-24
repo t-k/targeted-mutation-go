@@ -1,97 +1,104 @@
 
-type PROBEBoolType = bool
+// A probed `l && r` or `l || r` is written as
+//
+//	((LogicStart() || LogicLeft(l)) && (LogicStop() || LogicRight(r))) != LogicInvert()
+//
+// LogicLeft says whether the right operand is evaluated. If it is not, the
+// expression has the value of LogicInvert. Operation 1 exchanges the operator,
+// 2 drops the left operand, 3 drops the right one, 4 negates the result, and
+// 5 and 6 replace it by false and true.
 
-func PROBELogic(site int, origOp uint64, leftFn, rightFn func() PROBEBoolType) PROBEBoolType {
+func PROBELogicOp(site int) (*PROBEState, uint64) {
 	state := PROBEGetState()
-	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) {
-		if origOp == 1 {
-			return leftFn() && rightFn()
-		}
-		return leftFn() || rightFn()
+	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) || state.site >= 0 && state.site != site {
+		return nil, 0
 	}
-	if state.site >= 0 {
-		if state.site != site {
-			if origOp == 1 {
-				return leftFn() && rightFn()
-			}
-			return leftFn() || rightFn()
-		}
-		switch state.mask {
-		case 1:
-			PROBERecord(&state.slots[site*5], 8)
-			l := leftFn()
-			if origOp == 1 {
-				if l {
-					PROBERecord(&state.slots[site*5], 24)
-					return (0 == 0)
-				}
-				PROBERecord(&state.slots[site*5], 24)
-				return rightFn()
-			}
-			if !l {
-				PROBERecord(&state.slots[site*5], 24)
-				return (0 != 0)
-			}
-			PROBERecord(&state.slots[site*5], 24)
-			return rightFn()
-		case 2:
-			PROBERecord(&state.slots[site*5], 24)
-			return rightFn()
-		case 3:
-			PROBERecord(&state.slots[site*5], 8)
-			l := leftFn()
-			flags := uint64(8)
-			if (origOp == 1 && l) || (origOp == 2 && !l) {
-				flags |= 16
-			}
-			PROBERecord(&state.slots[site*5], flags)
-			return l
-		case 4:
-			PROBERecord(&state.slots[site*5], 8)
-			var orig bool
-			if origOp == 1 {
-				orig = leftFn() && rightFn()
-			} else {
-				orig = leftFn() || rightFn()
-			}
-			PROBERecord(&state.slots[site*5], 24)
-			return !orig
-		case 5:
-			PROBERecord(&state.slots[site*5], 24)
-			return (0 != 0)
-		case 6:
-			PROBERecord(&state.slots[site*5], 24)
-			return (0 == 0)
-		}
-		if origOp == 1 {
-			return leftFn() && rightFn()
-		}
-		return leftFn() || rightFn()
+	if state.site < 0 {
+		return state, 0
 	}
-	PROBERecord(&state.slots[site*5], 32)
-	l := leftFn()
-	if origOp == 1 {
-		if !l {
-			PROBERecord(&state.slots[site*5], 1)
-			return (0 != 0)
-		}
-		r := rightFn()
-		if !r {
-			PROBERecord(&state.slots[site*5], 2)
-			return (0 != 0)
-		}
-		PROBERecord(&state.slots[site*5], 4)
+	return state, state.mask
+}
+
+func PROBELogicStart(site int) bool {
+	state, op := PROBELogicOp(site)
+	switch {
+	case state == nil:
+		return (0 != 0)
+	case op == 0:
+		PROBERecord(&state.slots[site*5], 32)
+		return (0 != 0)
+	case op == 2 || op >= 5:
+		PROBERecord(&state.slots[site*5], 24)
 		return (0 == 0)
 	}
-	if l {
-		PROBERecord(&state.slots[site*5], 1)
-		return (0 == 0)
-	}
-	r := rightFn()
-	if r {
-		PROBERecord(&state.slots[site*5], 2)
-		return (0 == 0)
-	}
-	PROBERecord(&state.slots[site*5], 4)
+	PROBERecord(&state.slots[site*5], 8)
 	return (0 != 0)
+}
+
+func PROBELogicLeft(site int, origOp uint64, left bool) bool {
+	state, op := PROBELogicOp(site)
+	goesOn := left == (origOp == 1)
+	if state == nil {
+		return goesOn
+	}
+	switch op {
+	case 0:
+		if !goesOn {
+			PROBERecord(&state.slots[site*5], 1)
+		}
+	case 1:
+		PROBERecord(&state.slots[site*5], 24)
+		return !goesOn
+	case 3:
+		if goesOn {
+			PROBERecord(&state.slots[site*5], 24)
+		}
+		return left
+	}
+	return goesOn
+}
+
+func PROBELogicStop(site int) bool {
+	_, op := PROBELogicOp(site)
+	return op == 3 || op >= 5
+}
+
+func PROBELogicRight(site int, origOp uint64, right bool) bool {
+	state, op := PROBELogicOp(site)
+	inverted := origOp == 2
+	if state != nil {
+		switch op {
+		case 0:
+			bit := uint64(4)
+			if right == (origOp == 2) {
+				bit = 2
+			}
+			PROBERecord(&state.slots[site*5], bit)
+		case 1:
+			inverted = !inverted
+		case 2:
+			inverted = (0 != 0)
+		}
+	}
+	return right != inverted
+}
+
+func PROBELogicInvert(site int, origOp uint64) bool {
+	state, op := PROBELogicOp(site)
+	inverted := origOp == 2
+	if state == nil {
+		return inverted
+	}
+	switch op {
+	case 1:
+		return !inverted
+	case 2, 3, 6:
+		return (0 != 0)
+	case 4:
+		PROBERecord(&state.slots[site*5], 24)
+		return !inverted
+	case 5:
+		return (0 == 0)
+	}
+	return inverted
 }

@@ -121,14 +121,14 @@ func TestBatch2ReportOnlyKeepsSites(t *testing.T) {
 	})
 	checkpoint := filepath.Join(t.TempDir(), "campaign.jsonl")
 	live, _ := analyzeJSON(t, dir, "--no-config", "--checkpoint", checkpoint)
-	if live.Sites != 2 {
+	if live.Sites != 3 { // two comparisons and &&
 		t.Fatalf("the fixture has %d sites", live.Sites)
 	}
 	saved, _ := analyzeJSON(t, dir, "--no-config", "--checkpoint", checkpoint, "--report-only")
 	if saved.Sites != live.Sites {
 		t.Errorf("--report-only has %d sites, want %d", saved.Sites, live.Sites)
 	}
-	if _, out, errOut := runCLI("analyze", "--dir", dir, "--no-config", "--checkpoint", checkpoint, "--report-only", "--format", "markdown"); !strings.Contains(out, ", 2 sites,") {
+	if _, out, errOut := runCLI("analyze", "--dir", dir, "--no-config", "--checkpoint", checkpoint, "--report-only", "--format", "markdown"); !strings.Contains(out, ", 3 sites,") {
 		t.Errorf("Markdown lost the sites:\n%s%s", out, errOut)
 	}
 }

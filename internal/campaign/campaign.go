@@ -37,6 +37,7 @@ type Config struct {
 	Lines                   []string
 	TestRun                 string
 	SkipTest                string
+	Rules                   []string
 	ExcludeRules            []string
 	ExcludeFiles            []string
 	List                    bool
@@ -218,20 +219,22 @@ type session struct {
 	sites                []*target.Site
 	sources              []sourceJob
 	untestedSources      []sourceJob
-	consumers            []consumer
-	overlay              string
-	early                *earlyBuild
-	replacements         []target.Replacement
-	anchors              map[string][]sourceAnchor
-	ignored              map[string]map[int]target.IgnoreDirective
-	autoSuppressed       map[ignoreLocation][]target.AutoSuppressedEdit
-	matchedIgnoreAll     map[ignoreLocation]bool
-	matchedIgnoreSpecs   map[ignoreSpecKey]bool
-	availableOnLine      map[ignoreLocation][]string
-	killedIgnored        map[ignoreLocation]int
-	ignoreScope          target.Scope
-	productionScope      target.Scope
-	weakenedActive       bool
+	// unreachedSources are the unreached findings of edits without a probe.
+	unreachedSources   []Finding
+	consumers          []consumer
+	overlay            string
+	early              *earlyBuild
+	replacements       []target.Replacement
+	anchors            map[string][]sourceAnchor
+	ignored            map[string]map[int]target.IgnoreDirective
+	autoSuppressed     map[ignoreLocation][]target.AutoSuppressedEdit
+	matchedIgnoreAll   map[ignoreLocation]bool
+	matchedIgnoreSpecs map[ignoreSpecKey]bool
+	availableOnLine    map[ignoreLocation][]string
+	killedIgnored      map[ignoreLocation]int
+	ignoreScope        target.Scope
+	productionScope    target.Scope
+	weakenedActive     bool
 	// changedTests are the previous versions of the test files that --since
 	// compares, unless they turned out to be incompatible.
 	changedTests         []target.Replacement
@@ -363,7 +366,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	} else if err := validateExcludeFilePatterns(cfg.Dir, cfg.ExcludeFiles); err != nil {
 		return report, err
 	}
-	if err := validateExcludeRules(cfg.ExcludeRules); err != nil {
+	if err := validateRules("--exclude-rule", cfg.ExcludeRules); err != nil {
 		return report, err
 	}
 	if err := ValidateSkipTest(cfg.SkipTest); err != nil {
@@ -402,6 +405,9 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	}
 	if cfg.Comparison != "" && cfg.Comparison != "all" && cfg.Comparison != "boundary" && cfg.Comparison != "negation" {
 		return report, fmt.Errorf("comparison must be all, boundary, or negation")
+	}
+	if err := validateSelectedRules(cfg); err != nil {
+		return report, err
 	}
 	if cfg.UndoChanges && cfg.Since == "" {
 		return report, fmt.Errorf("undo-changes requires since")
@@ -465,7 +471,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	}
 	setup, cancel = context.WithTimeout(ctx, cfg.BuildTimeout)
 	packages, err := target.Discover(setup, cfg.Dir, cfg.Patterns, cfg.Tags, scope,
-		target.Discovery{Full: cfg.Full, SourceOnly: cfg.SourceOnly, IncludeGenerated: cfg.IncludeGenerated})
+		target.Discovery{Full: cfg.Full, SourceOnly: cfg.SourceOnly, Targeted: cfg.broad(), IncludeGenerated: cfg.IncludeGenerated, GOAMD64: env.GOAMD64})
 	cancel()
 	if err != nil {
 		return report, annotateDiscoverError(ctx, cfg.Dir, cfg.Patterns, env, err)
@@ -515,11 +521,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	report.Scoped = (s.idRoot != "" && filepath.Clean(s.idRoot) != filepath.Clean(s.cfg.Dir)) || len(s.cfg.TestPatterns) > 0
 	s.replacements = s.collect(reversions)
 	s.warnUnmatchedExcludeFiles()
-	for _, site := range s.sites {
-		if !site.IsSchemata() {
-			report.Sites++
-		}
-	}
+	report.Sites = s.countSites(func(string, int, int) bool { return true })
 	if err := s.validateSnapshots(); err != nil {
 		return report, err
 	}
@@ -605,7 +607,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	s.baselineTimeout = baselineConfig.cfg.Timeout
 	var coverPath string
 	var coverPkgs []string
-	if len(s.sources) > 0 && (s.cfg.RequireReached || (!s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional)) && len(s.virtualDirs) == 0 {
+	if s.needsCoverage() && (s.cfg.RequireReached || s.cfg.broad() || (!s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional)) && len(s.virtualDirs) == 0 {
 		for _, pkg := range s.packages {
 			if pkg.Path != "" {
 				coverPkgs = append(coverPkgs, pkg.Path)
@@ -783,7 +785,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		}
 		if len(s.sources) > 0 || allSkipped {
 			for _, site := range s.sites {
-				if site.IsSchemata() {
+				if !s.countsSite(site) {
 					continue
 				}
 				f := Finding{Status: "unreached", File: s.rel(site.File), Line: site.Line, Column: site.Column,
@@ -792,6 +794,15 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 				s.recordIgnoreObservation(f)
 				if s.enabled(f) && !s.isIgnored(f) {
 					s.recordUnreached(&report, f)
+				}
+			}
+			if s.cfg.broad() {
+				for _, job := range s.sources {
+					if job.edit != nil && job.edit.Site == nil {
+						f := unreachedSource(job)
+						s.unreachedSources = append(s.unreachedSources, f)
+						s.recordFinding(&report, f, false)
+					}
 				}
 			}
 			if len(s.sourceCandidates) > 0 {
@@ -878,6 +889,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 			s.sources = runnable
 		}
 	}
+	s.setAsideUnreached(&report, reached, base)
 	if len(previous) != 0 && s.cfg.Warn != nil {
 		scopedCand, unchCand := s.countCandidateScopeSplit(productionScope, reached, probeJobs, false, false)
 		if unchCand > 0 {
@@ -931,6 +943,12 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 				siteReached = reached[site.ID]
 			}
 			if s.hasCachedEdit(job.finding, site, siteReached) {
+				continue
+			}
+			if s.cfg.broad() && len(siteReached) != 0 {
+				if cost, runs := s.probedEditCost(job, siteReached, base, fallbackProbe); runs {
+					probeCosts = append(probeCosts, cost)
+				}
 				continue
 			}
 			remainingSources++
@@ -1038,7 +1056,11 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 			weakenedSources++
 		}
 	}
-	sourceProgress := startSplitProgress(s.cfg.Warn, "source mutations", scopedSources, weakenedSources)
+	sourceLabel := "source mutations"
+	if s.cfg.broad() {
+		sourceLabel = "mutations" // most of them only switch a probe
+	}
+	sourceProgress := startSplitProgress(s.cfg.Warn, sourceLabel, scopedSources, weakenedSources)
 	clock.enterIf(len(s.sources) != 0, &clock.timings.Source)
 	sourceStart := time.Now()
 	sourceResults := parallel(ctx, cfg.Jobs, len(s.sources), func(i int) sourceResult {
@@ -2067,7 +2089,7 @@ func (s *session) modulesWithChangedTests() map[string]bool {
 	return modules
 }
 
-// unsupportedGoVersion describes the comparison sites the default mode could not
+// unsupportedGoVersion describes the sites the default mode could not
 // observe because their module declares a Go version older than probes support.
 // With --since, unchanged sites count only if tests of their module changed,
 // because only then would the run have checked them for weakened tests. It
@@ -2106,7 +2128,7 @@ func (s *session) unsupportedGoVersion() *UnsupportedGoVersion {
 	if result.Sites == 0 {
 		return nil
 	}
-	result.Message = fmt.Sprintf("%d comparison site(s) in %d package(s) (%s) were not evaluated because go.mod declares %s and probes require go 1.18+; pass --full or --source-only to evaluate source mutations without probes",
+	result.Message = fmt.Sprintf("%d site(s) in %d package(s) (%s) were not evaluated because go.mod declares %s and probes require go 1.18+; pass --full or --source-only to evaluate source mutations without probes",
 		result.Sites, len(names), summarizeList(names, 5), strings.Join(versions, ", "))
 	return result
 }
@@ -2125,7 +2147,7 @@ func (s *session) warnNoSites(ctx context.Context, scope target.Scope) {
 	if !s.cfg.Full && !s.cfg.SourceOnly {
 		setup, cancel := context.WithTimeout(ctx, s.cfg.BuildTimeout)
 		fullPkgs, err := target.Discover(setup, s.cfg.Dir, s.cfg.Patterns, s.cfg.Tags, scope,
-			target.Discovery{Full: true, IncludeGenerated: s.cfg.IncludeGenerated})
+			target.Discovery{Full: true, IncludeGenerated: s.cfg.IncludeGenerated, GOAMD64: s.env.GOAMD64})
 		cancel()
 		if err == nil {
 			fullEdits := 0
@@ -2138,7 +2160,7 @@ func (s *session) warnNoSites(ctx context.Context, scope target.Scope) {
 				}
 			}
 			if fullEdits > 0 {
-				fmt.Fprintf(s.cfg.Warn, "note: no comparison sites matched --lines in default mode; %d source mutation candidate(s) available with --full\n", fullEdits)
+				fmt.Fprintf(s.cfg.Warn, "note: no sites of the default profile matched --lines; %d source mutation candidate(s) available with --full\n", fullEdits)
 				return
 			}
 		}
@@ -2757,7 +2779,7 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 				estSources = (estSources + total - 1) / total
 			}
 		}
-		if len(s.cfg.ExcludeRules) > 0 {
+		if len(s.cfg.ExcludeRules)+len(s.cfg.Rules) > 0 {
 			estSources = max(1, estSources/2)
 		}
 		s.sources = make([]sourceJob, 0, estSources)
@@ -2793,6 +2815,7 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 					source: file.Data, edit: edit, finding: finding, pkgPath: pkg.Path,
 				})
 			}
+			s.selectSites(file)
 			if len(file.Sites) == 0 {
 				continue
 			}
@@ -3710,8 +3733,8 @@ type untestedPackage struct {
 }
 
 func (s *session) countSourceCandidate(pkgPath string, f Finding) {
-	if !s.ruleEnabled(f) {
-		return
+	if !s.ruleEnabled(f) || s.cfg.broad() {
+		return // The default profile reports the code of a package without tests as unreached.
 	}
 	pkg := pkgPath
 	if pkg == "" {
@@ -4002,7 +4025,7 @@ func (s *session) reachedConsumers() [][]*consumer {
 func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]Finding) ([]probeJob, error) {
 	var jobs []probeJob
 	for _, site := range s.sites {
-		if site.IsSchemata() {
+		if !s.countsSite(site) {
 			continue
 		}
 		var seen analysis.Summary
@@ -4011,6 +4034,9 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 			seen.Merge(bin.seen[site.ID])
 		}
 		if seen.Flags == 0 {
+			if s.runsUnreached(site) {
+				continue
+			}
 			f := Finding{Status: "unreached", File: s.rel(site.File), Line: site.Line, Column: site.Column,
 				StartLine: site.StartLine, EndLine: site.EndLine, Expression: site.Expression}
 			s.identify(&f)
@@ -4020,7 +4046,7 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 			}
 			continue
 		}
-		if site.String {
+		if site.String || site.IsSchemata() {
 			continue
 		}
 		for _, candidate := range analysis.PlanSite(site.Op, site.Domain, site.Margin, site.Float, seen, !s.cfg.Conventional) {
@@ -4459,8 +4485,8 @@ func (s *session) warnUnmatchedIgnores() {
 			if !ok || (rule != "" && !slices.Contains(validRules, rule)) {
 				continue // Already warned by warnUnknownIgnoreRules.
 			}
-			if rule != "" && slices.Contains(s.cfg.ExcludeRules, rule) {
-				continue // Rule was explicitly excluded via --exclude-rule.
+			if rule != "" && !s.cfg.appliesRule(rule) {
+				continue // --rule or --exclude-rule left the rule out.
 			}
 			matched := false
 			for _, ln := range g.targetLines {

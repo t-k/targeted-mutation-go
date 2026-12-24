@@ -1,0 +1,65 @@
+
+// PROBENumberType also has the floats, which have no % and no bit operations.
+type PROBENumberType interface {
+	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr | ~float32 | ~float64
+}
+
+func PROBEApplyNumber[T PROBENumberType](op uint64, left, right T) T {
+	switch op {
+	case 1:
+		return left + right
+	case 2:
+		return left - right
+	case 3:
+		return left * right
+	case 4:
+		return left / right
+	case 10:
+		return right
+	}
+	return left
+}
+
+// PROBENumberDiffers compares two results. A division by zero panics for an
+// integer, which differs from every result.
+func PROBENumberDiffers[T PROBENumberType](first, second uint64, left, right T) bool {
+	one, two := T(1), T(2)
+	if one/two == 0 && right == 0 && (first == 4 || second == 4) {
+		return first != second
+	}
+	return PROBEDiffers(PROBEApplyNumber(first, left, right), PROBEApplyNumber(second, left, right))
+}
+
+// PROBENumberOp returns the operation to run at site.
+func PROBENumberOp[T PROBENumberType](site int, origOp uint64, left, right T) uint64 {
+	state := PROBEGetState()
+	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) || state.site >= 0 && state.site != site {
+		return origOp
+	}
+	slot := state.slots[site*5 : site*5+5]
+	if state.site >= 0 {
+		flags := uint64(8)
+		if PROBENumberDiffers(origOp, state.mask, left, right) {
+			flags |= 16
+		}
+		PROBERecord(&slot[0], flags)
+		return state.mask
+	}
+	PROBERecord(&slot[0], 1)
+	seen := PROBEatomic.LoadUint64(&slot[1])
+	for _, op := range [...]uint64{1, 2, 3, 4, 10} {
+		if op != origOp && seen&(1<<op) == 0 && PROBENumberDiffers(origOp, op, left, right) {
+			PROBERecord(&slot[1], 1<<op)
+		}
+	}
+	return origOp
+}
+
+func PROBENumber[T PROBENumberType](site int, origOp uint64, left, right T) T {
+	return PROBEApplyNumber(PROBENumberOp(site, origOp, left, right), left, right)
+}
+
+func PROBEAssignNumber[T PROBENumberType](site int, origOp uint64, dst *T, right T) {
+	left := *dst
+	*dst = PROBEApplyNumber(PROBENumberOp(site, origOp, left, right), left, right)
+}

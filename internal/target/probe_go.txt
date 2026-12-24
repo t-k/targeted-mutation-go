@@ -181,3 +181,20 @@ func PROBERecord(word *uint64, bits uint64) {
 		}
 	}
 }
+
+// PROBEDiffers compares two results of a mutant and its original. Two NaNs do
+// not differ, but zeros of different sign do: 1/x and math.Signbit tell them
+// apart. The bits of equal numbers differ in that case only. Those of equal
+// strings may differ where a string takes 8 bytes, which costs a replay.
+func PROBEDiffers[T comparable](a, b T) bool {
+	if a != b {
+		return a == a || b == b
+	}
+	switch PROBEunsafe.Sizeof(a) {
+	case 4:
+		return *(*uint32)(PROBEunsafe.Pointer(&a)) != *(*uint32)(PROBEunsafe.Pointer(&b))
+	case 8:
+		return *(*uint64)(PROBEunsafe.Pointer(&a)) != *(*uint64)(PROBEunsafe.Pointer(&b))
+	}
+	return (0 != 0)
+}

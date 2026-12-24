@@ -34,6 +34,22 @@ var boolProbeSource string
 //go:embed probe_logic.go.txt
 var logicProbeSource string
 
+//go:embed probe_number.go.txt
+var numberProbeSource string
+
+//go:embed probe_wrap.go.txt
+var wrapProbeSource string
+
+// orderedProbeSource needs the predeclared type string.
+//
+//go:embed probe_ordered.go.txt
+var orderedProbeSource string
+
+// extremeProbeSource calls min and max, which need Go 1.21.
+//
+//go:embed probe_extreme.go.txt
+var extremeProbeSource string
+
 type Replacement struct {
 	Path        string
 	Line        int
@@ -81,6 +97,27 @@ func runtimeForGOOS(pkg Package, goos string) []Replacement {
 		return slices.ContainsFunc(file.Sites, func(site *Site) bool { return site.Logic })
 	}) {
 		source += logicProbeSource
+	}
+	if slices.ContainsFunc(pkg.Files, func(file *File) bool {
+		return slices.ContainsFunc(file.Sites, func(site *Site) bool { return site.Number })
+	}) {
+		source += numberProbeSource
+	}
+	wrapped := func(name string) bool {
+		return slices.ContainsFunc(pkg.Files, func(file *File) bool {
+			return slices.ContainsFunc(file.Sites, func(site *Site) bool {
+				return site.Wrap && strings.Contains(site.WrapBefore, name)
+			})
+		})
+	}
+	if wrapped("") {
+		source += wrapProbeSource
+	}
+	if wrapped(probeName+"Slice(") || wrapped(probeName+"Extreme(") {
+		source += orderedProbeSource
+	}
+	if wrapped(probeName + "Extreme(") {
+		source += extremeProbeSource
 	}
 	source = strings.NewReplacer("PROBE_PACKAGE", pkg.Name, "PROBE", pkg.Prefix).Replace(source)
 	name, _ := syntheticProbeFileName(pkg.Prefix, pkg.Paths)

@@ -161,14 +161,10 @@ func (s *session) restrictToScope(changed target.Scope, reverts map[string][]tar
 	s.sites = nil
 	s.sources = nil
 	s.untestedSources = nil
+	s.unreachedSources = nil
 	s.excludedFileCount = 0
 	s.replacements = s.collect(reverts)
-	report.Sites = 0
-	for _, site := range s.sites {
-		if !site.IsSchemata() && changed.Contains(site.File, site.StartLine, site.EndLine) {
-			report.Sites++
-		}
-	}
+	report.Sites = s.countSites(changed.Contains)
 }
 
 type precheckedPrevious struct {
@@ -633,7 +629,7 @@ func recordResolvedID(report *Report, f Finding) {
 }
 
 func (s *session) resetReportToScope(report *Report, changed target.Scope, reached [][]*consumer, allObserved []Finding) {
-	report.Sites = 0
+	report.Sites = s.countSites(changed.Contains)
 	report.Killed = 0
 	report.TimedOut = 0
 	report.Unreached = 0
@@ -644,20 +640,21 @@ func (s *session) resetReportToScope(report *Report, changed target.Scope, reach
 	s.hiddenFindings = nil
 	report.EvaluatedIDs = nil
 	for _, site := range s.sites {
-		if site.IsSchemata() {
+		if !s.countsSite(site) || !changed.Contains(site.File, site.StartLine, site.EndLine) {
 			continue
 		}
-		if !changed.Contains(site.File, site.StartLine, site.EndLine) {
-			continue
-		}
-		report.Sites++
-		if reached != nil && site.ID < len(reached) && len(reached[site.ID]) == 0 {
+		if reached != nil && site.ID < len(reached) && len(reached[site.ID]) == 0 && !s.runsUnreached(site) {
 			f := Finding{Status: "unreached", File: s.rel(site.File), Line: site.Line, Column: site.Column,
 				StartLine: site.StartLine, EndLine: site.EndLine, Expression: site.Expression}
 			s.identify(&f)
 			if s.enabled(f) && !s.isIgnored(f) {
 				s.recordUnreached(report, f)
 			}
+		}
+	}
+	for _, f := range s.unreachedSources {
+		if s.findingInScope(changed, f) {
+			s.recordFinding(report, f, false)
 		}
 	}
 	for _, f := range allObserved {

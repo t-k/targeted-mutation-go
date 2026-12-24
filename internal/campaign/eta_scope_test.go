@@ -215,12 +215,13 @@ func TestPositive(t *testing.T) {
 		t.Fatalf("expected ETA line with source mutations, got %q", warn.String())
 	}
 
-	// Zero-candidate scope (line with no site in default mode) does not emit ETA.
+	// Zero-candidate scope (line with no site of the selected rules) does not emit ETA.
 	warn.Reset()
 	if _, err := Run(context.Background(), Config{
 		Dir:      dir,
 		Patterns: []string{"."},
 		Lines:    []string{"calc.go:5"},
+		Rules:    []string{"boundary"},
 		Jobs:     1,
 		Warn:     &warn,
 	}); err != nil {

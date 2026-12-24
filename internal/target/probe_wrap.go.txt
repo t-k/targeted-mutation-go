@@ -1,0 +1,104 @@
+
+// PROBESwitch records that site was reached and whether its mutant differs
+// from the original there. It reports whether that mutant is switched on.
+func PROBESwitch(site int, differs bool) bool {
+	state := PROBEGetState()
+	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) || state.site >= 0 && state.site != site {
+		return (0 != 0)
+	}
+	flags := uint64(1)
+	if state.site >= 0 {
+		flags = 8
+	}
+	if differs {
+		flags *= 3
+	}
+	PROBERecord(&state.slots[site*5], flags)
+	return state.site >= 0
+}
+
+// PROBEKeep guards a statement that the mutant leaves out.
+func PROBEKeep(site int) bool { return !PROBESwitch(site, 0 == 0) }
+
+// PROBEEnd returns the index of the other end of a sequence.
+func PROBEEnd(site, index, length int) int {
+	other := length - 1
+	if index == other {
+		other = 0
+	}
+	if PROBESwitch(site, other != index) {
+		return other
+	}
+	return index
+}
+
+// PROBEInt passes a constant bound of any integer type to PROBELow.
+func PROBEInt[T PROBEInteger](value T) int { return int(value) }
+
+// PROBELow and PROBEHigh drop the last element instead of the first, or the
+// first instead of the last. That always counts as a difference: the panics of
+// an empty sequence have different messages, and the results of a sequence with
+// one element have different capacities.
+func PROBELow(site, low, length int) int {
+	if PROBESwitch(site, 0 == 0) {
+		return 1 - low
+	}
+	return low
+}
+
+func PROBEHigh(site, high, length int) int {
+	if PROBESwitch(site, 0 == 0) {
+		return 2*length - 1 - high
+	}
+	return high
+}
+
+func PROBEPair(site int, original, mutant func(float64, float64) float64, x, y float64) float64 {
+	a, b := original(x, y), mutant(x, y)
+	if PROBESwitch(site, PROBEDiffers(a, b)) {
+		return b
+	}
+	return a
+}
+
+// PROBESliceFunc does not call mutant in the baseline, because compare is code
+// of the project and may count its calls.
+func PROBESliceFunc[S ~[]E, E interface{}](site int, original, mutant func(S, func(a, b E) int) E, xs S, compare func(a, b E) int) E {
+	if PROBESwitch(site, len(xs) != 1) {
+		return mutant(xs, compare)
+	}
+	return original(xs, compare)
+}
+
+func PROBEReverse[E interface{}](site int, xs []E) {
+	if PROBESwitch(site, len(xs) > 1) {
+		PROBEFlip(xs)
+	}
+}
+
+func PROBEFlip[E interface{}](xs []E) {
+	for i, j := 0, len(xs)-1; i < j; i, j = i+1, j-1 {
+		xs[i], xs[j] = xs[j], xs[i]
+	}
+}
+
+func PROBELess(site int, less func(i, j int) bool) func(i, j int) bool {
+	if PROBESwitch(site, 0 == 0) {
+		return func(i, j int) bool { return less(j, i) }
+	}
+	return less
+}
+
+func PROBEReversed[E interface{}](site int, compare func(a, b E) int) func(a, b E) int {
+	if PROBESwitch(site, 0 == 0) {
+		return func(a, b E) int { return compare(b, a) }
+	}
+	return compare
+}
+
+func PROBESorted[I interface{}](site int, reverse func(I) I) func(I) I {
+	if PROBESwitch(site, 0 == 0) {
+		return reverse
+	}
+	return func(data I) I { return data }
+}

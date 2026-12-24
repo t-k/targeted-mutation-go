@@ -161,6 +161,8 @@ func schemataInfects(site *target.Site, op uint64, seen analysis.Summary) bool {
 	switch {
 	case site.Arith, site.Shift, site.Assign:
 		return seen.Below&(uint64(1)<<op) != 0
+	case site.Wrap:
+		return seen.Flags&2 != 0
 	case site.Bool:
 		switch op {
 		case 1:

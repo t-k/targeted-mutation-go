@@ -131,7 +131,7 @@ func TestFullComparisonRoutesMatchSourceSemantics(t *testing.T) {
 				case "nested-bool":
 					signature, expr, args = "(x, y int, ok bool)", "x < y == ok", "1, 2, true"
 					expected.original, expected.mutant = "==", "!="
-					order, reusable = 0, false
+					order = 0
 				case "joined":
 					expr, args = "x>-y", fmt.Sprintf("%d, -2", 2+order)
 					expected.original = ">"

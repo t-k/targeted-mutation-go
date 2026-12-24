@@ -3,7 +3,7 @@
 [![Go: 1.26+](https://img.shields.io/badge/go-1.26%2B-00ADD8.svg)](#quick-start)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**Targeted mutation testing for Go**: `targeted-mutation-go` observes the runtime values your tests pass through comparisons, derives adjacent threshold/margin changes and viable mutations that your suite misses, and verifies copyable Go assertions that catch them.
+**Targeted mutation testing for Go**: `targeted-mutation-go` observes the runtime values your tests pass through comparisons, conditions, arithmetic, guards and returned errors, derives adjacent threshold/margin changes and viable mutations that your suite misses, and verifies copyable Go assertions that catch them.
 
 > Other languages: [Rust](https://github.com/t-k/targeted-mutation) · [JavaScript and TypeScript](https://github.com/t-k/targeted-mutation-ts) · [Kotlin](https://github.com/t-k/targeted-mutation-kotlin) · [F\* and Pulse](https://github.com/t-k/targeted-mutation-fstar) · [Python](https://github.com/t-k/targeted-mutation-python) · [Swift](https://github.com/t-k/targeted-mutation-swift) · [C](https://github.com/t-k/targeted-mutation-c)
 
@@ -15,7 +15,7 @@ Conventional Go mutation tools (`gremlins`, `gomutants`, `go-mutants`, `gomu`) a
 
 1. **Syntactic rewrites miss value-level boundary bugs.** Suppose `FreeShipping(price int) bool` checks `price >= 5000`, and tests check `4800` and `5000`. Those two inputs kill `price > 5000` and `price < 5000`—giving a 100% score on conventional boundary operators—yet `price >= 4999` still passes every test. By recording the nearest observed operands and rank distances on each side of a comparison, `targeted-mutation-go` computes the closed interval of undistinguished thresholds (`4801..5000`) or variable-RHS margins (`balance >= price - 1`) in $O(1)$ without an SMT solver or LLM, jumping across impossible bitmask holes to name the exact reachable input.
 2. **`SURVIVED` conflates missing inputs with weak assertions.** Along the Reachability–Infection–Propagation–Reveal (RIPR) model, a surviving comparison mutant means either no test passed a distinguishing input (**`INPUT GAP`**) or a comparison result flipped during a test and the suite still passed (**`ASSERTION GAP`**, whether the result was ignored or masked downstream). `targeted-mutation-go` separates the two, isolates up to 32 leaf tests (excluding parent-test setup noise) to identify which ones observed the flipped outcome, and can compile and verify a concrete `if got := ...; got != ...` check against both the original code and the mutant.
-3. **Rebuilding per mutant wastes CI time.** Instead of invoking `go test` from scratch for every comparison edit, `targeted-mutation-go` builds **one** instrumented test binary per consumer package via `go test -c -overlay=...`, skips replays whose recorded observations prove identical outcomes, and reuses those same binaries in `--full` mode for eligible integer, float, and string operator, literal-step, and boolean-condition mutations.
+3. **Rebuilding per mutant wastes CI time.** Instead of invoking `go test` from scratch for every edit, `targeted-mutation-go` builds **one** instrumented test binary per consumer package via `go test -c -overlay=...`, switches the mutants of the default profile on in it one by one, skips code that no test reaches and replays whose recorded observations prove identical outcomes, and reuses the same binaries in `--full` mode for eligible integer, float, and string operator, literal-step, and boolean-condition mutations.
 
 ![Classic Mutation Testing vs. Targeted Mutation Testing](docs/images/classic-vs-targeted.svg)
 
@@ -102,12 +102,12 @@ INPUT GAP checkout.go:4:15
         t.Fatalf("got %v, want false", got)
     }
 
-1 sites, 1 test binaries, 2 probe replays (1 avoided), 0 source runs, 2 killed, 1 survived, 0 unreached, 0 non-viable, 0 incomplete
+3 sites, 1 test binaries, 4 probe replays (1 avoided), 0 source runs, 4 killed, 1 survived, 0 unreached, 0 non-viable, 0 incomplete
 $ echo $?
 2
 ```
 
-`price > 5000` and `price < 5000` were killed via the prebuilt test binary (`2 killed`), while `price >= 4999` needed **zero** test replays (`1 avoided`) because the recorded extrema (`4800` and `5000`) already prove survival. With `--verify-witnesses`, the suggested check was compiled and run against both the original (`pass`) and the mutant (`fail`). Adding that check to `TestFreeShipping` and re-running yields `0` gaps and exit code `0`.
+`price > 5000` and `price < 5000` were killed via the prebuilt test binary, as were the swapped operators of `Discount` (`4 killed`), while `price >= 4999` needed **zero** test replays (`1 avoided`) because the recorded extrema (`4800` and `5000`) already prove survival. With `--verify-witnesses`, the suggested check was compiled and run against both the original (`pass`) and the mutant (`fail`). Adding that check to `TestFreeShipping` and re-running yields `0` gaps and exit code `0`.
 
 ### 2. Pinpoint a weak test (`ASSERTION GAP`)
 
@@ -157,19 +157,19 @@ SOURCE SURVIVOR checkout.go:8:9
 | --- | --- | --- | --- |
 | **`INPUT GAP`** | `input-gap` | Observed operands never separate the mutant from the original. Includes `threshold_interval` and a distinguishing operand, call, or variable-RHS margin when derivable. | Add a test exercising the reported boundary input (pass `--verify-survivors` to replay predicted survivors explicitly). |
 | **`ASSERTION GAP`** | `assertion-gap` | The mutant flipped a runtime comparison in the listed consumer package(s), yet every selected test still passed. | Tighten assertions in the tests surfaced by `--suggest-assertions`. |
-| **`SOURCE SURVIVOR`** | `source-survivor` | A `--full` or `--source-only` edit compiled and passed the selected test suite (or matched recorded comparison observations on reached sites). | Add a test covering the mutated behavior (use `--verify-witnesses` or `--suggest-assertions` to synthesize a witness). |
+| **`SOURCE SURVIVOR`** | `source-survivor` | A mutant that is not a comparison threshold (an operator, guard, returned error, order, or any edit of `--full` and `--source-only`) passed the selected test suite, or the recorded observations show that it changes nothing the tests execute. | Add a test covering the mutated behavior (use `--verify-witnesses` or `--suggest-assertions` to synthesize a witness). |
 | **`UNTESTED CHANGE`** | `untested-change` | With `--since REV --undo-changes`, reverting a modified tracked Git hunk or AST sub-hunk still passed all selected tests. | Add a regression test that fails against the pre-PR behavior, or silence intentional refactorings with `// tmt:ignore`. |
 | **`WEAKENED TEST`** | `weakened-test` | With `--since REV`, tests changed in the working tree now let a mutation survive (or go unreached) that the `REV` tests killed on current production code. | Restore the lost test coverage from `REV`. |
-| **`UNREACHED`** | `unreached` | No selected test executed this comparison site (hidden by default; shown with `--show-unreached`). | Add test coverage that reaches the code path. |
-| **`UNTESTED`** | `untested` | A target package had 0 tests executed (neither in the package nor via importers) in `--full` / `--source-only`; source mutations were skipped instead of reporting fake survivors. | Add tests, pass `--test-package importers` (or `<PKG>`), or pass `--require-tests` to fail with exit `1`. |
+| **`UNREACHED`** | `unreached` | No selected test executed this site, so its mutants were not run (hidden by default; shown with `--show-unreached`). One finding stands for all mutants of a probe site. `--full` reports unreached source edits as `SOURCE SURVIVOR` instead. | Add test coverage that reaches the code path. |
+| **`UNTESTED`** | `untested` | A target package had 0 tests executed (neither in the package nor via importers) in `--full` / `--source-only`; source mutations were skipped instead of reporting fake survivors. The default profile counts such code as `UNREACHED`. | Add tests, pass `--test-package importers` (or `<PKG>`), or pass `--require-tests` to fail with exit `1`. |
 | **`NON VIABLE`** | `non-viable` | Static Go rules or compiler diagnostics reject the candidate edit (counted in `non_viable`; hidden in text output unless `--show-non-viable` is passed). | No action needed. |
 | **`UNSTABLE` / `TIMEOUT` / `BUILD ERROR` / `ERROR` / `NOT EVALUATED` / `AUDIT DISAGREEMENT`** | `unstable`, `timeout`, `build-error`, `error`, `not-evaluated`, `audit-disagreement` | Per-candidate evaluation could not establish a sound verdict (e.g., flaky test inventory, a kill made only by tests that collide with other workers and not rerun serially within the limit, unconfirmed timeout, broken previous test baseline, or `--audit` mismatch). `tests` names the tests that failed during an `UNSTABLE` replay. Increments `incomplete` and exits `3`. | Fix test nondeterminism, raise `--timeout` / `--build-timeout`, or inspect `detail`. |
 
 Each evaluated finding carries an `evidence` tag in text (`[...]`) and JSON:
-- `observed` — proven equivalent on the recorded runtime comparison summary without re-running tests.
+- `observed` — the recorded runtime observations show that the mutant makes no difference in these tests, so they were not run again.
 - `replayed` — executed against an instrumented `.test` binary with activation and infection flags confirmed in shared memory.
 - `source-replay` — compiled and tested in an isolated per-mutant `go test -overlay` run.
-- `coverage-unreached` — compiled in `--full` without running tests because baseline `-coverprofile` did not execute the edited lines (pass `--verify-survivors` to force replay; automatically disabled for packages whose tests spawn subprocesses such as `os.Args[0]` re-exec or `package main` + `os/exec`).
+- `coverage-unreached` — not run because baseline `-coverprofile` did not execute the edited lines. The default profile reports `unreached` for an edit without a probe; `--full` compiles it and reports a survivor (pass `--verify-survivors` to force replay; automatically disabled for packages whose tests spawn subprocesses such as `os.Args[0]` re-exec or `package main` + `os/exec`).
 - `previous-tests` — compared against test files restored from `--since`.
 - `static` — rejected statically without invoking the compiler (for example, emptying a function body whose signature requires return values).
 
@@ -189,7 +189,7 @@ Each evaluated finding carries an `evidence` tag in text (`[...]`) and JSON:
 | **`0`** | Complete run with zero unsuppressed test gaps (also `--help`, `version`, and a valid `--list` preview), or a complete run with gaps under `--no-fail-on-gaps` |
 | **`1`** | CLI usage error, empty `--test` match, environment/package-discovery error, or ordinary/instrumented baseline failure |
 | **`2`** | Complete run (`incomplete == 0`) with at least one unsuppressed gap (`input-gap`, `assertion-gap`, `source-survivor`, `untested-change`, `weakened-test`), unless `--no-fail-on-gaps` is set |
-| **`3`** | Run completed with `incomplete > 0` (per-candidate `unstable`, unconfirmed `timeout`, `build-error`, `error`, unconfirmed `--since` previous-test comparison, failed witness verification, or `audit-disagreement`), or the default mode skipped comparison sites because their `go.mod` declares a Go version below 1.18 (`unsupported_go_version`, plus `"evaluation": "unsupported-go-version"` if nothing else was evaluated; pass `--full` or `--source-only`, or leave the module out) |
+| **`3`** | Run completed with `incomplete > 0` (per-candidate `unstable`, unconfirmed `timeout`, `build-error`, `error`, unconfirmed `--since` previous-test comparison, failed witness verification, or `audit-disagreement`), or the default mode skipped sites because their `go.mod` declares a Go version below 1.18 (`unsupported_go_version`, plus `"evaluation": "unsupported-go-version"` if nothing else was evaluated; pass `--full` or `--source-only`, or leave the module out) |
 
 JSON and JSONL reports of a run contain `timings`, the wall-clock seconds per phase. Phases do not overlap, a phase that did not run is `0`, and `total_seconds` also includes the work between phases:
 
@@ -198,8 +198,8 @@ JSON and JSONL reports of a run contain `timings`, the wall-clock seconds per ph
 | `discover_seconds` | Package loading, Git scope and checkpoint fingerprint, until the first test starts |
 | `baseline_seconds` | Ordinary `go test` baseline |
 | `build_seconds` | Instrumented build and instrumented baseline, without the part of the build that ran next to the ordinary baseline (see [how it works](#how-it-works)) |
-| `probe_seconds` | Probe replays |
-| `source_seconds` | Source mutations |
+| `probe_seconds` | Probe replays of comparison mutants |
+| `source_seconds` | All other mutants, whether a probe switches them on or they are compiled |
 | `recheck_seconds` | Rechecks of parallel verdicts and timeouts |
 | `audit_seconds` | `--audit` |
 | `previous_tests_seconds` | Comparison with the previous tests (`--since`) |
@@ -226,12 +226,49 @@ Format guarantees:
 
 | Mode | Flags | What runs |
 | --- | --- | --- |
-| **Targeted comparisons** *(default)* | *(none)* | Instruments eligible integer comparisons (including `len`/`cap`) and float comparisons (`float32`/`float64`), tests boundary & negation changes, and synthesizes adjacent reachable integer thresholds and variable-RHS margins (`a >= b ± 1`) from runtime observations. |
+| **Targeted** *(default)* | *(none)* | Runs the rules that most often point at a missing test: comparisons with synthesized thresholds and margins, logic, arithmetic, nil and error checks, guards, returned errors, `min`/`max` and order ([list](#targeted-profile-default)). One instrumented binary per consumer package holds all of them, and only mutants that the tests reach and that change something there are run. |
+| **Comparisons only** | `--rule boundary --rule negation --rule threshold --rule margin` | The default of v0.12 and earlier: instruments eligible integer comparisons (including `len`/`cap`) and float comparisons (`float32`/`float64`), tests boundary & negation changes, and synthesizes adjacent reachable integer thresholds and variable-RHS margins (`a >= b ± 1`) from runtime observations. |
 | **Conventional comparisons** | `--conventional` | Runs syntactic boundary and negation probe mutations without threshold/margin synthesis and without skipping whole mutants predicted to survive (unaffected consumer binaries are still skipped when another consumer diverges). |
 | **Full hybrid catalogue** | `--full` | Combines integer, float, and string comparison probes with the full AST source mutation catalogue below, routing probe-compatible operator, literal-step, and boolean edits through prebuilt `.test` binaries before falling back to per-edit overlays. |
 | **Source-only** | `--source-only` | Evaluates the full AST mutation catalogue exclusively through isolated per-edit `go test -overlay` runs (supports cgo files and bypasses probe instrumentation). |
 
+### Targeted profile (default)
+
+| Group | Rules | Mutants |
+| --- | --- | --- |
+| **Comparison** | `boundary`, `negation`, `threshold`, `margin` | `<` ↔ `<=`, `==` ↔ `!=`, the nearest threshold the tests do not tell apart, `a >= b ± 1` |
+| | `source-operator:comparison` | `==` ↔ `!=` of pointers, errors (`err != nil`), booleans and structs; boundary and negation of strings; negation of a comparison with a call in it |
+| **Logic** | `source-operator:logical`, `boolean-operand` | `&&` ↔ `\|\|`; one operand dropped |
+| | `remove-not`, `condition-negation` | `!x` → `x`; `if ok` → `if !(ok)` |
+| **Arithmetic** | `source-operator:arithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` and the same for `+=`, `-=`, `*=`, `/=`, `%=` |
+| **Guards & returns** | `guard-outcome` | Removes the `return`, `break` or `continue` that ends an `if` body |
+| | `statement-remove` | Removes the `panic` that ends an `if` body (every statement with `--full`) |
+| | `return-nil`, `return-boolean` | `return err` → `return nil` for errors and pointers; `return true` ↔ `return false` |
+| **Order & collections** | `min-max` | `min` ↔ `max`, `math.Min` ↔ `math.Max`, `slices.Min` ↔ `slices.Max` and `MinFunc` ↔ `MaxFunc` |
+| | `sequence-end` | `xs[0]` ↔ `xs[len(xs)-1]`, `xs[1:]` ↔ `xs[:len(xs)-1]` of slices and strings |
+| | `sort-order` | Reverses `sort.Slice`, `sort.Sort`, `sort.Ints`, `slices.Sort`, `slices.SortFunc` and their variants |
+
+When a replacement would bind differently from the original, it is reported as `operator-grouping` with parentheses. Left out are string concatenation, `x + 0` and `x - 0` of integers, `x * 1`, `x / 1`, capacities of `make`, `len(xs)-1` as an index (`sequence-end` covers it), numbers built from `iota`, constants in the literals of arrays, slices and maps, the step of a `for` loop, exits of loops without a condition, and guards after which nothing follows. `--full` has most of them.
+
+Some edits have no probe: constant expressions, code outside functions, functions with a `//go:` directive, operands whose evaluation order a probe could change, booleans of a named type, ordered comparisons of a type parameter that can be a float (NaN), and floating-point arithmetic on processors that fuse a product with a sum (such as arm64, or amd64 with `GOAMD64=v3`). Those are compiled one by one like the edits of `--full`, unless the coverage of the baseline shows that no test executes them.
+
+`--list-rules` prints every rule with its categories. `--rule` selects rules and `--exclude-rule` removes some of the selection; both accept `RULE` or `RULE:CATEGORY` and are repeatable (`rules` and `exclude_rules` in `tmt.toml`). `RULE:CATEGORY` does not match mutants without a category, and a selection that `--exclude-rule` leaves empty is an error:
+
+```sh
+# Comparisons only, as before v0.13. No other probe is built.
+targeted-mutation-go analyze --rule boundary --rule negation --rule threshold --rule margin ./...
+
+# Everything of the default profile except arithmetic
+targeted-mutation-go analyze --exclude-rule source-operator:arithmetic ./...
+```
+
+`--comparison boundary`, `--comparison negation` and `--conventional` without `--full` also run comparisons only.
+
+A mutant has the same ID in all profiles, so a baseline written with `--full` also works for the default. `--write-baseline` without `--full` keeps the entries of rules that the default profile covers only in part.
+
 ### Source mutation catalogue (`--full` and `--source-only`)
+
+These modes add to the rules above:
 
 | Family | Rules & supported edits |
 | --- | --- |
@@ -239,8 +276,8 @@ Format guarantees:
 | **Arithmetic & bitwise** | `+`, `-`, `*`, `/`, `%` (excluding `+`/`-` → `%`), `&`, `\|`, `^`, `&^`, `<<` ↔ `>>`, compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `\|=`, `^=`, `&^=`, `<<=`, `>>=`) plus replacement with plain `=`, unary `+` ↔ `-`, unary `^x` → `&x` when type-valid, `++` ↔ `--` |
 | **Conditions & control flow** | Logical `&&` ↔ `\|\|`, `&&`/`\|\|` individual operand replacement (`boolean-operand`), unary `!x` → `x` (`remove-not`), `if`/`for` condition forced `true`/`false` (`condition-constant`) and `!(cond)` (`condition-negation`), `break` ↔ `continue`, early `break` in `for ... range` (`range-break`), emptying non-empty blocks (`empty-block`) and `switch`/`select` clauses (`empty-case`) |
 | **Literals & returns** | Integer literals `±1` (`integer-step`), float literals `±1.0` (`float-step`), string literals (`""` → `"mutated"`, non-empty → `""`; `string-literal`), `true` ↔ `false` (`boolean-literal`), return value replacements with `true`/`false` (`return-boolean`), `0`/`""`/typed zero (`return-zero`), and `nil` (`return-nil`) |
-| **Errors & statements** | `err != nil` → `false` (`error-check`), `fmt.Errorf` / `*Errorf` `"%w"` → `"%v"` (`errorf-unwrap`), standalone expression/`defer`/`go`/`<-`/assignment/`++`/`--` statement removal (`statement-remove`), and blanking assignment LHS `x = rhs` → `_ = rhs` (`discard-assignment`) |
-| **Standard library & numeric intent** | Built-in `min` ↔ `max`, `math.Min` ↔ `Max`, `slices.Min` ↔ `Max` / `MinFunc` ↔ `MaxFunc` (`min-max`); `math.Floor`/`Ceil`/`Round`/`RoundToEven`/`Trunc` swaps (`rounding-mode`); `strings` & `bytes` `HasPrefix`/`HasSuffix` → `Contains` (`affix-contains`), `TrimPrefix` ↔ `TrimSuffix` & `CutPrefix` ↔ `CutSuffix` (`affix-end`), `Index`/`IndexByte`/`IndexAny` ↔ `LastIndex*` (`search-direction`), `Replace(..., 1)` ↔ `ReplaceAll(...)` (`replacement-count`); `slices.Contains`/`Index` 2–8 element scalar literal pruning (`slice-element-remove`); `(a * b) / c` → `((a / c) * b)` and `(a * (b / c))` (`integer-rounding-order`) |
+| **Errors & statements** | Removing the exit of a guard (`guard-outcome`), `err != nil` → `false` (`error-check`), `fmt.Errorf` / `*Errorf` `"%w"` → `"%v"` (`errorf-unwrap`), standalone expression/`defer`/`go`/`<-`/assignment/`++`/`--` statement removal (`statement-remove`), and blanking assignment LHS `x = rhs` → `_ = rhs` (`discard-assignment`) |
+| **Standard library & numeric intent** | Built-in `min` ↔ `max`, `math.Min` ↔ `Max`, `slices.Min` ↔ `Max` / `MinFunc` ↔ `MaxFunc` (`min-max`); `math.Floor`/`Ceil`/`Round`/`RoundToEven`/`Trunc` swaps (`rounding-mode`); the other end of a sequence (`sequence-end`) and the reversed sort (`sort-order`); `strings` & `bytes` `HasPrefix`/`HasSuffix` → `Contains` (`affix-contains`), `TrimPrefix` ↔ `TrimSuffix` & `CutPrefix` ↔ `CutSuffix` (`affix-end`), `Index`/`IndexByte`/`IndexAny` ↔ `LastIndex*` (`search-direction`), `Replace(..., 1)` ↔ `ReplaceAll(...)` (`replacement-count`); `slices.Contains`/`Index` 2–8 element scalar literal pruning (`slice-element-remove`); `(a * b) / c` → `((a / c) * b)` and `(a * (b / c))` (`integer-rounding-order`) |
 
 Operator coverage and verdicts were validated against **Gremlins 0.6.0**, **gomutants 0.7.3**, **gomu 0.3.0**, and **go-mutants 0.1.2** on a recorded peer fixture (`benchmarks/peer_parity.py`)—see [benchmarks/README.md](benchmarks/README.md).
 
@@ -348,11 +385,13 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--full` | `false` | Run comparison probes together with the full source mutation catalogue |
+| `--full` | `false` | Add the full source mutation catalogue to the default profile |
 | `--source-only` | `false` | Run the full catalogue exclusively via isolated per-edit source overlays |
 | `--conventional` | `false` | Disable threshold/margin synthesis and predicted-survivor whole-mutant skipping (incompatible with `--verify-witnesses`) |
-| `--comparison <KIND>` | `all` | Filter comparison probe candidates (`all`, `boundary`, or `negation`) |
-| `--exclude-rule <RULE>` | — | Exclude a specific validated rule name such as `negation`, `margin`, `empty-block`, `integer-step`, or `string-literal:messages` (error/log/panic message literals and `log/slog` attribute keys) (repeatable; unknown names fail with suggestions) |
+| `--comparison <KIND>` | `all` | Filter comparison probe candidates (`all`, `boundary`, or `negation`); `boundary` and `negation` turn the other rules of the default profile off |
+| `--rule <RULE>` | — | Run only this rule, or `RULE:CATEGORY` such as `source-operator:logical` (repeatable). A rule that the selected mode never applies is an error |
+| `--list-rules` | `false` | Print the rules of the default profile and of `--full` with their categories, and exit |
+| `--exclude-rule <RULE>` | — | Exclude a specific validated rule name, also from the selection of `--rule`, such as `negation`, `margin`, `empty-block`, `integer-step`, or `string-literal:messages` (error/log/panic message literals and `log/slog` attribute keys) (repeatable; unknown names fail with suggestions) |
 | `--exclude-file <GLOB>` | — | Skip mutations in files matching `<GLOB>` (a pattern naming an existing file is matched literally first, so `rate[ab].go` excludes only that file when it exists and acts as a glob otherwise; basename match without `/`; `--dir`-relative path match when `/` is present, including leading `./`, with `**` path segments matching zero or more directories; excluded files still compile and run in tests; a pattern that matches no file of the selected packages emits a warning on `stderr`; repeatable; `.tmt.toml`: `exclude_files`) |
 | `--list` | `false` | Preview candidate mutations without compiling or running tests (incompatible with `--baseline`, `--write-baseline`, `--checkpoint`, and `--audit`) |
 
@@ -375,7 +414,7 @@ Flags and package patterns may appear in any order (`targeted-mutation-go analyz
 | `--fail-on-gaps`, `--no-fail-on-gaps` | `--fail-on-gaps` | Whether unsuppressed gaps make a complete run exit with `2` or with `0`. Errors still exit with `1` and incomplete runs with `3`, and the report is the same. The last of the two flags wins (`.tmt.toml`: `fail_on_gaps`) |
 | `--ignore-likely-equivalent` | `false` | Do not fail exit code (`2`) on surviving gaps annotated as `likely-equivalent` without a verified witness; findings, summaries, `--write-baseline`, verified-witness gaps, and `weakened-test` failures are unchanged; incompatible with `--report-only` (`.tmt.toml`: `ignore_likely_equivalent`) |
 | `--emit-todos <FILE>` | — | Write a Go test skeleton with `t.Skip("TODO: ...")` stubs for unsuppressed gaps, with the known distinguishing input and threshold interval as comments; for an `ASSERTION GAP`, `--suggest-assertions` adds the tests that already use the input (refuses to overwrite existing files or symlinks; skips creating a file when there are 0 gaps; stub names are derived from the finding ID, and gaps whose stub (`// id:` marker) already exists in the package are skipped) |
-| `--show-unreached` | `false` | Include comparison sites not executed by any selected test binary |
+| `--show-unreached` | `false` | Include sites not executed by any selected test binary |
 | `--show-killed` | `false` | Include `killed` mutations in the findings list |
 | `--show-non-viable` | `false` | Include `non-viable` candidates in `text` output |
 | `--baseline <FILE>` | — | Suppress known gap IDs listed in `<FILE>` from output and exit status (accepts both legacy string arrays and rich `{id, file, line, rule, expression, mutation, reason}` entries) |
@@ -439,7 +478,7 @@ flowchart LR
     I --> J["KILLED / SOURCE SURVIVOR / NON VIABLE"]
 ```
 
-1. **Typed package discovery.** Loads target packages with `golang.org/x/tools/go/packages` under the active build tags and `GOOS`/`GOARCH`. Integer comparisons (including named integer types, `int`/`uint`/`uintptr`, and built-in `len`/`cap`) and float comparisons (`float32`/`float64`) are instrumented where evaluation order cannot change; `--full` additionally instruments string comparisons. Synthetic probe files are named to sort before all package `.go` files and use zero-initialized lazy state so Go package-level `var` initialization order is never altered.
+1. **Typed package discovery.** Loads target packages with `golang.org/x/tools/go/packages` under the active build tags and `GOOS`/`GOARCH`. Integer comparisons (including named integer types, `int`/`uint`/`uintptr`, and built-in `len`/`cap`) and float comparisons (`float32`/`float64`) are instrumented where evaluation order cannot change; string comparisons and the operators, conditions, guards, returns, order and collection operations of the default profile are instrumented under the same condition. The rewritten `&&` and `||` keep short-circuit evaluation, and no operand moves into a closure, so stack frames and `recover` behave as before. Synthetic probe files are named to sort before all package `.go` files and use zero-initialized lazy state so Go package-level `var` initialization order is never altered.
 2. **Dual baseline verification & adaptive timeout.** Runs `go test -json -count=1` (including default `go vet`), derives an adaptive per-package timeout (`5s + 5×test_runtime` from `go test -json` package execution durations when `--timeout` is unset), compiles one instrumented `.test` binary per non-skipped consumer package inside a temporary `go -overlay`, and verifies identical test inventories. With an explicit `--timeout`, `--jobs` above 1 and a single test package, the instrumented binary is built while the ordinary baseline runs. The compiler runs no test, so it can only add load: if the ordinary baseline does not build or pass next to it, it runs again alone, and that run decides. If the instrumented baseline does not pass with that binary, for example because a test changed an embedded file while the compiler read it, the binary is built once more and the second run decides. Without `--timeout` the build waits, because the load would lengthen the measured duration. No candidate is evaluated, and no result of a mutant is written to `--checkpoint`, before both baselines have passed. Before that, a new checkpoint only gets its header, and an existing one changes only if `--checkpoint-reset-on-mismatch` resets it or its last record is incomplete and dropped.
 3. **Lock-free shared-memory tracing.** During the baseline run, each comparison site updates a 40-byte `mmap` slot (`Flags` including IEEE-754 `Unordered` bit `32` for `NaN`, `Below`, `~Above`, `~BelowGap`, `~AboveGap`) using Go 1.18-compatible `sync/atomic` compare-and-swap loops, mapping signed integers to monotonic `uint64` ranks via `uint64(v) ^ (1 << 63)`.
 4. **Interval/margin planning, verified activation & process cleanup.** From recorded extrema and rank gaps, the planner computes observation-equivalent threshold intervals (clamped to attainable bounds and jumping across impossible bitmask holes and exact small-modulus remainders) and overflow-free variable-RHS margins (`a >= b ± 1`), skipping provable survivors (`observed`). Remaining candidates run with `-failfast` in dedicated process groups (`Setpgid`) with private `mmap` traces; process groups (`pid > 1`) are terminated (`SIGKILL`) after every normal or timed-out exit. Parallel timeouts are rechecked serially (`--timeout-recheck serial`), and confirmed probe and source test timeouts are counted as `killed` (`timed_out`).

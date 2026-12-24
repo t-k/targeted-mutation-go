@@ -1,0 +1,9 @@
+# A mutant of the default profile. A probe switches it on in the one instrumented
+# binary; source marks a function that cannot be instrumented.
+Rule: logical, operand, not, condition, arithmetic, compound, nil, return-nil, return-boolean, min-max, sequence-end, sort-order, guard
+Route: probe, source
+Seen: unreached, same, weak, killed
+Mode: default, verified
+
+# These mutants change the result whenever they are reached.
+IF [Rule] IN {"not", "condition", "nil", "return-boolean", "guard"} THEN [Seen] <> "same";

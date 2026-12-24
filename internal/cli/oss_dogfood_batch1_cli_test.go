@@ -124,7 +124,7 @@ func TestMixedWorkspaceReportsTheUnevaluatedModule(t *testing.T) {
 		t.Errorf("packages = %+v", pkgs)
 	}
 	for format, want := range map[string]string{
-		"text": "NOT EVALUATED 1 comparison site(s)", "markdown": "Not evaluated (`unsupported-go-version`)", "sarif": `"executionSuccessful":false`,
+		"text": "NOT EVALUATED 1 site(s)", "markdown": "Not evaluated (`unsupported-go-version`)", "sarif": `"executionSuccessful":false`,
 	} {
 		for _, extra := range [][]string{nil, {"--report-only"}} {
 			code, out, errOut := runCLI(append([]string{"analyze", "--dir", dir, "--no-config", "--checkpoint", journal, "--format", format}, extra...)...)

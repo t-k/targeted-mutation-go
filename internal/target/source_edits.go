@@ -42,18 +42,30 @@ type sourceEdits struct {
 	pivots    map[int]*Site
 	added     map[editKey]bool
 	rawSource bool
+	// targeted limits the rules to the default profile.
+	targeted bool
+	// probes allows new sites for edits that wrap needs.
+	probes    bool
+	testDecls map[string]bool
+	order     *evalOrder
 }
 
-func discoverSourceEdits(file *File, tree *ast.File, positions *token.File, pkg *packages.Package, scope Scope, rawSource bool) {
-	edits := sourceEdits{file: file, positions: positions, pkg: pkg, scope: scope,
-		probed: make(map[int]*Site, len(file.Sites)), pivots: make(map[int]*Site), added: make(map[editKey]bool), rawSource: rawSource}
+func discoverSourceEdits(file *File, tree *ast.File, positions *token.File, pkg *packages.Package, scope Scope, rawSource, probes bool, testDecls map[string]bool) {
+	edits := newSourceEdits(file, positions, pkg, scope, rawSource, probes, testDecls)
+	ast.PreorderStack(tree, nil, edits.visit)
+}
+
+func newSourceEdits(file *File, positions *token.File, pkg *packages.Package, scope Scope, rawSource, probes bool, testDecls map[string]bool) *sourceEdits {
+	edits := &sourceEdits{file: file, positions: positions, pkg: pkg, scope: scope,
+		probed: make(map[int]*Site, len(file.Sites)), pivots: make(map[int]*Site), added: make(map[editKey]bool),
+		rawSource: rawSource, probes: probes, testDecls: testDecls}
 	for _, site := range file.Sites {
 		edits.probed[site.OperatorAt] = site
 		if site.LiteralAt != 0 {
 			edits.pivots[site.LiteralAt] = site
 		}
 	}
-	ast.PreorderStack(tree, nil, edits.visit)
+	return edits
 }
 
 func (e *sourceEdits) visit(node ast.Node, ancestors []ast.Node) bool {
@@ -68,7 +80,7 @@ func (e *sourceEdits) visit(node ast.Node, ancestors []ast.Node) bool {
 	case *ast.ImportSpec:
 		return false
 	case *ast.BinaryExpr:
-		e.binary(n, parent)
+		e.binary(n, ancestors)
 		e.integerRounding(n)
 	case *ast.UnaryExpr:
 		e.unary(n)
@@ -85,9 +97,10 @@ func (e *sourceEdits) visit(node ast.Node, ancestors []ast.Node) bool {
 			e.boolean(n, true, "boolean-literal")
 		}
 	case *ast.AssignStmt:
-		e.assign(n, parent)
+		e.assign(n, ancestors)
 	case *ast.IncDecStmt:
 		if edit := e.swap(n.TokPos, n.Tok, token.DEC, token.INC); edit != nil {
+			edit.Category = categoryArithmetic
 			if site := e.probed[e.positions.Offset(n.TokPos)]; site != nil && site.Assign && site.IncDec {
 				edit.Site = site
 				if n.Tok == token.INC {
@@ -105,6 +118,11 @@ func (e *sourceEdits) visit(node ast.Node, ancestors []ast.Node) bool {
 		e.swap(n.TokPos, n.Tok, token.CONTINUE, token.BREAK)
 	case *ast.IfStmt:
 		e.condition(n.Cond)
+		e.guard(n, ancestors)
+	case *ast.IndexExpr:
+		e.sequenceIndex(n, ancestors)
+	case *ast.SliceExpr:
+		e.sequenceSlice(n, ancestors)
 	case *ast.ForStmt:
 		e.condition(n.Cond)
 	case *ast.RangeStmt:
@@ -200,7 +218,19 @@ func (e *sourceEdits) swap(pos token.Pos, original, first, second token.Token) *
 	return nil
 }
 
-func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
+func (e *sourceEdits) binary(n *ast.BinaryExpr, ancestors []ast.Node) {
+	var parent ast.Node
+	if len(ancestors) != 0 {
+		parent = ancestors[len(ancestors)-1]
+	}
+	first := len(e.file.Edits)
+	defer func() {
+		for i := first; i < len(e.file.Edits); i++ {
+			if edit := &e.file.Edits[i]; edit.Kind == "source-operator" || edit.Kind == "operator-grouping" {
+				edit.Category = operatorCategory(n.Op)
+			}
+		}
+	}()
 	original := operator(n.Op)
 	site := e.probed[e.positions.Offset(n.OpPos)]
 	for _, family := range binaryFamilies {
@@ -209,6 +239,9 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 		}
 		for _, replacement := range family {
 			if n.Op == replacement || (n.Op == token.ADD || n.Op == token.SUB) && replacement == token.REM {
+				continue
+			}
+			if e.targeted && !e.targetsOperator(n, replacement, site, ancestors) {
 				continue
 			}
 			if e.isBoundEquivalent(n, replacement) {
@@ -223,10 +256,12 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 					if repCode != 0 {
 						edited := *n
 						edited.Op = replacement
-						if e.pkg.TypesInfo.Types[n].Value != nil || e.check(n.Pos(), &edited) {
-							if edit := e.operator(n.OpPos, n.Op, replacement); edit != nil {
-								edit.Site, edit.ArithOp = site, repCode
-							}
+						valid := e.check(n.Pos(), &edited)
+						if !valid && (e.targeted || e.pkg.TypesInfo.Types[n].Value == nil) {
+							continue
+						}
+						if edit := e.operator(n.OpPos, n.Op, replacement); edit != nil && valid {
+							edit.Site, edit.ArithOp = site, repCode
 						}
 					}
 					continue
@@ -257,6 +292,13 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 						}
 						continue
 					}
+					// The inverted result is that of the inverted operator, except for NaN.
+					if other == original.Negate() && !hasFloatType(e.pkg.TypesInfo.TypeOf(n.X)) {
+						if edit := e.operator(n.OpPos, n.Op, replacement); edit != nil {
+							edit.Site, edit.ArithOp = site, 1
+						}
+						continue
+					}
 					// Fall through to type-check ordered replacements (e.g. generic T ~int)
 					// that the boolean equality probe cannot represent.
 				} else {
@@ -282,7 +324,9 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 				e.operator(n.OpPos, n.Op, replacement)
 			case grouped:
 				// Some peers edit source tokens and others print an edited AST.
-				e.operator(n.OpPos, n.Op, replacement)
+				if !e.targeted {
+					e.operator(n.OpPos, n.Op, replacement)
+				}
 				if valid {
 					if edit := e.replace(n, "operator-grouping", "(("+e.text(n.X)+") "+replacement.String()+" ("+e.text(n.Y)+"))"); edit != nil && site != nil {
 						switch {
@@ -307,16 +351,29 @@ func (e *sourceEdits) binary(n *ast.BinaryExpr, parent ast.Node) {
 		// add() は e.file.Edits の要素ポインタを返す。次の追加で配列が再確保されると古いポインタへの書き込みが失われるので、
 		// 左オペランドの編集は右オペランドの編集を追加する前に仕上げる。
 		logic := site != nil && site.Logic
-		if leftEdit := e.boolean(n.X, n.Op == token.LAND, "boolean-operand"); logic && leftEdit != nil && site.CanDropLeft && e.separatesBoolean(leftEdit) {
-			leftEdit.Site, leftEdit.ArithOp = site, 2
+		// A probe can drop the last use of a variable, which the source edit cannot
+		// without a repair. The full catalogue leaves that to the compiler.
+		// Dropping a whole chain a && b of (a && b) && c is no better than dropping a.
+		if !e.targeted || !isChain(n.X, n.Op) {
+			if leftEdit := e.boolean(n.X, n.Op == token.LAND, "boolean-operand"); logic && leftEdit != nil && (e.targeted || site.CanDropLeft) && e.separatesBoolean(leftEdit) {
+				leftEdit.Site, leftEdit.ArithOp = site, 2
+			}
 		}
-		if rightEdit := e.boolean(n.Y, n.Op == token.LAND, "boolean-operand"); logic && rightEdit != nil && site.CanDropRight && e.separatesBoolean(rightEdit) {
+		if e.targeted && isChain(n.Y, n.Op) {
+			return
+		}
+		if rightEdit := e.boolean(n.Y, n.Op == token.LAND, "boolean-operand"); logic && rightEdit != nil && (e.targeted || site.CanDropRight) && e.separatesBoolean(rightEdit) {
 			rightEdit.Site, rightEdit.ArithOp = site, 3
 		}
 	}
-	if n.Op == token.NEQ && (e.errorAndNil(n.X, n.Y) || e.errorAndNil(n.Y, n.X)) {
+	if !e.targeted && n.Op == token.NEQ && (e.errorAndNil(n.X, n.Y) || e.errorAndNil(n.Y, n.X)) {
 		e.boolean(n, false, "error-check")
 	}
+}
+
+func isChain(expr ast.Expr, op token.Token) bool {
+	operand, ok := ast.Unparen(expr).(*ast.BinaryExpr)
+	return ok && operand.Op == op
 }
 
 func (e *sourceEdits) recordAutoSuppressed(pos token.Pos, rule, category, mutation, pkgQualifier, reason string) {
@@ -498,10 +555,15 @@ func changesGrouping(n *ast.BinaryExpr, parent ast.Node, replacement token.Token
 }
 
 func (e *sourceEdits) unary(n *ast.UnaryExpr) {
+	categorize := func(edit *Edit) {
+		if edit != nil {
+			edit.Category = operatorCategory(n.Op)
+		}
+	}
 	switch n.Op {
 	case token.NOT:
 		// Keep grouping when the removed negation enclosed a comparison.
-		if edit := e.replace(n, "remove-not", e.text(n.X)); edit != nil {
+		if edit := e.replace(n, "remove-not", e.separated(n, e.text(n.X))); edit != nil {
 			if site := e.probed[e.positions.Offset(n.OpPos)]; site != nil && site.Bool {
 				edit.Site, edit.ArithOp = site, 1
 			}
@@ -512,18 +574,18 @@ func (e *sourceEdits) unary(n *ast.UnaryExpr) {
 			replacement = token.ADD
 		}
 		if e.joinsToken(n.OpPos, n.Op, replacement) {
-			e.add(n.OpPos, n.OpPos+1, n.OpPos, "source-operator", " "+replacement.String()+" ")
+			categorize(e.add(n.OpPos, n.OpPos+1, n.OpPos, "source-operator", " "+replacement.String()+" "))
 		} else {
-			e.operator(n.OpPos, n.Op, replacement)
+			categorize(e.operator(n.OpPos, n.Op, replacement))
 		}
 	case token.XOR:
 		edited := *n
 		edited.Op = token.AND
 		if e.check(n.Pos(), &edited) {
 			if e.joinsToken(n.OpPos, n.Op, token.AND) {
-				e.add(n.OpPos, n.OpPos+1, n.OpPos, "source-operator", " & ")
+				categorize(e.add(n.OpPos, n.OpPos+1, n.OpPos, "source-operator", " & "))
 			} else {
-				e.operator(n.OpPos, n.Op, token.AND)
+				categorize(e.operator(n.OpPos, n.Op, token.AND))
 			}
 		}
 	}
@@ -584,12 +646,17 @@ func (e *sourceEdits) literal(n *ast.BasicLit, ancestors []ast.Node) {
 	}
 }
 
-func (e *sourceEdits) assign(n *ast.AssignStmt, parent ast.Node) {
+func (e *sourceEdits) assign(n *ast.AssignStmt, ancestors []ast.Node) {
 	if n.Tok == token.DEFINE {
 		return
 	}
-	e.remove(n, parent)
+	if !e.targeted {
+		e.remove(n, ancestors[len(ancestors)-1])
+	}
 	if n.Tok == token.ASSIGN {
+		if e.targeted {
+			return
+		}
 		replacements := make([]string, len(n.Lhs))
 		allBlank := true
 		for i, expr := range n.Lhs {
@@ -608,8 +675,18 @@ func (e *sourceEdits) assign(n *ast.AssignStmt, parent ast.Node) {
 	for _, family := range compoundFamilies {
 		if slices.Contains(family, n.Tok) {
 			for _, replacement := range family {
+				if e.targeted && !e.targetsAssignment(n, replacement, ancestors) {
+					continue
+				}
+				if replacement == token.REM_ASSIGN && len(n.Lhs) == 1 && !e.rawSource && hasFloatType(e.pkg.TypesInfo.TypeOf(n.Lhs[0])) {
+					continue // floats have no %
+				}
 				if replacement != n.Tok && !((n.Tok == token.ADD_ASSIGN || n.Tok == token.SUB_ASSIGN) && replacement == token.REM_ASSIGN) {
-					if edit := e.operator(n.TokPos, n.Tok, replacement); edit != nil && site != nil && site.Assign && !site.IncDec {
+					edit := e.operator(n.TokPos, n.Tok, replacement)
+					if edit != nil {
+						edit.Category = operatorCategory(n.Tok)
+					}
+					if edit != nil && site != nil && site.Assign && !site.IncDec {
 						if (replacement == token.QUO_ASSIGN || replacement == token.REM_ASSIGN) && constZeroRHS {
 							continue
 						}
@@ -619,8 +696,14 @@ func (e *sourceEdits) assign(n *ast.AssignStmt, parent ast.Node) {
 					}
 				}
 			}
-			if edit := e.operator(n.TokPos, n.Tok, token.ASSIGN); edit != nil && site != nil && site.Assign && !site.IncDec {
-				edit.Site, edit.ArithOp = site, 10
+			if e.targeted {
+				break
+			}
+			if edit := e.operator(n.TokPos, n.Tok, token.ASSIGN); edit != nil {
+				edit.Category = operatorCategory(n.Tok)
+				if site != nil && site.Assign && !site.IncDec {
+					edit.Site, edit.ArithOp = site, 10
+				}
 			}
 			break
 		}
@@ -647,6 +730,10 @@ func (e *sourceEdits) condition(expr ast.Expr) {
 	}
 	e.boolean(expr, false, "condition-constant")
 	e.boolean(expr, true, "condition-constant")
+	e.negateCondition(expr)
+}
+
+func (e *sourceEdits) negateCondition(expr ast.Expr) {
 	if edit := e.replace(expr, "condition-negation", "!("+e.text(expr)+")"); edit != nil {
 		if site := e.comparison(expr); site != nil && !site.IsSchemata() && (!site.Float || site.Op == analysis.EQ || site.Op == analysis.NE) {
 			edit.Site, edit.Operator = site, site.Op.Negate()
@@ -673,10 +760,7 @@ func (e *sourceEdits) boolean(node ast.Node, value bool, kind string) *Edit {
 			return nil
 		}
 	}
-	if text[0] != '(' && followsIdentifierByte(e.file.Data, e.positions.Offset(node.Pos())) {
-		text = "(" + text + ")"
-	}
-	edit := e.replace(node, kind, text)
+	edit := e.replace(node, kind, e.separated(node, text))
 	if expr, ok := node.(ast.Expr); edit != nil && ok {
 		if kind == "boolean-literal" {
 			if site := e.boolSite(expr); site != nil {
@@ -707,6 +791,15 @@ func (e *sourceEdits) boolean(node ast.Node, value bool, kind string) *Edit {
 		}
 	}
 	return edit
+}
+
+// separated puts text, the replacement of node, in parentheses if it would join
+// with the word in front of it, as in return(p).
+func (e *sourceEdits) separated(node ast.Node, text string) string {
+	if followsIdentifierByte(e.file.Data, e.positions.Offset(node.Pos())) && followsIdentifierByte([]byte(text), 1) {
+		return "(" + text + ")"
+	}
+	return text
 }
 
 func (e *sourceEdits) separatesBoolean(edit *Edit) bool {
@@ -792,8 +885,16 @@ func (e *sourceEdits) returns(n *ast.ReturnStmt, ancestors []ast.Node) {
 	for _, field := range results.List {
 		count := max(1, len(field.Names))
 		typ := e.pkg.TypesInfo.TypeOf(field.Type)
-		for _, result := range n.Results[offset : offset+count] {
+		for i, result := range n.Results[offset : offset+count] {
+			if e.targeted && !e.targetsReturn(result, typ) {
+				continue
+			}
 			e.returnValue(result, field.Type, typ)
+			if last := len(e.file.Edits) - 1; last >= 0 {
+				if edit := &e.file.Edits[last]; edit.Kind == "return-nil" && edit.Start == e.positions.Offset(result.Pos()) && edit.Site == nil {
+					e.wrapReturn(edit, n, offset+i, typ, ancestors)
+				}
+			}
 		}
 		offset += count
 	}
@@ -824,7 +925,7 @@ func (e *sourceEdits) returnValue(expr, typeExpr ast.Expr, typ types.Type) {
 		case basic.Info()&types.IsNumeric != 0:
 			value := e.pkg.TypesInfo.Types[expr].Value
 			if value == nil || !constant.Compare(value, token.EQL, constant.MakeInt64(0)) {
-				e.replace(expr, "return-zero", "0")
+				e.replace(expr, "return-zero", e.separated(expr, "0"))
 			}
 			return
 		case basic.Info()&types.IsString != 0:
@@ -839,7 +940,7 @@ func (e *sourceEdits) returnValue(expr, typeExpr ast.Expr, typ types.Type) {
 		if literal, ok := ast.Unparen(expr).(*ast.BasicLit); ok {
 			switch literal.Kind {
 			case token.INT, token.FLOAT:
-				e.replace(expr, "return-zero", "0")
+				e.replace(expr, "return-zero", e.separated(expr, "0"))
 			case token.STRING:
 				e.replace(expr, "return-zero", `""`)
 			}
@@ -847,7 +948,7 @@ func (e *sourceEdits) returnValue(expr, typeExpr ast.Expr, typ types.Type) {
 	}
 	if types.AssignableTo(types.Typ[types.UntypedNil], typ) && e.nameAvailable(expr.Pos(), "nil") {
 		if id, ok := ast.Unparen(expr).(*ast.Ident); !ok || !e.builtin(id, "nil") {
-			e.replace(expr, "return-nil", "nil")
+			e.replace(expr, "return-nil", e.separated(expr, "nil"))
 		}
 		return
 	}

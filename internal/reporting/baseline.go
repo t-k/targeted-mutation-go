@@ -328,7 +328,7 @@ func WriteBaselineWithOptions(path string, report campaign.Report, id func(campa
 				continue
 			}
 			preserve := opts.Scoped
-			if !preserve && opts.ComparisonOnly && (entry.Rule == "" || !isComparisonRule(entry.Rule)) {
+			if !preserve && opts.ComparisonOnly && !campaign.ProfileCoversRule(entry.Rule) {
 				preserve = true
 			}
 			if !preserve && entry.File != "" && opts.Dir != "" && len(report.EvaluatedFiles) > 0 && !report.EvaluatedFiles[entry.File] {
@@ -402,14 +402,6 @@ func WriteBaselineWithOptions(path string, report campaign.Report, id func(campa
 		return WriteBaselineResult{}, err
 	}
 	return WriteBaselineResult{Count: len(document.IDs), Preserved: preserved, Removed: removed}, nil
-}
-
-func isComparisonRule(rule string) bool {
-	switch rule {
-	case "boundary", "negation", "threshold", "margin":
-		return true
-	}
-	return false
 }
 
 // publishBaseline atomically replaces path with document. An existing file

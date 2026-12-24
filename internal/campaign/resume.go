@@ -237,6 +237,7 @@ func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (
 		"undo_changes":      fmt.Sprintf("%t", cfg.UndoChanges),
 		"no_weakened_tests": fmt.Sprintf("%t", cfg.NoWeakenedTests),
 		"shard":             fmt.Sprintf("%q", cfg.Shard),
+		"rules":             strings.Join(cfg.Rules, ","),
 		"exclude_rules":     strings.Join(cfg.ExcludeRules, ","),
 		"exclude_files":     strings.Join(cfg.ExcludeFiles, ","),
 		"go_version":        s.env.GOVERSION,

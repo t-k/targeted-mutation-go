@@ -27,6 +27,7 @@ type goEnvironment struct {
 	GOROOT, GOOS, GOARCH, GOFLAGS string
 	GOVERSION, GOWORK, GOMOD      string
 	GOCACHE, GOTMPDIR, GOMODCACHE string
+	GOAMD64                       string
 }
 
 type killGraceOutcome struct {
@@ -90,7 +91,7 @@ type commandResult struct {
 }
 
 func environment(ctx context.Context, dir string) (goEnvironment, error) {
-	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOROOT", "GOOS", "GOARCH", "GOFLAGS", "GOVERSION", "GOWORK", "GOMOD", "GOCACHE", "GOTMPDIR", "GOMODCACHE")
+	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOROOT", "GOOS", "GOARCH", "GOFLAGS", "GOVERSION", "GOWORK", "GOMOD", "GOCACHE", "GOTMPDIR", "GOMODCACHE", "GOAMD64")
 	cmd.Dir = dir
 	outcome := configureProcess(cmd)
 	out, err := outputWithCleanup(ctx, cmd, 0, outcome)

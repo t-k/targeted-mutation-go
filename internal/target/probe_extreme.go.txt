@@ -1,0 +1,15 @@
+
+func PROBEExtreme[T PROBEOrdered](site int, smallest bool, first T, rest ...T) T {
+	low, high := first, first
+	for _, value := range rest {
+		low, high = min(low, value), max(high, value)
+	}
+	original, mutant := high, low
+	if smallest {
+		original, mutant = low, high
+	}
+	if PROBESwitch(site, PROBEDiffers(original, mutant)) {
+		return mutant
+	}
+	return original
+}

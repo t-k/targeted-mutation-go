@@ -98,8 +98,8 @@ func TestSemanticRulesPICT(t *testing.T) {
 				for _, file := range pkg.Files {
 					for _, edit := range file.Edits {
 						if edit.Kind == w.kind {
-							if edit.Site != nil {
-								t.Errorf("%s unexpectedly routed to a comparison probe", edit.Kind)
+							if probed := mode == "full" && edit.Kind == "min-max"; probed != (edit.Site != nil) {
+								t.Errorf("%s has probe site %v, want %v", edit.Kind, edit.Site != nil, probed)
 							}
 							found = append(found, edit.After)
 						}

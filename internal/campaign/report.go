@@ -211,7 +211,7 @@ func (f Finding) MutationText() string {
 	switch strings.TrimSpace(f.Mutation) {
 	case "", ";": // A deleted labelled statement leaves the semicolon.
 		switch f.Rule {
-		case "statement-remove":
+		case "statement-remove", "guard-outcome":
 			return "(delete statement)"
 		case "empty-block":
 			return "(empty block)"

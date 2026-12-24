@@ -83,7 +83,7 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	})
 	options.StringVar(&cfg.TestRun, "test", "", "select tests with a Go -run expression")
 	options.StringVar(&cfg.SkipTest, "skip-test", "", "skip tests matching a Go -skip expression (can be combined with --test)")
-	options.StringVar(&cfg.Comparison, "comparison", "all", "comparison rules (all, boundary, or negation)")
+	options.StringVar(&cfg.Comparison, "comparison", "all", "comparison rules (all, boundary, or negation); boundary and negation leave out the other rules of the default profile")
 	options.StringVar(&cfg.Tags, "tags", "", "comma-separated Go build tags")
 	options.IntVar(&cfg.Jobs, "jobs", min(4, runtime.GOMAXPROCS(0)), "maximum concurrent build or mutation workers")
 	options.DurationVar(&cfg.Timeout, "timeout", 0, "timeout per test package process (default: adaptive 5s + 5x test runtime)")
@@ -96,14 +96,14 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	options.BoolVar(&cfg.Quiet, "quiet", false, "suppress progress and advisory notices on stderr")
 	options.IntVar(&cfg.InfraRetries, "infra-retries", 0, "retry baseline or mutant runs up to N times when failing before any test starts")
 	options.StringVar(&cfg.Network, "network", "inherit", "network access for test processes (inherit or none for loopback-only isolation on Linux/macOS)")
-	options.BoolVar(&cfg.Full, "full", false, "also run the source mutation catalogue")
+	options.BoolVar(&cfg.Full, "full", false, "run the whole source mutation catalogue; edits without a probe are compiled one by one")
 	options.BoolVar(&cfg.SourceOnly, "source-only", false, "run the full catalogue as source mutations")
 	options.BoolVar(&cfg.IncludeGenerated, "include-generated", false, "also discover mutations in generated Go sources")
 	options.BoolVar(&cfg.Conventional, "conventional", false, "run boundary and negation mutations without threshold synthesis")
 	options.BoolVar(&cfg.VerifySurvivors, "verify-survivors", false, "replay comparison mutants whose observations predict survival")
 	options.BoolVar(&cfg.VerifyWitnesses, "verify-witnesses", false, "compile and run synthesized witness tests for direct calls")
 	options.BoolVar(&cfg.SuggestAssertions, "suggest-assertions", false, "find affected tests and verify concrete assertion suggestions")
-	options.BoolVar(&cfg.ShowUnreached, "show-unreached", false, "include comparison sites the selected tests did not reach")
+	options.BoolVar(&cfg.ShowUnreached, "show-unreached", false, "include sites the selected tests did not reach")
 	options.BoolVar(&cfg.UndoChanges, "undo-changes", false, "run tests with each edited Go hunk restored to --since")
 	options.BoolVar(&cfg.NoWeakenedTests, "no-weakened-tests", false, "skip checking unchanged code for weakened tests when --since is set")
 	options.BoolVar(&cfg.KilledFindings, "show-killed", false, "include killed mutants in the report")
@@ -125,7 +125,12 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	})
 	options.BoolVar(&cfg.ReportOnly, "report-only", false, "render a report from an existing --checkpoint journal without running tests")
 	options.IntVar(&cfg.Audit, "audit", 0, "compare up to N completed probe mutations with the actual source edits")
-	options.Func("exclude-rule", "skip a mutation rule (repeatable)", func(value string) error {
+	options.Func("rule", "run only this mutation rule, or RULE:CATEGORY (repeatable; see --list-rules)", func(value string) error {
+		cfg.Rules = append(cfg.Rules, value)
+		return nil
+	})
+	listRules := options.Bool("list-rules", false, "list the mutation rules and exit")
+	options.Func("exclude-rule", "skip a mutation rule, or RULE:CATEGORY (repeatable; applied after --rule)", func(value string) error {
 		cfg.ExcludeRules = append(cfg.ExcludeRules, value)
 		return nil
 	})
@@ -169,6 +174,13 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 			fmt.Fprintf(safeErr, "did you mean --%s?\n", suggestion)
 		}
 		return 1
+	}
+	if *listRules {
+		if err := campaign.WriteRules(out); err != nil {
+			fmt.Fprintln(safeErr, err)
+			return 1
+		}
+		return 0
 	}
 	setFlags := make(map[string]bool)
 	options.Visit(func(f *flag.Flag) {
@@ -406,7 +418,7 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		} else {
 			explicitNarrowPatterns := len(cfg.Patterns) > 0 && !slices.Equal(cfg.Patterns, []string{"./..."})
 			narrowComparison := cfg.Comparison != "" && cfg.Comparison != "all"
-			scoped := report.Scoped || explicitNarrowPatterns || len(cfg.Lines) > 0 || cfg.Since != "" || cfg.Shard != "" || len(cfg.ExcludeFiles) > 0 || len(cfg.ExcludeRules) > 0 || cfg.TestRun != "" || cfg.SkipTest != "" || narrowComparison || cfg.Tags != "" || cfg.SourceOnly || cfg.IncludeGenerated || cfg.Conventional
+			scoped := report.Scoped || explicitNarrowPatterns || len(cfg.Lines) > 0 || cfg.Since != "" || cfg.Shard != "" || len(cfg.ExcludeFiles) > 0 || len(cfg.Rules) > 0 || len(cfg.ExcludeRules) > 0 || cfg.TestRun != "" || cfg.SkipTest != "" || narrowComparison || cfg.Tags != "" || cfg.SourceOnly || cfg.IncludeGenerated || cfg.Conventional
 			res, err := reporting.WriteBaselineWithOptions(*writeBaselinePath, report, findingID, reporting.WriteBaselineOptions{Scoped: scoped, ComparisonOnly: !cfg.Full && !cfg.SourceOnly, Dir: cfg.Dir})
 			if err != nil {
 				fmt.Fprintln(safeErr, err)
@@ -626,6 +638,8 @@ func usage(out io.Writer) {
 	fmt.Fprintln(out, "       targeted-mutation-go explain <id|file:line[:col]> [--from FILE] [--dir DIR]")
 	fmt.Fprintln(out, "       targeted-mutation-go version")
 	fmt.Fprintln(out, "Package patterns default to ./...; pass analyze --help for all options.")
+	fmt.Fprintln(out, "The default profile covers comparisons, logic, arithmetic, guards, returns, min/max and order.")
+	fmt.Fprintln(out, "List its rules with analyze --list-rules and narrow it with --rule and --exclude-rule.")
 }
 
 func version() string {

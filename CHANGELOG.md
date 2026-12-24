@@ -1,9 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [0.13.0] - 2026-12-24
 
 ### Added
 
+- The default profile covers more than comparisons: `&&` and `||`, `!`, plain conditions, arithmetic, `err != nil` and other nil checks, returned errors, pointers and booleans, guards, `min` and `max`, both ends of a sequence, and sort order. All of them share the one instrumented binary of a package with the comparison probes, so each mutant costs a run of the tests and no compilation, mutants that change nothing in the baseline cost no run, and code that no test reaches is `unreached`. Only the few edits that cannot be instrumented, such as constant expressions, are compiled one by one.
+- New rules `guard-outcome` (removes the `return`, `break` or `continue` that ends an `if` body), `sequence-end` (`xs[0]` and `xs[len(xs)-1]`, `xs[1:]` and `xs[:len(xs)-1]`) and `sort-order` (reverses a sort of `sort` or `slices`). They are part of the default profile, `--full` and `--source-only`. The default profile also removes a `panic` that ends an `if` body. That mutant keeps the rule `statement-remove` and the ID it had with `--full`, so existing baselines and ignore comments still match.
+- `--rule RULE` (`rules` in `tmt.toml`) runs only the given rules, and `--list-rules` prints all rules. `source-operator` and `operator-grouping` have the categories `arithmetic`, `bitwise`, `comparison` and `logical` for `--rule`, `--exclude-rule` and `tmt:ignore`.
 - `--no-fail-on-gaps` (`fail_on_gaps = false`) exits with `0` instead of `2` when gaps remain. Errors still exit with `1` and incomplete runs with `3`. `--fail-on-gaps` is the default.
 - `tmt.toml` and `.config/tmt.toml` are loaded like `.tmt.toml`. More than one of them in `--dir` is an error.
 - Configuration files can have a `[go]` section, whose keys replace those at the top level. The sections of the other TMT tools are ignored, so one file can serve all of them.
@@ -11,6 +14,9 @@
 
 ### Changed
 
+- **Migration:** because the default profile is broader, a run without `--full` reports more gaps, takes longer, and can exit with `2` where it exited with `0`. To keep the previous scope, pass `--rule boundary --rule negation --rule threshold --rule margin` or set `rules` to these four in `tmt.toml`. To adopt the new rules step by step, record the present gaps with `targeted-mutation-go baseline`. The options `--comparison boundary`, `--comparison negation` and `--conventional` still run comparisons only. IDs of existing findings do not change.
+- `sites` in the report of the default profile counts all mutated places instead of comparisons only.
+- `--full` switches more edits on in the instrumented binary instead of compiling them, among them `&&` and `||` whose operands contain calls, comparisons with calls, and `min` and `max`. It no longer tries `%=` on floats, which does not compile, and it compiles float arithmetic one by one on processors that fuse a product with a sum. In code that is not formatted with `gofmt`, such as `return(p)`, a replacement no longer joins with the keyword.
 - **Migration:** a `tmt.toml` or `.config/tmt.toml` that already exists for another TMT tool is now read by this one too. If it stands next to a `.tmt.toml`, or if settings of the other tool are at the top level instead of in its own section, the command exits with `1` until this is resolved: merge the files and move the settings of each tool into its section (`[go]`, `[rust]`, `[ts]`, …), select one file with `--config`, or pass `--no-config`.
 - A configuration file that cannot be examined, for example for lack of permission, is an error instead of being ignored.
 - With an explicit `--timeout`, `--jobs` above 1 and a single test package, the instrumented binary is built while the ordinary `go test` baseline runs. If that baseline does not build or pass next to it, it runs again alone. If the instrumented baseline does not pass with that binary, the binary is built once more and the baseline repeated. Without `--timeout`, and with `--source-only`, several test packages or `--since` with modified tests, the build still follows the baseline.

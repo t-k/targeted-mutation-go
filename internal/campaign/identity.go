@@ -126,75 +126,9 @@ func (s *session) identify(f *Finding) {
 	}
 }
 
-var knownRules = []string{
-	"affix-contains",
-	"affix-end",
-	"boolean-literal",
-	"boolean-operand",
-	"boundary",
-	"condition-constant",
-	"condition-negation",
-	"discard-assignment",
-	"empty-block",
-	"empty-case",
-	"error-check",
-	"errorf-unwrap",
-	"float-step",
-	"integer-rounding-order",
-	"integer-step",
-	"margin",
-	"min-max",
-	"negation",
-	"operator-grouping",
-	"range-break",
-	"remove-not",
-	"replacement-count",
-	"return-boolean",
-	"return-nil",
-	"return-zero",
-	"revert",
-	"rounding-mode",
-	"search-direction",
-	"slice-element-remove",
-	"source-operator",
-	"statement-remove",
-	"string-literal",
-	"threshold",
-	"weakened-test",
-}
-
-var knownRuleCategories = map[string][]string{
-	"string-literal": {"messages"},
-}
-
 // IsIgnoreableRule reports whether rule can be suppressed via // tmt:ignore[rule].
 func IsIgnoreableRule(rule string) bool {
 	return rule != "" && (slices.Contains(knownRules, rule) || rule == "unreached")
-}
-
-func validateExcludeRules(rules []string) error {
-	for _, raw := range rules {
-		if strings.TrimSpace(raw) == "" {
-			return fmt.Errorf("invalid --exclude-rule %q: rule name must not be empty", raw)
-		}
-		base, cat, hasCat := strings.Cut(raw, ":")
-		if !slices.Contains(knownRules, base) {
-			if suggestion := closestString(base, knownRules); suggestion != "" {
-				return fmt.Errorf("unknown --exclude-rule %q; did you mean %q?", raw, suggestion)
-			}
-			return fmt.Errorf("unknown --exclude-rule %q", raw)
-		}
-		if hasCat {
-			cats := knownRuleCategories[base]
-			if !slices.Contains(cats, cat) {
-				if len(cats) > 0 {
-					return fmt.Errorf("unknown category %q for --exclude-rule %q (supported: %s)", cat, base, strings.Join(cats, ", "))
-				}
-				return fmt.Errorf("rule %q does not support categories in --exclude-rule %q", base, raw)
-			}
-		}
-	}
-	return nil
 }
 
 func closestString(input string, candidates []string) string {
@@ -253,12 +187,11 @@ func (s *session) enabled(f Finding) bool {
 	return s.inShard(f)
 }
 
-// ruleEnabled applies --exclude-rule without the --shard partition.
+// ruleEnabled applies --rule and --exclude-rule without the --shard partition.
+// Findings about a site as a whole have no rule; selectSites left those sites
+// out that no selected rule uses.
 func (s *session) ruleEnabled(f Finding) bool {
-	if slices.Contains(s.cfg.ExcludeRules, f.Rule) {
-		return false
-	}
-	return f.RuleCategory == "" || !slices.Contains(s.cfg.ExcludeRules, f.Rule+":"+f.RuleCategory)
+	return f.Rule == "" || s.cfg.selectsRule(f.Rule, f.RuleCategory)
 }
 
 // inShard reports whether f's ID belongs to this --shard.
@@ -271,7 +204,7 @@ func (s *session) inShard(f Finding) bool {
 }
 
 func (s *session) comparisonEnabled(kind string) bool {
-	return s.cfg.Comparison == "" || s.cfg.Comparison == "all" || s.cfg.Comparison == kind
+	return s.cfg.allComparisons() || s.cfg.Comparison == kind
 }
 
 func (s *session) preview(report *Report) {

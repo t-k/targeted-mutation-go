@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 )
 
@@ -33,7 +34,7 @@ func (e *sourceEdits) semanticCall(call *ast.CallExpr, ancestors []ast.Node) {
 			// The unary forms are equivalent, and a different constant result
 			// may overflow an enclosing conversion.
 			if len(call.Args) > 1 && info.Types[call].Value == nil {
-				e.swapSemanticName(semanticCallee{name: fn}, otherName(fn.Name, "min", "max"), "min-max")
+				e.swapExtreme(call, semanticCallee{name: fn}, otherName(fn.Name, "min", "max"), ancestors)
 			}
 			return
 		}
@@ -55,11 +56,19 @@ func (e *sourceEdits) semanticCall(call *ast.CallExpr, ancestors []ast.Node) {
 		return
 	}
 	name := callee.name.Name
-	switch callee.function.Pkg().Path() {
+	path := callee.function.Pkg().Path()
+	if e.targeted && !strings.Contains(name, "Min") && !strings.Contains(name, "Max") && !isSort(path, name) {
+		return
+	}
+	switch path {
+	case "sort":
+		if isSort(path, name) {
+			e.sortOrder(call, callee, ancestors)
+		}
 	case "math":
 		switch name {
 		case "Min", "Max":
-			e.swapSemanticName(callee, otherName(name, "Min", "Max"), "min-max")
+			e.swapExtreme(call, callee, otherName(name, "Min", "Max"), ancestors)
 		case "Floor", "Ceil", "Round", "RoundToEven", "Trunc":
 			nonNegArg := len(call.Args) == 1 && e.isNonNegativeFloatExpr(call.Args[0], enclosingFunction(ancestors))
 			for _, alternative := range []string{"Floor", "Ceil", "Round", "RoundToEven", "Trunc"} {
@@ -77,10 +86,12 @@ func (e *sourceEdits) semanticCall(call *ast.CallExpr, ancestors []ast.Node) {
 		e.semanticTextCall(call, callee)
 	case "slices":
 		switch name {
+		case "Sort", "SortFunc", "SortStableFunc":
+			e.sortOrder(call, callee, ancestors)
 		case "Min", "Max":
-			e.swapSemanticName(callee, otherName(name, "Min", "Max"), "min-max")
+			e.swapExtreme(call, callee, otherName(name, "Min", "Max"), ancestors)
 		case "MinFunc", "MaxFunc":
-			e.swapSemanticName(callee, otherName(name, "MinFunc", "MaxFunc"), "min-max")
+			e.swapExtreme(call, callee, otherName(name, "MinFunc", "MaxFunc"), ancestors)
 		case "Contains", "Index":
 			if len(call.Args) == 2 {
 				e.pruneLiteralSlice(call.Args[0])
@@ -136,12 +147,29 @@ func (e *sourceEdits) canNameAlternative(callee semanticCallee, name string) boo
 	return visible == alternative
 }
 
-func (e *sourceEdits) swapSemanticName(callee semanticCallee, name, rule string) {
-	if e.canNameAlternative(callee, name) {
-		if edit := e.replace(callee.name, rule, name); edit != nil && callee.function != nil && callee.function.Pkg() != nil {
-			edit.PkgQualifier = callee.function.Pkg().Name()
-		}
+func (e *sourceEdits) swapSemanticName(callee semanticCallee, name, rule string) *Edit {
+	if !e.canNameAlternative(callee, name) {
+		return nil
 	}
+	edit := e.replace(callee.name, rule, name)
+	if edit != nil && callee.function != nil && callee.function.Pkg() != nil {
+		edit.PkgQualifier = callee.function.Pkg().Name()
+	}
+	return edit
+}
+
+func (e *sourceEdits) swapExtreme(call *ast.CallExpr, callee semanticCallee, name string, ancestors []ast.Node) {
+	e.wrapExtreme(e.swapSemanticName(callee, name, "min-max"), call, callee, name, ancestors)
+}
+
+func isSort(path, name string) bool {
+	switch path {
+	case "sort":
+		return slices.Contains([]string{"Sort", "Stable", "Slice", "SliceStable", "Ints", "Strings", "Float64s"}, name)
+	case "slices":
+		return slices.Contains([]string{"Sort", "SortFunc", "SortStableFunc"}, name)
+	}
+	return false
 }
 
 func (e *sourceEdits) changeReplacementCount(call *ast.CallExpr, callee semanticCallee) {

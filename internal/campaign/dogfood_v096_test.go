@@ -1008,12 +1008,12 @@ func TestPrior(t *testing.T) {
 	_ = Untouched(2)
 }
 `)
-		// A) Exclude all comparison rules on default non-full run -> 0 unchanged candidates -> PreviousRuns == 0.
+		// A) Exclude every rule of the unchanged code on a default run -> 0 unchanged candidates -> PreviousRuns == 0.
 		exclRep, err := Run(t.Context(), Config{
 			Dir:          dir,
 			Patterns:     []string{"."},
 			Since:        "HEAD",
-			ExcludeRules: []string{"boundary", "threshold", "negation"},
+			ExcludeRules: []string{"boundary", "threshold", "negation", "margin", "source-operator"},
 			Jobs:         1,
 			Timeout:      10 * time.Second,
 			Quiet:        true,

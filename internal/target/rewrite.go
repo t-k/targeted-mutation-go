@@ -4,16 +4,27 @@ import (
 	"bytes"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 func Rewrite(file *File, prefix string) []byte {
 	sites := slices.Clone(file.Sites)
-	slices.SortFunc(sites, func(a, b *Site) int {
+	slices.SortStableFunc(sites, func(a, b *Site) int {
 		if a.Start != b.Start {
 			return a.Start - b.Start
 		}
-		return b.End - a.End
+		if a.End != b.End {
+			return b.End - a.End
+		}
+		// A wrap contains the other site of the same span.
+		switch {
+		case a.Wrap && !b.Wrap:
+			return -1
+		case !a.Wrap && b.Wrap:
+			return 1
+		}
+		return 0
 	})
 	return []byte(rewriteSpan(file.Data, prefix, 0, len(file.Data), sites))
 }
@@ -41,6 +52,13 @@ func rewriteSpan(data []byte, prefix string, start, end int, sites []*Site) stri
 }
 
 func writeSite(result *bytes.Buffer, data []byte, prefix string, site *Site, descendants []*Site) {
+	if site.Wrap {
+		names := strings.NewReplacer(probeName, prefix, probeSite, strconv.Itoa(site.ID))
+		result.WriteString(names.Replace(site.WrapBefore))
+		result.WriteString(rewriteSpan(data, prefix, site.LeftStart, site.LeftEnd, filterSpan(descendants, site.LeftStart, site.LeftEnd)))
+		result.WriteString(names.Replace(site.WrapAfter))
+		return
+	}
 	if site.Bool {
 		inner := rewriteSpan(data, prefix, site.Start, site.End, descendants)
 		fmt.Fprintf(result, "%sBool(%d, %s)", prefix, site.ID, inner)
@@ -61,7 +79,11 @@ func writeSite(result *bytes.Buffer, data []byte, prefix string, site *Site, des
 		}
 		rightDesc := filterSpan(descendants, site.RightStart, site.RightEnd)
 		right := rewriteSpan(data, prefix, site.RightStart, site.RightEnd, rightDesc)
-		fmt.Fprintf(result, "%sAssign(%d, %d, &(%s), %s", prefix, site.ID, site.ArithOp, left, right)
+		fn := "Assign"
+		if site.Number {
+			fn = "AssignNumber"
+		}
+		fmt.Fprintf(result, "%s%s(%d, %d, &(%s), %s", prefix, fn, site.ID, site.ArithOp, left, right)
 		writeTrailingNewlines(result, data, site)
 		result.WriteString(")")
 		return
@@ -71,13 +93,18 @@ func writeSite(result *bytes.Buffer, data []byte, prefix string, site *Site, des
 	left := rewriteSpan(data, prefix, site.LeftStart, site.LeftEnd, leftDesc)
 	right := rewriteSpan(data, prefix, site.RightStart, site.RightEnd, rightDesc)
 	if site.Logic {
-		fmt.Fprintf(result, "%sLogic(%d, %d, func() %sBoolType { return %s }, func() %sBoolType { return %s }", prefix, site.ID, site.ArithOp, prefix, left, prefix, right)
-		writeTrailingNewlines(result, data, site)
-		result.WriteString(")")
+		// The mutants are expressed through && as well. Closures would add stack
+		// frames, and recover would not work in them.
+		between := string(data[site.LeftEnd:site.OperatorAt]) + "&&" + string(data[site.OperatorAt+len("&&"):site.RightStart])
+		fmt.Fprintf(result, "((%[1]sLogicStart(%[2]d) || %[1]sLogicLeft(%[2]d, %[3]d, %[4]s))%[5]s(%[1]sLogicStop(%[2]d) || %[1]sLogicRight(%[2]d, %[3]d, %[6]s))) != %[1]sLogicInvert(%[2]d, %[3]d)",
+			prefix, site.ID, site.ArithOp, left, between, right)
 		return
 	}
 	if site.Arith || site.Shift {
 		fn := "Arith"
+		if site.Number {
+			fn = "Number"
+		}
 		if site.Shift {
 			fn = "Shift"
 			if site.UntypedShift {

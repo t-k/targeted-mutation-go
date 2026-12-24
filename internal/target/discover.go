@@ -16,6 +16,7 @@ import (
 	mathbits "math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -329,17 +330,23 @@ type Site struct {
 	UntypedShift            bool
 	Assign                  bool
 	IncDec                  bool
-	ArithOp                 uint64
-	CanDropOperands         bool
-	CanDropLeft             bool
-	CanDropRight            bool
-	Pure                    bool
-	PureLeft                bool
-	PureRight               bool
+	// Number marks Arith and Assign sites whose type may be a float.
+	Number bool
+	// Wrap marks a site whose rewrite is WrapBefore, the rewritten span from
+	// LeftStart to LeftEnd, and WrapAfter. Both can hold probeName and probeSite.
+	Wrap                  bool
+	WrapBefore, WrapAfter string
+	ArithOp               uint64
+	CanDropOperands       bool
+	CanDropLeft           bool
+	CanDropRight          bool
+	Pure                  bool
+	PureLeft              bool
+	PureRight             bool
 }
 
 func (s *Site) IsSchemata() bool {
-	return s != nil && (s.Arith || s.Bool || s.Logic || s.Shift || s.Assign)
+	return s != nil && (s.Arith || s.Bool || s.Logic || s.Shift || s.Assign || s.Wrap)
 }
 
 type Edit struct {
@@ -358,8 +365,33 @@ type Edit struct {
 	ArithOp             uint64
 }
 
+// Discovery selects what Discover looks for. Without a flag it finds only the
+// comparisons that the probes judge.
 type Discovery struct {
+	// Targeted adds the edits of the default profile beyond comparisons.
+	// Full and SourceOnly contain them already.
+	Targeted                           bool
 	Full, SourceOnly, IncludeGenerated bool
+	// GOAMD64 is the setting that go env reports, which os.Getenv lacks after
+	// go env -w. If it is empty on amd64, floats get no arithmetic probes.
+	GOAMD64 string
+}
+
+// probesEdits reports whether edits can use probes, which needs their sites.
+func (d Discovery) probesEdits() bool { return d.Full || d.Targeted }
+
+// fusesFloats reports whether the compiler may fuse x*y + z into one operation
+// with one rounding. A probe call between the two operations would change the
+// result. It does not matter whether the package has both: a mutant can turn a
+// division into the product, and inlining can bring in the other half.
+func fusesFloats(goarch, goamd64 string) bool {
+	switch goarch {
+	case "arm64", "loong64", "ppc64", "ppc64le", "riscv64", "s390x":
+		return true
+	case "amd64":
+		return goamd64 != "v1" && goamd64 != "v2"
+	}
+	return false
 }
 
 func Discover(ctx context.Context, dir string, patterns []string, tags string, scope Scope, options Discovery) ([]Package, error) {
@@ -445,6 +477,7 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 		instrumentable := !options.SourceOnly && !cgoWithoutTypes && probeOrderOK &&
 			runtimeNamesAvailable(pkg.Types.Scope(), testDecls)
 		portable := instrumentable && !oldGoVersion
+		floatProbes := !fusesFloats(runtime.GOARCH, options.GOAMD64)
 		slices.SortFunc(pkg.Syntax, func(a, b *ast.File) int {
 			return strings.Compare(pkg.Fset.PositionFor(a.Pos(), false).Filename, pkg.Fset.PositionFor(b.Pos(), false).Filename)
 		})
@@ -472,10 +505,14 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 				Ignored: ParseIgnoreComments(pkg.Fset, syntax, data),
 			}
 			if portable {
-				findSites(file, syntax, astFile, pkg, scope, options.Full, testDecls)
+				findSites(file, syntax, astFile, pkg, scope, options.probesEdits(), floatProbes, testDecls)
 			} else if instrumentable && !options.Full {
 				counted := *file
-				findSites(&counted, syntax, astFile, pkg, scope, false, testDecls)
+				findSites(&counted, syntax, astFile, pkg, scope, options.Targeted, floatProbes, testDecls)
+				if options.Targeted {
+					discoverTargetedEdits(&counted, syntax, astFile, pkg, scope, true, testDecls)
+					counted.Sites = counted.referencedSites()
+				}
 				if len(counted.Sites) != 0 {
 					if p.ProbeSkippedSites == nil {
 						p.ProbeSkippedSites = make(map[string][]Span)
@@ -486,7 +523,10 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 				}
 			}
 			if options.Full || options.SourceOnly {
-				discoverSourceEdits(file, syntax, astFile, pkg, scope, cgoWithoutTypes)
+				discoverSourceEdits(file, syntax, astFile, pkg, scope, cgoWithoutTypes, portable, testDecls)
+			} else if options.Targeted && !cgoWithoutTypes && !oldGoVersion {
+				discoverTargetedEdits(file, syntax, astFile, pkg, scope, portable, testDecls)
+				file.Sites = file.referencedSites()
 			}
 			if len(file.Sites)+len(file.Edits) > 0 {
 				p.Files = append(p.Files, file)
@@ -510,7 +550,7 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 						Owners:  declarationOwners(syntax, fset.File(syntax.Pos()), data),
 						Ignored: ParseIgnoreComments(fset, syntax, data),
 					}
-					discoverSourceEdits(file, syntax, fset.File(syntax.Pos()), pkg, scope, true)
+					discoverSourceEdits(file, syntax, fset.File(syntax.Pos()), pkg, scope, true, false, testDecls)
 					if len(file.Edits) > 0 {
 						p.Files = append(p.Files, file)
 					}
@@ -558,7 +598,19 @@ func versionSupportsProbes(v string) bool {
 	return version.Compare(lang, "go1.18") >= 0
 }
 
-func findSites(file *File, tree *ast.File, positions *token.File, pkg *packages.Package, scope Scope, full bool, testDecls map[string]bool) {
+// referencedSites returns the comparison sites and the sites that an edit uses.
+// Other sites would only slow down the instrumented tests.
+func (f *File) referencedSites() []*Site {
+	used := make(map[*Site]bool)
+	for i := range f.Edits {
+		used[f.Edits[i].Site] = true
+	}
+	return slices.DeleteFunc(slices.Clone(f.Sites), func(site *Site) bool {
+		return (site.IsSchemata() || site.String) && !used[site]
+	})
+}
+
+func findSites(file *File, tree *ast.File, positions *token.File, pkg *packages.Package, scope Scope, full, floats bool, testDecls map[string]bool) {
 	text := func(node ast.Node) string {
 		return string(file.Data[positions.Offset(node.Pos()):positions.Offset(node.End())])
 	}
@@ -568,12 +620,13 @@ func findSites(file *File, tree *ast.File, positions *token.File, pkg *packages.
 		if !ok || fn.Body == nil || hasCompilerDirective(fn) {
 			continue
 		}
-		findFunctionSites(file, fn, positions, pkg, scope, full, stringsOK, text)
+		findFunctionSites(file, fn, positions, pkg, scope, full, floats, stringsOK, text)
 	}
 }
 
-func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg *packages.Package, scope Scope, full, stringsOK bool, text func(ast.Node) string) {
+func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg *packages.Package, scope Scope, full, floats, stringsOK bool, text func(ast.Node) string) {
 	var stack []ast.Node
+	order := &evalOrder{fn: fn, info: pkg.TypesInfo}
 	safety := make(map[ast.Stmt]bool)
 	localReads := countLocalReads(fn, pkg.TypesInfo)
 	covered := make(map[Span]bool)
@@ -590,6 +643,7 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 		return true
 	}
 	addBoolCondSite := func(expr ast.Expr, stmt ast.Stmt) {
+		// stack does not hold stmt yet, because its visit is not over.
 		if !full || expr == nil {
 			return
 		}
@@ -607,7 +661,8 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 				return
 			}
 		}
-		if !isPlainBool(pkg.TypesInfo.TypeOf(cond)) || !safeEvaluation(stmt, pkg.TypesInfo) {
+		if !isPlainBool(pkg.TypesInfo.TypeOf(cond)) ||
+			!safeEvaluation(stmt, pkg.TypesInfo) && !order.allows(cond, append(slices.Clone(stack), stmt)) {
 			return
 		}
 		start := positions.PositionFor(cond.Pos(), false)
@@ -625,6 +680,15 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 			CanDropOperands: pure && canDrop(cond),
 		})
 	}
+	// The rewrite of && and || is one again, so it is evaluated when the
+	// original would be, whatever follows it.
+	selfContained := func(expr ast.Expr) bool {
+		_, ok := evaluationRoot(expr, stack)
+		return ok
+	}
+	inOrder := func(expr ast.Expr) bool {
+		return !isMapKey(expr, stack) && order.allows(expr, stack)
+	}
 	ast.Inspect(fn.Body, func(node ast.Node) (visit bool) {
 		if node == nil {
 			stack = stack[:len(stack)-1]
@@ -640,7 +704,7 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 				if ident, ok := expr.(*ast.Ident); ok && (ident.Name == "true" || ident.Name == "false") &&
 					pkg.TypesInfo.Uses[ident] == types.Universe.Lookup(ident.Name) &&
 					types.Identical(pkg.TypesInfo.TypeOf(ident), types.Typ[types.Bool]) &&
-					safeStatement(stack, pkg.TypesInfo, safety) && !inCaseOrKey(ident, stack) &&
+					(safeStatement(stack, pkg.TypesInfo, safety) || inOrder(ident)) && !inCaseOrKey(ident, stack) &&
 					!inConstDecl(stack) {
 					pos := positions.PositionFor(ident.Pos(), false)
 					end := positions.PositionFor(ident.End()-1, false)
@@ -691,9 +755,11 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 			}
 		case *ast.AssignStmt:
 			if full && len(expr.Lhs) == 1 && len(expr.Rhs) == 1 {
-				if code := compoundArithCode(expr.Tok); code != 0 && safeEvaluation(expr, pkg.TypesInfo) &&
-					validOperand(expr.Lhs[0], pkg.TypesInfo) && validOperand(expr.Rhs[0], pkg.TypesInfo) &&
-					makeCompoundAssignSite(expr.Lhs[0], expr.Rhs[0], pkg.TypesInfo) {
+				inOrder := safeEvaluation(expr, pkg.TypesInfo) &&
+					validOperand(expr.Lhs[0], pkg.TypesInfo) && validOperand(expr.Rhs[0], pkg.TypesInfo) ||
+					order.fixedAddress(expr.Lhs[0])
+				if code := compoundArithCode(expr.Tok); code != 0 && inOrder &&
+					makeCompoundAssignSite(expr.Lhs[0], expr.Rhs[0], pkg.TypesInfo, floats) {
 					pos := positions.PositionFor(expr.TokPos, false)
 					start := positions.PositionFor(expr.Pos(), false)
 					end := positions.PositionFor(expr.End()-1, false)
@@ -705,7 +771,7 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 							LeftStart: positions.Offset(expr.Lhs[0].Pos()), LeftEnd: positions.Offset(expr.Lhs[0].End()),
 							RightStart: positions.Offset(expr.Rhs[0].Pos()), RightEnd: positions.Offset(expr.Rhs[0].End()),
 							Left: text(expr.Lhs[0]), Right: text(expr.Rhs[0]), Expression: text(expr),
-							Assign: true, ArithOp: code,
+							Assign: true, ArithOp: code, Number: !hasIntegerType(pkg.TypesInfo.TypeOf(expr.Lhs[0])),
 						})
 					}
 				}
@@ -713,7 +779,7 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 		case *ast.UnaryExpr:
 			if full && expr.Op == token.NOT &&
 				isPlainBool(pkg.TypesInfo.TypeOf(expr)) &&
-				safeStatement(stack, pkg.TypesInfo, safety) && !inCaseOrKey(expr, stack) {
+				(safeStatement(stack, pkg.TypesInfo, safety) && !inCaseOrKey(expr, stack) || inOrder(expr)) {
 				pos := positions.PositionFor(expr.OpPos, false)
 				start := positions.PositionFor(expr.Pos(), false)
 				end := positions.PositionFor(expr.End()-1, false)
@@ -768,9 +834,8 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 					addSite(site)
 					return true
 				}
-				if full && (expr.Op == token.EQL || expr.Op == token.NEQ) &&
-					isPlainBool(pkg.TypesInfo.TypeOf(expr)) &&
-					!inCaseOrKey(expr, stack) {
+				if full && isPlainBool(pkg.TypesInfo.TypeOf(expr)) &&
+					(!inCaseOrKey(expr, stack) || inOrder(expr)) {
 					site.Op = 0
 					site.Bool = true
 					site.Pure = noPanicExpr(expr, pkg.TypesInfo)
@@ -778,9 +843,21 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 					addSite(site)
 					return true
 				}
+			} else if op != 0 && full && isPlainBool(pkg.TypesInfo.TypeOf(expr)) && inOrder(expr) {
+				// A comparison with a call in it: its result can be inverted,
+				// but its operands are not recorded.
+				addSite(&Site{
+					File: file.Path, Line: pos.Line, Column: pos.Column,
+					StartLine: start.Line, EndLine: end.Line,
+					Start: start.Offset, End: positions.Offset(expr.End()), OperatorAt: pos.Offset,
+					LeftStart: leftStart, LeftEnd: leftEnd,
+					RightStart: rightStart, RightEnd: rightEnd,
+					Left: text(expr.X), Right: text(expr.Y), Expression: text(expr), Bool: true,
+				})
+				return true
 			} else if full && (expr.Op == token.LAND || expr.Op == token.LOR) &&
 				isPlainBool(pkg.TypesInfo.TypeOf(expr)) &&
-				safeStatement(stack, pkg.TypesInfo, safety) && !inCaseOrKey(expr, stack) {
+				!isMapKey(expr, stack) && selfContained(expr) {
 				logicOp := uint64(1)
 				if expr.Op == token.LOR {
 					logicOp = 2
@@ -801,9 +878,10 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 				})
 				return true
 			} else if full {
-				if code := arithCode(expr.Op); code != 0 && safeStatement(stack, pkg.TypesInfo, safety) &&
-					validOperand(expr.X, pkg.TypesInfo) && validOperand(expr.Y, pkg.TypesInfo) &&
-					makeArithSite(expr, pkg.TypesInfo) {
+				if code := arithCode(expr.Op); code != 0 && makeArithSite(expr, pkg.TypesInfo, floats) &&
+					!inUnsafePointerConversion(stack, pkg.TypesInfo) &&
+					(safeStatement(stack, pkg.TypesInfo, safety) && validOperand(expr.X, pkg.TypesInfo) && validOperand(expr.Y, pkg.TypesInfo) ||
+						inOrder(expr)) {
 					addSite(&Site{
 						File: file.Path, Line: pos.Line, Column: pos.Column,
 						StartLine: start.Line, EndLine: end.Line,
@@ -811,7 +889,7 @@ func findFunctionSites(file *File, fn *ast.FuncDecl, positions *token.File, pkg 
 						LeftStart: leftStart, LeftEnd: leftEnd,
 						RightStart: rightStart, RightEnd: rightEnd,
 						Left: text(expr.X), Right: text(expr.Y), Expression: text(expr),
-						Arith: true, ArithOp: code,
+						Arith: true, ArithOp: code, Number: !hasIntegerType(pkg.TypesInfo.TypeOf(expr)),
 					})
 					return true
 				}
@@ -952,8 +1030,9 @@ func isAddressableInteger(expr ast.Expr, info *types.Info) bool {
 	return ok && basic.Info()&types.IsInteger != 0 && basic.Info()&types.IsUntyped == 0
 }
 
-func makeCompoundAssignSite(lhs, rhs ast.Expr, info *types.Info) bool {
-	if !isAddressableInteger(lhs, info) {
+func makeCompoundAssignSite(lhs, rhs ast.Expr, info *types.Info, floats bool) bool {
+	if !isAddressableInteger(lhs, info) &&
+		!(info.Types[lhs].Addressable() && hasNumberType(info.TypeOf(lhs)) && (floats || !hasFloatType(info.TypeOf(lhs)))) {
 		return false
 	}
 	lhsType := info.TypeOf(lhs)
@@ -1149,16 +1228,9 @@ func isNilIdent(expr ast.Expr, info *types.Info) bool {
 	return ok && info.Uses[id] == types.Universe.Lookup("nil")
 }
 
-func makeArithSite(expr *ast.BinaryExpr, info *types.Info) bool {
+func makeArithSite(expr *ast.BinaryExpr, info *types.Info, floats bool) bool {
 	resType := info.TypeOf(expr)
-	if resType == nil {
-		return false
-	}
-	if _, tp := resType.(*types.TypeParam); tp {
-		return false
-	}
-	basic, ok := resType.Underlying().(*types.Basic)
-	if !ok || basic.Info()&types.IsInteger == 0 || basic.Info()&types.IsUntyped != 0 {
+	if !hasIntegerType(resType) && !(hasNumberType(resType) && (floats || !hasFloatType(resType))) {
 		return false
 	}
 	xType, yType := info.TypeOf(expr.X), info.TypeOf(expr.Y)
@@ -1176,6 +1248,87 @@ func makeArithSite(expr *ast.BinaryExpr, info *types.Info) bool {
 		return false
 	}
 	return true
+}
+
+var integerKinds = []types.BasicKind{types.Int, types.Int8, types.Int16, types.Int32, types.Int64,
+	types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uintptr}
+
+var integerConstraint = constraintOf(integerKinds...)
+var numberConstraint = constraintOf(slices.Concat(integerKinds, []types.BasicKind{types.Float32, types.Float64})...)
+
+// constraintOf returns the constraint of the probe functions for these kinds.
+func constraintOf(kinds ...types.BasicKind) *types.Interface {
+	terms := make([]*types.Term, len(kinds))
+	for i, kind := range kinds {
+		terms[i] = types.NewTerm(true, types.Typ[kind])
+	}
+	return types.NewInterfaceType(nil, []types.Type{types.NewUnion(terms)}).Complete()
+}
+
+func satisfies(typ types.Type, constraint *types.Interface) bool {
+	if typ == nil {
+		return false
+	}
+	switch t := typ.Underlying().(type) {
+	case *types.Basic:
+		if t.Info()&types.IsUntyped != 0 {
+			return false
+		}
+	case *types.Interface:
+		if _, parameter := types.Unalias(typ).(*types.TypeParam); !parameter {
+			return false
+		}
+	default:
+		return false
+	}
+	return types.Satisfies(typ, constraint)
+}
+
+// hasIntegerType reports whether typ is a typed integer, or a type parameter
+// that only integers satisfy.
+func hasIntegerType(typ types.Type) bool { return satisfies(typ, integerConstraint) }
+
+func hasNumberType(typ types.Type) bool { return satisfies(typ, numberConstraint) }
+
+// hasFloatType reports whether typ is, or can be instantiated with, a float.
+func hasFloatType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	if _, parameter := types.Unalias(typ).(*types.TypeParam); parameter {
+		return admits(typ.Underlying(), types.Float32) || admits(typ.Underlying(), types.Float64)
+	}
+	basic, ok := typ.Underlying().(*types.Basic)
+	return ok && basic.Info()&types.IsFloat != 0
+}
+
+// admits reports whether the type set of a constraint can have a type whose
+// underlying type is of this kind. It ignores methods, so it may be true for a
+// type set that is empty.
+func admits(constraint types.Type, kind types.BasicKind) bool {
+	switch t := constraint.Underlying().(type) {
+	case *types.Basic:
+		return t.Kind() == kind
+	case *types.Interface:
+		for i := range t.NumEmbeddeds() {
+			union, ok := types.Unalias(t.EmbeddedType(i)).(*types.Union)
+			if !ok {
+				if !admits(t.EmbeddedType(i), kind) {
+					return false
+				}
+				continue
+			}
+			found := false
+			for j := range union.Len() {
+				found = found || admits(union.Term(j).Type(), kind)
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func hasContextualShift(expr ast.Expr, info *types.Info) bool {
@@ -1219,6 +1372,23 @@ func inCaseOrKey(current ast.Node, ancestors []ast.Node) bool {
 				return true
 			}
 		case ast.Stmt, *ast.FuncLit:
+			return false
+		}
+		child = ancestors[i]
+	}
+	return false
+}
+
+// isMapKey reports whether current is part of the key of a composite literal.
+func isMapKey(current ast.Node, ancestors []ast.Node) bool {
+	child := current
+	for i := len(ancestors) - 1; i >= 0; i-- {
+		switch a := ancestors[i].(type) {
+		case *ast.KeyValueExpr:
+			if a.Key == child {
+				return true
+			}
+		case ast.Stmt:
 			return false
 		}
 		child = ancestors[i]
@@ -1348,7 +1518,7 @@ func isLenOrCap(call *ast.CallExpr, info *types.Info) bool {
 }
 
 func runtimeNamesAvailable(scope *types.Scope, testDecls map[string]bool) bool {
-	for _, name := range strings.Fields("int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 bool nil len panic") {
+	for _, name := range strings.Fields("int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 bool nil len panic comparable") {
 		if scope.Lookup(name) != nil || testDecls[name] {
 			return false
 		}
@@ -2576,4 +2746,20 @@ func mergeIgnoreDirective(ignored map[int]IgnoreDirective, line int, incoming Ig
 		}
 	}
 	ignored[line] = existing
+}
+
+func inUnsafePointerConversion(stack []ast.Node, info *types.Info) bool {
+	if info == nil {
+		return false
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		call, ok := stack[i].(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		if typ := info.TypeOf(call); typ != nil && types.Identical(typ.Underlying(), types.Typ[types.UnsafePointer]) {
+			return true
+		}
+	}
+	return false
 }
