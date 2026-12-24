@@ -12,6 +12,19 @@
 \* Kills made only by tests known to collide are evaluated again, up to a limit of
 \* their own. Those beyond it are reported as unstable, which makes the run
 \* incomplete, and stay provisional in the checkpoint.
+\*
+\* With --timeout-recheck joint, timeouts may be confirmed side by side, next to a
+\* control: the tests without a mutant. A mutant can exceed the longer limit of that run
+\* for three reasons: it hangs by itself, the load slows it down, or it waits for another
+\* mutant of the batch. The control shows at most the load. What it reports is therefore
+\* independent of whether mutants wait for each other, and a joint kill can be false
+\* however steady the control was. ControlShowsLoad assumes that it shows every load that
+\* slows a mutant down. The implementation does not guarantee that: tests that mostly
+\* wait, for example for I/O, do not notice that the processors are busy, which slows
+\* down a mutant that computes. LoadNeverKills only holds under this assumption, and
+\* ParallelRecheckMeanControl.cfg shows its violation without it. That is why the default
+\* mode does not use joint runs, and why no joint kill is saved as a reusable result. The
+\* final report, which --report-only renders, is not part of "record".
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
@@ -24,7 +37,11 @@ CONSTANTS
     BlameBystanders,   \* TRUE: every unfinished test of a crash counts as a collider
     LimitReruns,       \* TRUE: explained kills stop being rerun at RerunLimit
     RerunLimit,        \* time budget of these reruns, counted in reruns
-    UnstableBeyondLimit \* TRUE: explained kills nobody reran are reported as unstable
+    UnstableBeyondLimit, \* TRUE: explained kills nobody reran are reported as unstable
+    HeedControl,       \* TRUE: a joint run with a slow control confirms nothing
+    ControlShowsLoad,  \* TRUE: assume that every load that slows the mutants also slows the control
+    JointOnRequest,    \* TRUE: only --timeout-recheck joint runs timeouts side by side
+    SaveJointKills     \* TRUE: a joint kill is saved as if a serial run had made it
 
 VARIABLES
     truth,      \* what a serial run decides: "killed" or "survived"
@@ -37,9 +54,12 @@ VARIABLES
     restarts,
     by,         \* what a verdict rests on: "none", "clean", "collider" or "crash"
     known,      \* tests recorded as colliding in this run
-    reruns      \* explained kills that were evaluated again in this run
+    reruns,     \* explained kills that were evaluated again in this run
+    mode,       \* --timeout-recheck: "serial" or "joint", the same for all runs
+    joint,      \* mutants killed by a joint run in this run
+    byLoad      \* those that nothing but the load made exceed the longer limit
 
-blame == <<by, known, reruns>>
+blame == <<by, known, reruns, mode, joint, byLoad>>
 vars == <<truth, verdict, serial, record, phase, jobs, unconfirmed, restarts, blame>>
 
 Init ==
@@ -54,6 +74,9 @@ Init ==
     /\ by = [m \in Mutants |-> "none"]
     /\ known = {}
     /\ reruns = 0
+    /\ mode \in {"serial", "joint"}
+    /\ joint = {}
+    /\ byLoad = {}
 
 Saved(v) ==
     CASE v = "killed" /\ ProvisionalSave -> "provisional"
@@ -82,7 +105,7 @@ Evaluate(m) ==
         /\ verdict' = [verdict EXCEPT ![m] = v]
         /\ record' = [record EXCEPT ![m] = Saved(v)]
         /\ \E cause \in Causes(m, v) : by' = [by EXCEPT ![m] = cause]
-    /\ UNCHANGED <<truth, serial, phase, jobs, unconfirmed, restarts, known, reruns>>
+    /\ UNCHANGED <<truth, serial, phase, jobs, unconfirmed, restarts, known, reruns, mode, joint, byLoad>>
 
 \* The settled record takes precedence over a provisional one beside it.
 EvaluateSerially(m) ==
@@ -111,7 +134,7 @@ StartRecheck ==
 
 NeedsRecheck(m) ==
     /\ jobs = "many"
-    /\ m \notin serial \cup unconfirmed
+    /\ m \notin serial \cup unconfirmed \cup joint
     /\ \/ verdict[m] \in {"unstable", "timeout"}
        \/ verdict[m] = "killed" /\ ConfirmKills
 
@@ -136,7 +159,28 @@ Recheck(m) ==
     /\ serial' = serial \cup {m}
     /\ known' = known \cup Blamed(m)
     /\ reruns' = IF Explained(m) THEN reruns + 1 ELSE reruns
-    /\ UNCHANGED <<truth, phase, jobs, unconfirmed, restarts, by>>
+    /\ UNCHANGED <<truth, phase, jobs, unconfirmed, restarts, by, mode, joint, byLoad>>
+
+\* A batch runs side by side. "waiting" are the mutants of it that need something only
+\* one of them can hold, "load" is whether the machine slows them down, and "steady" is
+\* what the control reports; ControlShowsLoad ties it to "load", which is an assumption
+\* about the tests. "killed" are those that exceeded the longer limit.
+ConfirmJointly(batch) ==
+    /\ phase = "recheck"
+    /\ JointOnRequest => mode = "joint"
+    /\ Cardinality(batch) > 1
+    /\ \A m \in batch : NeedsRecheck(m) /\ verdict[m] = "timeout"
+    /\ \E waiting \in SUBSET batch, load \in BOOLEAN, steady \in BOOLEAN, killed \in SUBSET batch :
+        /\ killed /= {}
+        /\ ControlShowsLoad => steady = ~load
+        /\ HeedControl => steady
+        /\ \A m \in killed :
+            truth[m] = "killed" \/ load \/ (m \in waiting /\ Cardinality(waiting) > 1)
+        /\ verdict' = [m \in Mutants |-> IF m \in killed THEN "killed" ELSE verdict[m]]
+        /\ record' = [m \in Mutants |-> IF m \in killed /\ SaveJointKills THEN "killed" ELSE record[m]]
+        /\ joint' = joint \cup killed
+        /\ byLoad' = byLoad \cup {m \in killed : truth[m] /= "killed" /\ ~(m \in waiting /\ Cardinality(waiting) > 1)}
+    /\ UNCHANGED <<truth, serial, phase, jobs, unconfirmed, restarts, by, known, reruns, mode>>
 
 \* The collision check ran the clean test without the mutant and it passed, which
 \* settles the kills it made. The collider does not pass this check.
@@ -178,12 +222,15 @@ Restart ==
     /\ serial' = {}
     /\ known' = {}
     /\ reruns' = 0
-    /\ UNCHANGED <<truth, record, by>>
+    /\ joint' = {}
+    /\ byLoad' = {}
+    /\ UNCHANGED <<truth, record, by, mode>>
 
 Done == phase = "done" /\ UNCHANGED vars
 
 Next ==
     \/ \E m \in Mutants : Evaluate(m) \/ EvaluateSerially(m) \/ Resume(m) \/ Recheck(m) \/ Vouch(m) \/ LeaveUnconfirmed(m)
+    \/ \E batch \in SUBSET Mutants : ConfirmJointly(batch)
     \/ StartRecheck
     \/ Finish
     \/ Restart
@@ -200,10 +247,18 @@ TypeInvariant ==
     /\ by \in [Mutants -> {"none", "clean", "collider", "crash"}]
     /\ known \subseteq {"clean", "collider"}
     /\ reruns \in 0..Cardinality(Mutants)
+    /\ mode \in {"serial", "joint"}
+    /\ joint \subseteq Mutants
+    /\ byLoad \subseteq joint
 
 \* A finished campaign reports what --jobs 1 would, except for the kills it
-\* reports as not confirmed.
-SerialVerdicts == phase = "done" => \A m \in Mutants \ unconfirmed : verdict[m] = truth[m]
+\* reports as not confirmed and those that --timeout-recheck joint asks for.
+SerialVerdicts ==
+    phase = "done" =>
+        \A m \in Mutants \ (unconfirmed \cup (IF mode = "joint" THEN joint ELSE {})) : verdict[m] = truth[m]
+
+\* If the control shows every load (ControlShowsLoad), no joint kill is due to the load.
+LoadNeverKills == byLoad = {}
 
 \* A record a later run reuses without confirmation is never a false kill.
 SettledRecordsAreTrue == \A m \in Mutants : record[m] = "killed" => truth[m] = "killed"
@@ -212,7 +267,7 @@ SettledRecordsAreTrue == \A m \in Mutants : record[m] = "killed" => truth[m] = "
 OnlyCollidersKnown == known \subseteq {"collider"}
 
 \* A kill that rests only on known colliders is reported only if a serial run made it.
-ExplainedKillsAreConfirmed == phase = "done" => \A m \in Mutants \ serial : ~Explained(m)
+ExplainedKillsAreConfirmed == phase = "done" => \A m \in Mutants \ (serial \cup joint) : ~Explained(m)
 
 \* However many kills the colliders explain, their reruns end at the limit.
 RerunsWithinLimit == reruns <= RerunLimit

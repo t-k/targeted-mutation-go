@@ -600,23 +600,26 @@ func TestBaselineFailedJSONAndJSONLOutput(t *testing.T) {
 }
 
 func TestNetworkNoneDisallowsAutoLoadedAfterAbnormalExit(t *testing.T) {
-	dir := t.TempDir()
-	for name, content := range map[string]string{
-		"go.mod":    "module example.org/nethook\n\ngo 1.26.0\n",
-		"app.go":    "package nethook\n\nfunc Ok(x int) bool { return x > 0 }\n",
-		".tmt.toml": "[analyze]\nafter_abnormal_exit = \"echo host-escape\"\n",
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var stdout, stderr bytes.Buffer
-	code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--list", "--network", "none", "."}, &stdout, &stderr)
-	if code != 1 {
-		t.Fatalf("expected exit 1 when auto-loaded .tmt.toml sets after_abnormal_exit with --network none, got %d (stderr=%s)", code, stderr.String())
-	}
-	if !strings.Contains(stderr.String(), "after_abnormal_exit from auto-loaded .tmt.toml is disallowed with --network none") {
-		t.Fatalf("unexpected stderr: %s", stderr.String())
+	for _, config := range configCandidates {
+		t.Run(config, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, content := range map[string]string{
+				"go.mod": "module example.org/nethook\n\ngo 1.26.0\n",
+				"app.go": "package nethook\n\nfunc Ok(x int) bool { return x > 0 }\n",
+				config:   "[analyze]\nafter_abnormal_exit = \"echo host-escape\"\n",
+			} {
+				writeProjectFile(t, dir, name, content)
+			}
+			var stdout, stderr bytes.Buffer
+			code := Execute(context.Background(), []string{"analyze", "--dir", dir, "--list", "--network", "none", "."}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("expected exit 1 when auto-loaded %s sets after_abnormal_exit with --network none, got %d (stderr=%s)", config, code, stderr.String())
+			}
+			// The path relative to --dir tells the candidates apart.
+			if !strings.Contains(stderr.String(), "after_abnormal_exit from auto-loaded "+config+" is disallowed with --network none") {
+				t.Fatalf("unexpected stderr: %s", stderr.String())
+			}
+		})
 	}
 }
 

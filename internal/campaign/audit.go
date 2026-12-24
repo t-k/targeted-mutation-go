@@ -110,7 +110,7 @@ func (s *session) auditProbes(ctx context.Context, report *Report, sample []audi
 		report.Audited++
 		report.AuditedIDs = append(report.AuditedIDs, f.ID)
 		got := result.finding.Status
-		if got == "timeout" && result.deadlineExceeded && s.cfg.TimeoutRecheck == "serial" {
+		if got == "timeout" && result.deadlineExceeded && s.cfg.rechecksTimeouts() {
 			got = "killed"
 		}
 		if auditVerdict(f.Status) == auditVerdict(got) {

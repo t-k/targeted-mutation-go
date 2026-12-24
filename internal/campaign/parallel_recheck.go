@@ -56,6 +56,8 @@ type recheckJob struct {
 	reached []*consumer
 	rerun   func(*session) sourceResult
 	confirm func(*session) sourceResult
+	// jointly is rerun with a context of its own, for a run that may be given up.
+	jointly func(context.Context, *session) sourceResult
 }
 
 // collisionLog collects the tests that failed only while other workers ran.
@@ -279,8 +281,9 @@ func (s *session) selectRechecks(results []sourceResult) (inconclusive, kills []
 			kills = append(kills, i)
 		}
 	}
-	// One evaluated candidate had no other worker to collide with, unless an
-	// interrupted run left its kill behind.
+	// One evaluated candidate had no other test process to collide with, unless an
+	// interrupted run left its kill behind: the baselines end before the first
+	// candidate starts, and only a build ever runs next to one of them.
 	if fresh < 2 {
 		inconclusive = nil
 		kills = slices.DeleteFunc(kills, func(i int) bool {
@@ -304,7 +307,7 @@ func (s *session) needsRecheck(results []sourceResult) bool {
 // countTimeoutRechecks counts the parallel timeouts to evaluate again serially.
 func (s *session) countTimeoutRechecks(results []sourceResult) int {
 	count := 0
-	if s.cfg.TimeoutRecheck == "serial" && s.cfg.Jobs > 1 {
+	if s.cfg.rechecksTimeouts() && s.cfg.Jobs > 1 {
 		for i := range results {
 			if results[i].finding.Status == "timeout" && !results[i].resumed && !results[i].serial {
 				count++
@@ -588,11 +591,11 @@ func (s *session) withTestPackage(targetPkg, testPkg string) *session {
 }
 
 func (s *session) probeRecheck(ctx context.Context, job probeJob, result sourceResult, base commandResult) recheckJob {
-	replay := func(s *session, job probeJob) sourceResult {
+	replay := func(ctx context.Context, s *session) sourceResult {
 		return s.confirmSubprocessSurvivor(ctx, job, probeResult(s.replay(ctx, job)), base)
 	}
-	recheck := recheckJob{finding: job.finding, site: job.site, reached: job.consumers,
-		rerun: func(s *session) sourceResult { return replay(s, job) }}
+	recheck := recheckJob{finding: job.finding, site: job.site, reached: job.consumers, jointly: replay,
+		rerun: func(s *session) sourceResult { return replay(ctx, s) }}
 	if edit, ok := s.probeSourceJob(job, result.finding); ok && result.finding.Evidence == "source-replay" {
 		recheck.confirm = func(s *session) sourceResult {
 			return sourceResult{jobResult: s.withTestPackage(edit.pkgPath, result.failedPkg).runSource(ctx, edit, base)}
@@ -609,12 +612,18 @@ func (s *session) probeRecheck(ctx context.Context, job probeJob, result sourceR
 func (s *session) sourceRecheck(ctx context.Context, job sourceJob, reached [][]*consumer, result sourceResult, base commandResult) recheckJob {
 	runSource := func(s *session) sourceResult { return sourceResult{jobResult: s.runSource(ctx, job, base)} }
 	recheck := recheckJob{finding: job.finding, rerun: runSource}
+	recheck.jointly = func(ctx context.Context, s *session) sourceResult {
+		return sourceResult{jobResult: s.runSource(ctx, job, base)}
+	}
 	recheck.confirm = func(s *session) sourceResult { return runSource(s.withTestPackage(job.pkgPath, result.failedPkg)) }
 	if job.edit == nil || job.edit.Site == nil {
 		return recheck
 	}
 	recheck.site, recheck.reached = job.edit.Site, reached[job.edit.Site.ID]
-	recheck.rerun = func(s *session) sourceResult { return s.runSourceComparison(ctx, job, recheck.reached, base) }
+	recheck.jointly = func(ctx context.Context, s *session) sourceResult {
+		return s.runSourceComparison(ctx, job, recheck.reached, base)
+	}
+	recheck.rerun = func(s *session) sourceResult { return recheck.jointly(ctx, s) }
 	if pkgs := result.finding.Packages; result.finding.Evidence == "replayed" && len(pkgs) != 0 {
 		recheck.confirm = func(s *session) sourceResult {
 			return s.runSourceComparison(ctx, job, consumersOf(recheck.reached, pkgs[len(pkgs)-1]), base)

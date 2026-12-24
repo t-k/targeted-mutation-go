@@ -87,6 +87,9 @@ type Config struct {
 	// RerunLimit replaces the time limit of rerunBudget unless it is zero. Only
 	// tests set it.
 	RerunLimit time.Duration `json:"-"`
+	// ControlSlack is time that a control run of --timeout-recheck joint may take in
+	// addition, so that a busy machine does not end the joint run. Only tests set it.
+	ControlSlack time.Duration `json:"-"`
 }
 
 type consumer struct {
@@ -121,6 +124,9 @@ type jobResult struct {
 	culprits     []string
 	leaked       []string
 	unattributed bool
+	// timedOutPkg is the test package that exceeded its time limit, if the
+	// verdict is a timeout of exactly one package.
+	timedOutPkg string
 }
 
 // blame records which test package and tests decided the verdict of run.
@@ -132,6 +138,7 @@ func (r *jobResult) blame(run commandResult, pkg string) {
 // blameLike copies what blame recorded in other.
 func (r *jobResult) blameLike(other jobResult) {
 	r.failedPkg, r.culprits, r.leaked, r.unattributed = other.failedPkg, other.culprits, other.leaked, other.unattributed
+	r.timedOutPkg = other.timedOutPkg
 }
 
 // accused returns the top-level tests the failure rests on.
@@ -213,6 +220,7 @@ type session struct {
 	untestedSources      []sourceJob
 	consumers            []consumer
 	overlay              string
+	early                *earlyBuild
 	replacements         []target.Replacement
 	anchors              map[string][]sourceAnchor
 	ignored              map[string]map[int]target.IgnoreDirective
@@ -319,10 +327,10 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		cfg.Timeout = 30 * time.Second
 	}
 	if cfg.TimeoutRecheck == "" {
-		cfg.TimeoutRecheck = "serial"
+		cfg.TimeoutRecheck = TimeoutRecheckSerial
 	}
-	if cfg.TimeoutRecheck != "serial" && cfg.TimeoutRecheck != "none" {
-		return report, fmt.Errorf("timeout-recheck must be serial or none")
+	if !ValidTimeoutRecheck(cfg.TimeoutRecheck) {
+		return report, fmt.Errorf("timeout-recheck must be serial, joint or none")
 	}
 	if cfg.BuildTimeout <= 0 {
 		cfg.BuildTimeout = 5 * time.Minute
@@ -607,14 +615,26 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 			coverPath = filepath.Join(scratch, "baseline.cover")
 		}
 	}
+	ordinaryBaseline := func(jobs int) commandResult {
+		single := baselineConfig
+		single.cfg.Jobs = jobs
+		return single.runWithInfraRetries(ctx, "ordinary Go test baseline", func() commandResult {
+			if coverPath != "" {
+				_ = os.Remove(coverPath)
+				return single.goTestBaselineWithCover(ctx, coverPath, coverPkgs, s.testPatterns()...)
+			}
+			return single.goTest(ctx, "", s.testPatterns()...)
+		})
+	}
 	clock.enter(&clock.timings.Baseline)
-	base := baselineConfig.runWithInfraRetries(ctx, "ordinary Go test baseline", func() commandResult {
-		if coverPath != "" {
-			_ = os.Remove(coverPath)
-			return baselineConfig.goTestBaselineWithCover(ctx, coverPath, coverPkgs, s.testPatterns()...)
-		}
-		return baselineConfig.goTest(ctx, "", s.testPatterns()...)
-	})
+	var base commandResult
+	if s.canBuildEarly(explicitTimeout) {
+		s.early = s.startEarlyBuild(ctx)
+		defer s.early.stop()
+		base = s.early.baselineBeside(ctx, cfg.Jobs, ordinaryBaseline, cfg.Warn)
+	} else {
+		base = ordinaryBaseline(cfg.Jobs)
+	}
 	clock.enter(nil)
 	if base.kind != "passed" {
 		bf, msg := s.buildBaselineFailure(base, baselineConfig.cfg.Timeout, baselineConfig.cfg.BuildTimeout)
@@ -823,7 +843,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 				}
 			}
 		}
-		s.overlay, err = makeOverlay(scratch, s.replacements)
+		s.overlay, err = s.instrumentedOverlay()
 		if err != nil {
 			return report, err
 		}
@@ -948,6 +968,11 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	}); err != nil {
 		return report, err
 	}
+	if err := s.confirmTimeoutsTogether(ctx, results, base.inventory, func(i int) recheckJob {
+		return s.probeRecheck(ctx, probeJobs[i], results[i], base)
+	}, probeTimeoutIsKill); err != nil {
+		return report, err
+	}
 	probeRecheckProgress := startProgress(s.cfg.Warn, "serial timeout rechecks", s.countTimeoutRechecks(results))
 	for i := range results {
 		if ctx.Err() != nil {
@@ -960,7 +985,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 			probeRecheckProgress.stop()
 			return report, item.err
 		}
-		if item.finding.Status == "timeout" && !item.resumed && s.cfg.TimeoutRecheck == "serial" {
+		if item.finding.Status == "timeout" && !item.resumed && s.cfg.rechecksTimeouts() {
 			if s.cfg.Jobs > 1 && !item.serial {
 				serialSession := s
 				serialSession.cfg.Jobs = 1
@@ -1045,6 +1070,11 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	}); err != nil {
 		return report, err
 	}
+	if err := s.confirmTimeoutsTogether(ctx, sourceResults, base.inventory, func(i int) recheckJob {
+		return s.sourceRecheck(ctx, s.sources[i], reached, sourceResults[i], base)
+	}, sourceTimeoutIsKill); err != nil {
+		return report, err
+	}
 	sourceRecheckProgress := startProgress(s.cfg.Warn, "serial timeout rechecks", s.countTimeoutRechecks(sourceResults))
 	for i := range sourceResults {
 		if ctx.Err() != nil {
@@ -1058,7 +1088,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 			return report, item.err
 		}
 		job := s.sources[i]
-		if item.finding.Status == "timeout" && !item.resumed && s.cfg.TimeoutRecheck == "serial" {
+		if item.finding.Status == "timeout" && !item.resumed && s.cfg.rechecksTimeouts() {
 			if s.cfg.Jobs > 1 && !item.serial {
 				serialSession := s
 				serialSession.cfg.Jobs = 1
@@ -2864,7 +2894,7 @@ func (s *session) prepare(ctx context.Context, base commandResult, instrTimeout 
 		}
 		consumer := consumer{
 			pkg: pkg.Path, dir: s.testDirectory(pkg),
-			binary: filepath.Join(s.scratch, fmt.Sprintf("package-%d.test%s", i, exeSuffix())),
+			binary: s.instrumentedBinary(i),
 		}
 		s.consumers = append(s.consumers, consumer)
 	}
@@ -2882,9 +2912,8 @@ func (s *session) prepare(ctx context.Context, base commandResult, instrTimeout 
 			return fmt.Errorf("%s", msg)
 		}
 	}
-	outcomes := parallel(ctx, s.cfg.Jobs, len(s.consumers), func(i int) prepareOutcome {
-		bin := &s.consumers[i]
-		if err := s.buildTest(ctx, s.overlay, bin, 1, s.virtualDirs[bin.pkg] != ""); err != nil {
+	observe := func(bin *consumer) prepareOutcome {
+		if err := s.buildInstrumented(ctx, bin); err != nil {
 			var be *testBuildError
 			if errors.As(err, &be) {
 				kind := "build-error"
@@ -3025,6 +3054,10 @@ func (s *session) prepare(ctx context.Context, base commandResult, instrTimeout 
 			kind:    "passed",
 			elapsed: run.elapsed,
 		}
+	}
+	outcomes := parallel(ctx, s.cfg.Jobs, len(s.consumers), func(i int) prepareOutcome {
+		bin := &s.consumers[i]
+		return s.observeBaseline(ctx, bin, func() prepareOutcome { return observe(bin) })
 	})
 	ctxErr := ctx.Err()
 	hasFailure := ctxErr != nil
@@ -4140,6 +4173,9 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 		f.Packages = append(f.Packages, bin.pkg)
 		if run.kind != "passed" && run.kind != "failed" {
 			result.activatedChanged = flags&24 == 24
+			if run.kind == "timeout" {
+				result.timedOutPkg = bin.pkg
+			}
 			result.deadlineExceeded = run.deadlineExceeded || (run.kind == "timeout" && run.elapsed+s.cfg.Timeout/10 >= s.cfg.Timeout)
 			f.Status, f.Detail = run.kind, run.detail
 			return result

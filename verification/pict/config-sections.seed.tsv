@@ -1,0 +1,12 @@
+File	Common	Go	Other	Content
+.tmt.toml	analyze	absent	none	plain
+tmt.toml	top	last	rust	plain
+.config/tmt.toml	top	last	python	multiline-array
+tmt.toml	top	first	kotlin	multiline-string
+tmt.toml	top	last	unknown	plain
+tmt.toml	absent	absent	none	plain
+tmt.toml	analyze	first	subsection	plain
+tmt.toml	top	last	rust	escaped-quotes
+tmt.toml	top	last	c	quoted-key
+tmt.toml	top	last	ts	array-string
+tmt.toml	analyze	first	none	plain

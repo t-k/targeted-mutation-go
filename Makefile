@@ -42,7 +42,7 @@ check-mutants:
 # Needs a tla2tools wrapper (java -jar tla2tools.jar "$$@") on PATH.
 check-tla:
 	@set -e; dir="$$(mktemp -d)"; trap 'rm -rf "$$dir"' EXIT; \
-	for model in Campaign SourceReplay Checkpoint Snapshot ProcessCleanup ProcessSignals ReviewV099Witness Suggestion SourceWitness Weakened ParallelRecheck; do \
+	for model in Campaign SourceReplay Checkpoint Snapshot ProcessCleanup ProcessSignals ReviewV099Witness Suggestion SourceWitness Weakened ParallelRecheck DeferredBaseline; do \
 		$(TLA2TOOLS) -workers 2 -metadir "$$dir/$$model" verification/tla/$$model.tla >"$$dir/$$model.log" 2>&1 || { cat "$$dir/$$model.log"; echo "TLC failed: $$model"; exit 1; }; \
 		echo "$$model: ok"; \
 	done; \
@@ -50,6 +50,8 @@ check-tla:
 		$(TLA2TOOLS) -workers 2 -metadir "$$dir/$$config" -config verification/tla/$$config.cfg verification/tla/ProcessRetry.tla >"$$dir/$$config.log" 2>&1 || { cat "$$dir/$$config.log"; echo "TLC failed: $$config"; exit 1; }; \
 		echo "$$config: ok"; \
 	done; \
+	$(TLA2TOOLS) -workers 2 -metadir "$$dir/one-candidate" -config verification/tla/DeferredBaselineOneCandidate.cfg verification/tla/DeferredBaseline.tla >"$$dir/one-candidate.log" 2>&1 || { cat "$$dir/one-candidate.log"; echo "TLC failed: DeferredBaselineOneCandidate"; exit 1; }; \
+	echo "DeferredBaselineOneCandidate: ok"; \
 	$(TLA2TOOLS) -workers 2 -metadir "$$dir/baseline" -config internal/reporting/formal/BaselineSnapshot.cfg internal/reporting/formal/BaselineSnapshot.tla >"$$dir/baseline.log" 2>&1 || { cat "$$dir/baseline.log"; echo "TLC failed: BaselineSnapshot"; exit 1; }; \
 	echo "BaselineSnapshot: ok"; \
 	check_neg() { \
@@ -72,6 +74,17 @@ check-tla:
 	check_neg ParallelRecheckBlameBystanders ParallelRecheck OnlyCollidersKnown; \
 	check_neg ParallelRecheckNoRerunLimit ParallelRecheck RerunsWithinLimit; \
 	check_neg ParallelRecheckKilledBeyondLimit ParallelRecheck ExplainedKillsAreConfirmed; \
+	check_neg ParallelRecheckIgnoreControl ParallelRecheck LoadNeverKills; \
+	check_neg ParallelRecheckMeanControl ParallelRecheck LoadNeverKills; \
+	check_neg ParallelRecheckJointByDefault ParallelRecheck SerialVerdicts; \
+	check_neg ParallelRecheckJointSave ParallelRecheck SettledRecordsAreTrue; \
+	check_neg DeferredBaselineNoRerun DeferredBaseline CollisionsDoNotFail; \
+	check_neg DeferredBaselineOverlap DeferredBaseline CollisionsDoNotFail; \
+	check_neg DeferredBaselineUnheeded DeferredBaseline ReportNeedsSoundBaseline; \
+	check_neg DeferredBaselineAdaptiveBuild DeferredBaseline LimitMeasuredAlone; \
+	check_neg DeferredBaselineBesideOneReplay DeferredBaseline SerialVerdicts; \
+	check_neg DeferredBaselineBesideSaves DeferredBaseline SavedAfterApproval; \
+	check_neg DeferredBaselineBesideHelps DeferredBaseline ReportNeedsSoundBaseline; \
 	check_neg ProcessRetryAnyPanic ProcessRetry NoFalseKillBeforeTestStart
 
 check: vet test check-pict check-mutants check-tla

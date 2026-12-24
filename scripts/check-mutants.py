@@ -290,6 +290,175 @@ mutants = {
         "internal/cli/todos.go", "./internal/cli", "^TestTodosExplainAssertionGaps$",
         "if g.Observed != nil {", "if false {",
     ),
+    "a baseline next to the build is not final": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestBaselineBesideTheBuild$",
+        "if base.kind == \"passed\" ||", "if base.kind != \"\" ||",
+    ),
+    "a build error next to the build is not final": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestBaselineBesideTheBuild$",
+        "if base.kind == \"passed\" ||", "if base.kind == \"passed\" || base.kind == \"build-error\" ||",
+    ),
+    "a stale early build is repeated": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestStaleEarlyBuildIsRepeated$",
+        "if first.err == nil ||", "if first.err != nil ||",
+    ),
+    "the repeated build does not reuse the early one": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestStaleEarlyBuildIsRepeated$",
+        "\ts.early = nil // run stops it\n", "",
+    ),
+    "the second instrumented baseline decides": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestStaleEarlyBuildIsRepeated$",
+        "\treturn again\n}\n\n// builtEarly", "\treturn first\n}\n\n// builtEarly",
+    ),
+    "the second baseline runs without the build": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestBaselineBesideTheBuild$",
+        "\te.stop()\n\tagain", "\tagain",
+    ),
+    "a flaky baseline is reported": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestBaselineBesideTheBuild$",
+        "if again.kind == \"passed\" && warn != nil", "if false && warn != nil",
+    ),
+    "the build counts as a job": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestBaselineBesideTheBuild$",
+        "ordinary(jobs - 1)", "ordinary(jobs)",
+    ),
+    "adaptive timeouts are measured alone": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestCanBuildEarly$",
+        "return explicitTimeout && ", "return ",
+    ),
+    "one job keeps build and baseline apart": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestCanBuildEarly$",
+        "s.cfg.Jobs > 1 && ", "",
+    ),
+    "previous tests can drop sites before the build": (
+        "internal/campaign/early_build.go", "./internal/campaign", "^TestCanBuildEarly$",
+        " && !s.weakenedActive", "",
+    ),
+    "a slow control rules out joint timeouts": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestUndisturbedToleratesOnlyTheAllowedSlowdown$",
+        "return run <= time.Duration(float64(alone)*controlSlowdown)+startAllowance", "return run >= 0*alone",
+    ),
+    "the control stays within the longer limit": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestUndisturbedToleratesOnlyTheAllowedSlowdown$",
+        "controlSlowdown = 1.25", "controlSlowdown = 1.5",
+    ),
+    "every control run is judged": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestRunWithControl$",
+        "!j.valid(run) || !undisturbed(alone, run.elapsed-j.slack)", "!j.valid(run)",
+    ),
+    "a failing control rules out joint timeouts": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
+        "run.kind == \"passed\" && ", "",
+    ),
+    "the control runs the tests of the baseline": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
+        " && sameInventory(run.events, j.inventory)", "",
+    ),
+    "a short control proves nothing": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
+        "return alone, alone >= minControl", "return alone, alone > 0",
+    ),
+    "the last control starts late": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestRunWithControl$",
+        " && lastStart >= time.Since(start)/2", " && lastStart >= 0",
+    ),
+    "joint reruns that end are not kills": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
+        " || !again.timedOutKilled && !j.isKill(again.jobResult)", "",
+    ),
+    "joint reruns belong to the package": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
+        " || again.timedOutPkg != j.pkg", "",
+    ),
+    "given up joint reruns are counted": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
+        "\t\t\tr.runs += again.runs\n\t\t\tr.replays += again.replays\n\t\t\tif !steady ||", "\t\t\tif steady {\n\t\t\t\tr.runs += again.runs\n\t\t\t\tr.replays += again.replays\n\t\t\t}\n\t\t\tif !steady ||",
+    ),
+    "joint kills are not serial": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
+        "again.timedOutKilled, again.serial = true, false", "again.timedOutKilled, again.serial = true, true",
+    ),
+    "no joint rerun after an error": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
+        "\t\t\treturn nil, nil\n", "\t\t\tcontinue\n",
+    ),
+    "joint runs are opt-in": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointWorkers$",
+        "s.cfg.TimeoutRecheck != TimeoutRecheckJoint || ", "s.cfg.TimeoutRecheck == TimeoutRecheckNone || ",
+    ),
+    "joint reruns respect the cleanup hook": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointWorkers$",
+        " || strings.TrimSpace(s.cfg.AfterAbnormalExit) != \"\"", " || strings.TrimSpace(s.cfg.AfterAbnormalExit) == \"\\x00\"",
+    ),
+    "joint timeouts leave room for the control": (
+        "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointWorkers$",
+        "min(s.cfg.Jobs-1, procs/2)", "min(s.cfg.Jobs, procs)",
+    ),
+    "gaps can be allowed": (
+        "internal/cli/cli.go", "./internal/cli", "^TestFailOnGapsPICT$",
+        "if code == exitGaps && !failOnGaps {", "if code == exitGaps && failOnGaps {",
+    ),
+    "only gaps can be allowed": (
+        "internal/cli/cli.go", "./internal/cli", "^TestFailOnGapsPICT$",
+        "if code == exitGaps && !failOnGaps {", "if !failOnGaps {",
+    ),
+    "flags override fail_on_gaps": (
+        "internal/cli/cli.go", "./internal/cli", "^TestFailOnGapsPICT$",
+        '!setFlags["fail-on-gaps"] && !setFlags["no-fail-on-gaps"]', "true",
+    ),
+    "the language section wins": (
+        "internal/cli/config.go", "./internal/cli", "^TestConfigSectionsPICT$",
+        "own = append(own, setting{key, val, lineNum})", "_ = own",
+    ),
+    "other language sections are skipped": (
+        "internal/cli/config.go", "./internal/cli", "^TestConfigSectionsPICT$",
+        "return name, true, nil", "return name, false, nil",
+    ),
+    "escaped quotes do not end a string": (
+        "internal/cli/config.go", "./internal/cli", "^TestForeignStringsHideSections$",
+        "i += 2 // at", "i += 1 // at",
+    ),
+    "a string may end with extra quotes": (
+        "internal/cli/config.go", "./internal/cli", "^TestForeignStringsHideSections$",
+        "extra < 2 &&", "extra < 0 &&",
+    ),
+    "comments hide quotes": (
+        "internal/cli/config.go", "./internal/cli", "^TestForeignStringsHideSections$",
+        "case t.quote == \"\" && rest[0] == '#':", "case false:",
+    ),
+    "arrays continue over header lines": (
+        "internal/cli/config.go", "./internal/cli", "^TestForeignStringsHideSections$",
+        "return t.quote != \"\" || t.depth > 0", "return t.quote != \"\"",
+    ),
+    "one [go] section": (
+        "internal/cli/config.go", "./internal/cli", "^TestConfigSectionErrors$",
+        "if hasLanguage {", "if hasLanguage && false {",
+    ),
+    # These tests need no file permissions, so they also run as root.
+    "unreadable configuration is an error": (
+        "internal/cli/config.go", "./internal/cli", "^TestStatErrorsThatMeanNoFile$",
+        "return errors.Is(err, fs.ErrNotExist) ||", "return errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) ||",
+    ),
+    "a file named .config is no error": (
+        "internal/cli/config.go", "./internal/cli", "^TestStatErrorsThatMeanNoFile$",
+        " || errors.Is(err, syscall.ENOTDIR)", " || false && errors.Is(err, syscall.ENOTDIR)",
+    ),
+    "a configuration that cannot be examined stops the command": (
+        "internal/cli/config.go", "./internal/cli", "^TestConfigFileLinkLoop$",
+        "case !meansNoFile(err):", "case false && !meansNoFile(err):",
+    ),
+    "quoted table names are unquoted": (
+        "internal/cli/config.go", "./internal/cli", "^TestQuotedSectionNames$",
+        "keys = append(keys, key)", "_ = key\n\t\t\tkeys = append(keys, part)",
+    ),
+    "a quoted [go] is a second [go]": (
+        "internal/cli/config.go", "./internal/cli", "^TestConfigSectionErrors$",
+        "return keys[0], false, nil", "return name, false, nil",
+    ),
+    "several configuration files are an error": (
+        "internal/cli/config.go", "./internal/cli", "^TestConfigFileSelection$",
+        "case 1:\n\t\treturn found[0], nil", "default:\n\t\treturn found[0], nil",
+    ),
 }
 
 

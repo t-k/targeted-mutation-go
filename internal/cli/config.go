@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -52,6 +56,7 @@ type fileConfig struct {
 	Format                 *string
 	MarkdownSummary        *bool
 	IgnoreLikelyEquivalent *bool
+	FailOnGaps             *bool
 	Baseline               *string
 	Checkpoint             *string
 	CheckpointReset        *bool
@@ -84,11 +89,207 @@ func loadConfigFile(path string) (fileConfig, error) {
 	return cfg, nil
 }
 
+// configCandidates are the files of --dir that are loaded without --config.
+var configCandidates = []string{"tmt.toml", filepath.Join(".config", "tmt.toml"), ".tmt.toml"}
+
+// findConfigFile returns the configuration file of dir, or "" if it has none.
+// Several files are an error, because ignoring one would silently drop settings, and
+// so is a file that cannot be examined.
+func findConfigFile(dir string) (string, error) {
+	var found []string
+	for _, name := range configCandidates {
+		path := filepath.Join(dir, name)
+		switch _, err := os.Stat(path); {
+		case err == nil:
+			found = append(found, path)
+		case !meansNoFile(err):
+			return "", fmt.Errorf("look for config %s: %w; pass --no-config to run without it", path, err)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", nil
+	case 1:
+		return found[0], nil
+	}
+	return "", fmt.Errorf("several configuration files found: %s; keep one, or select it with --config", strings.Join(found, ", "))
+}
+
+// meansNoFile reports whether err, returned by os.Stat, says that there is no such
+// file. Any other error, such as a missing permission, leaves open whether there is one.
+func meansNoFile(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) // .config may be a file
+}
+
+// languageSection holds the settings of this tool in a file shared with the other
+// TMT tools, whose sections are otherLanguageSections. analyzeSection is the older
+// name for top-level settings.
+const (
+	languageSection = "go"
+	analyzeSection  = "analyze"
+)
+
+var otherLanguageSections = []string{"rust", "c", "kotlin", "swift", "python", "ts", "fstar"}
+
+// configSection reads a section header. skipped is true for a section of another
+// language, including its subsections.
+func configSection(header string) (name string, skipped bool, err error) {
+	inner, ok := strings.CutPrefix(header, "[")
+	inner, closed := strings.CutSuffix(inner, "]")
+	table, isArray := strings.CutPrefix(inner, "[")
+	if isArray {
+		inner, isArray = strings.CutSuffix(table, "]")
+		closed = closed && isArray
+	}
+	keys, valid := splitTableName(inner)
+	if !ok || !closed || !valid {
+		return "", false, fmt.Errorf("invalid section header")
+	}
+	name = strings.TrimSpace(inner)
+	switch {
+	case slices.Contains(otherLanguageSections, keys[0]):
+		return name, true, nil
+	case isArray:
+		return "", false, fmt.Errorf("invalid section header")
+	case len(keys) == 1 && (keys[0] == languageSection || keys[0] == analyzeSection):
+		return keys[0], false, nil
+	}
+	return "", false, fmt.Errorf("unknown config section [%s]; known sections are [%s], [%s] and, ignored here, [%s]",
+		name, languageSection, analyzeSection, strings.Join(otherLanguageSections, "], ["))
+}
+
+// splitTableName returns the keys of a table name such as rust."a.b". Quotes are only
+// another way to write a key: ["go"] is the same table as [go].
+func splitTableName(name string) (keys []string, ok bool) {
+	for more := true; more; {
+		part := name
+		dot := unquotedIndex(name, ".")
+		if more = dot >= 0; more {
+			part, name = name[:dot], name[dot+1:]
+		}
+		part = strings.Trim(part, " \t")
+		if strings.HasPrefix(part, `"`) || strings.HasPrefix(part, "'") {
+			key, err := parseTOMLString(part)
+			if err != nil {
+				return nil, false
+			}
+			keys = append(keys, key)
+			continue
+		}
+		if part == "" || strings.ContainsFunc(part, func(r rune) bool { return !isBareKeyChar(r) }) {
+			return nil, false
+		}
+		keys = append(keys, part)
+	}
+	return keys, true
+}
+
+// isBareKeyChar reports whether a TOML key may contain r without quotes.
+func isBareKeyChar(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-'
+}
+
+// tomlScanner follows the strings and brackets of TOML text line by line, so that
+// the content of a string is never taken for structure.
+type tomlScanner struct {
+	quote string // delimiter of the open string, or ""
+	depth int    // open brackets and braces outside strings
+}
+
+// open reports whether the value scanned last continues on the next line.
+func (t *tomlScanner) open() bool { return t.quote != "" || t.depth > 0 }
+
+// scan reads one line without its newline.
+func (t *tomlScanner) scan(line string) error {
+	for i := 0; i < len(line); {
+		rest := line[i:]
+		switch {
+		case t.quote == "" && rest[0] == '#':
+			return nil
+		case t.quote == "" && (rest[0] == '"' || rest[0] == '\''):
+			t.quote = rest[:1]
+			if triple := strings.Repeat(t.quote, 3); strings.HasPrefix(rest, triple) {
+				t.quote = triple
+			}
+			i += len(t.quote)
+		case t.quote == "":
+			switch rest[0] {
+			case '[', '{':
+				t.depth++
+			case ']', '}':
+				t.depth--
+			}
+			if t.depth < 0 {
+				return fmt.Errorf("unexpected %q", rest[0])
+			}
+			i++
+		case t.quote[0] == '"' && rest[0] == '\\':
+			i += 2 // at the end of the line, this escapes the newline
+		case strings.HasPrefix(rest, t.quote):
+			i += len(t.quote)
+			// Up to two quotes may stand directly before the closing three.
+			for extra := 0; len(t.quote) == 3 && extra < 2 && i < len(line) && line[i] == t.quote[0]; extra++ {
+				i++
+			}
+			t.quote = ""
+		default:
+			i++
+		}
+	}
+	if len(t.quote) == 1 {
+		return fmt.Errorf("unterminated string")
+	}
+	return nil
+}
+
+// skipSetting returns the index of the last line of the setting that starts at
+// lines[start] in a section of another tool.
+func skipSetting(lines []string, start int) (int, error) {
+	var scanner tomlScanner
+	for i := start; i < len(lines); i++ {
+		if err := scanner.scan(lines[i]); err != nil {
+			return i, err
+		}
+		if !scanner.open() {
+			return i, nil
+		}
+	}
+	if scanner.quote != "" {
+		return start, fmt.Errorf("unterminated string")
+	}
+	return start, fmt.Errorf("unterminated array or table")
+}
+
+// unquotedIndex returns the index of the first of chars in s outside quotes, or -1.
+func unquotedIndex(s, chars string) int {
+	quote := byte(0)
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case quote == 0 && strings.IndexByte(chars, c) >= 0:
+			return i
+		case quote == 0 && (c == '"' || c == '\''):
+			quote = c
+		case quote == '"' && c == '\\':
+			i++
+		case c == quote:
+			quote = 0
+		}
+	}
+	return -1
+}
+
+// parseTOMLConfig reads the settings of this tool. Those of [go] replace the
+// top-level ones, wherever the section is; sections of other TMT tools are skipped.
 func parseTOMLConfig(path, input string) (fileConfig, error) {
 	var cfg fileConfig
+	type setting struct {
+		key, val string
+		line     int
+	}
+	var own []setting // settings of [go], applied last
 	seen := make(map[string]bool)
 	lines := strings.Split(strings.ReplaceAll(input, "\r\n", "\n"), "\n")
-	section := ""
+	section, skipped, hasLanguage := "", false, false
 	for i := 0; i < len(lines); i++ {
 		lineNum := i + 1
 		raw := strings.TrimSpace(stripTOMLComment(lines[i]))
@@ -96,16 +297,27 @@ func parseTOMLConfig(path, input string) (fileConfig, error) {
 			continue
 		}
 		if strings.HasPrefix(raw, "[") {
-			if !strings.HasSuffix(raw, "]") || strings.HasPrefix(raw, "[[") {
-				return cfg, fmt.Errorf("%s:%d: invalid section header", path, lineNum)
+			var err error
+			if section, skipped, err = configSection(raw); err != nil {
+				return cfg, fmt.Errorf("%s:%d: %w", path, lineNum, err)
 			}
-			section = strings.TrimSpace(raw[1 : len(raw)-1])
-			if section != "analyze" {
-				return cfg, fmt.Errorf("%s:%d: unknown config section [%s]", path, lineNum, section)
+			if section == languageSection {
+				if hasLanguage {
+					return cfg, fmt.Errorf("%s:%d: duplicate config section [%s]", path, lineNum, languageSection)
+				}
+				hasLanguage = true
 			}
 			continue
 		}
-		eq := strings.IndexByte(raw, '=')
+		if skipped {
+			end, err := skipSetting(lines, i)
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: %w in section [%s]", path, end+1, err, section)
+			}
+			i = end
+			continue
+		}
+		eq := unquotedIndex(raw, "=")
 		if eq <= 0 {
 			return cfg, fmt.Errorf("%s:%d: expected key = value", path, lineNum)
 		}
@@ -114,10 +326,14 @@ func parseTOMLConfig(path, input string) (fileConfig, error) {
 		if key == "" {
 			return cfg, fmt.Errorf("%s:%d: empty config key", path, lineNum)
 		}
-		if seen[key] {
+		scoped := key
+		if section == languageSection {
+			scoped = languageSection + "." + key
+		}
+		if seen[scoped] {
 			return cfg, fmt.Errorf("%s:%d: duplicate config key %q", path, lineNum, key)
 		}
-		seen[key] = true
+		seen[scoped] = true
 
 		// Support multi-line string arrays.
 		if strings.HasPrefix(val, "[") && !arrayClosed(val) {
@@ -143,8 +359,15 @@ func parseTOMLConfig(path, input string) (fileConfig, error) {
 			val = buf.String()
 		}
 
-		if err := assignConfigKey(&cfg, key, val); err != nil {
+		if section == languageSection {
+			own = append(own, setting{key, val, lineNum})
+		} else if err := assignConfigKey(&cfg, key, val); err != nil {
 			return cfg, fmt.Errorf("%s:%d: %w", path, lineNum, err)
+		}
+	}
+	for _, s := range own {
+		if err := assignConfigKey(&cfg, s.key, s.val); err != nil {
+			return cfg, fmt.Errorf("%s:%d: %w", path, s.line, err)
 		}
 	}
 	return cfg, nil
@@ -242,6 +465,12 @@ func assignConfigKey(cfg *fileConfig, key, val string) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		cfg.IgnoreLikelyEquivalent = &b
+	case "fail_on_gaps":
+		b, err := parseTOMLBool(val)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		cfg.FailOnGaps = &b
 	case "baseline":
 		s, err := parseTOMLString(val)
 		if err != nil {

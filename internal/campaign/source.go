@@ -387,6 +387,10 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 		f.Status, f.Detail = run.kind, run.detail
 		if run.kind == "timeout" && run.testTimedOut && run.elapsed+s.cfg.Timeout/10 >= s.cfg.Timeout {
 			result.deadlineExceeded = true
+			if len(run.timedOutPkgs) == 1 {
+				for result.timedOutPkg = range run.timedOutPkgs {
+				}
+			}
 		}
 	}
 	return result

@@ -1,0 +1,7 @@
+# Which reruns next to the control count as timeouts of the mutant.
+# Control: what the runs without a mutant do. "slow-once" and "failed" happen next to
+# the mutants, "skips-alone", "short" and "fails-alone" before them.
+Control: steady, slow-once, failed, other-tests, skips-alone, short, fails-alone
+Rerun: hangs, ends, other-package, too-early, error
+Timeouts: 1, 2, 3
+Campaign: runs, stops-at-error

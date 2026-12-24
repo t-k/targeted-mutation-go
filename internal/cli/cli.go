@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,7 +87,7 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	options.StringVar(&cfg.Tags, "tags", "", "comma-separated Go build tags")
 	options.IntVar(&cfg.Jobs, "jobs", min(4, runtime.GOMAXPROCS(0)), "maximum concurrent build or mutation workers")
 	options.DurationVar(&cfg.Timeout, "timeout", 0, "timeout per test package process (default: adaptive 5s + 5x test runtime)")
-	options.StringVar(&cfg.TimeoutRecheck, "timeout-recheck", "serial", "recheck parallel timeouts serially (serial or none)")
+	options.StringVar(&cfg.TimeoutRecheck, "timeout-recheck", "serial", "confirm parallel timeouts one at a time (serial), several side by side where possible (joint), or not at all (none)")
 	options.DurationVar(&cfg.BuildTimeout, "build-timeout", 5*time.Minute, "timeout per Go build or Go test command")
 	options.DurationVar(&cfg.BaselineTimeout, "baseline-timeout", 2*time.Minute, "per-package test timeout for the ordinary Go test baseline (default: min(--build-timeout, 2m) when --timeout is unset)")
 	options.DurationVar(&cfg.KillGrace, "kill-grace", 5*time.Second, "grace period after SIGTERM before SIGKILL on Unix (0s for immediate SIGKILL)")
@@ -135,6 +136,16 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	format := options.String("format", "text", "report format (text, json, jsonl, sarif, or markdown)")
 	markdownSummary := options.Bool("markdown-summary", false, "with --format markdown, collapse per-gap details inside a <details> block")
 	ignoreLikelyEquiv := options.Bool("ignore-likely-equivalent", false, "do not fail exit code on likely-equivalent gaps (weakened-test still fails)")
+	failOnGaps := true
+	setFailOnGaps := func(on bool) func(string) error {
+		return func(value string) error {
+			enabled, err := strconv.ParseBool(value)
+			failOnGaps = enabled == on
+			return err
+		}
+	}
+	options.BoolFunc("fail-on-gaps", "exit with 2 when unsuppressed gaps remain (default true)", setFailOnGaps(true))
+	options.BoolFunc("no-fail-on-gaps", "exit with 0 instead of 2 when gaps remain; errors still exit with 1 and incomplete runs with 3", setFailOnGaps(false))
 	baselinePath := options.String("baseline", "", "suppress known findings from this baseline file")
 	writeBaselinePath := options.String("write-baseline", "", "save findings from a complete campaign as a baseline")
 	emitTodosPath := options.String("emit-todos", "", "write a Go test skeleton with TODO stubs for unsuppressed gaps (refuses to overwrite)")
@@ -142,8 +153,8 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	if isBaselineCmd {
 		baselineOutPath = options.String("out", "", "path to write the baseline file (required for baseline)")
 	}
-	configPath := options.String("config", "", "path to a .tmt.toml configuration file")
-	noConfig := options.Bool("no-config", false, "disable automatic .tmt.toml loading")
+	configPath := options.String("config", "", "path to a TOML configuration file")
+	noConfig := options.Bool("no-config", false, "disable automatic loading of tmt.toml, .config/tmt.toml, and .tmt.toml")
 	reordered, reorderErr := reorderAnalyzeArgs(options, args[1:])
 	if reorderErr != nil {
 		fmt.Fprintln(safeErr, reorderErr)
@@ -180,14 +191,19 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		loadedConfig.apply(&cfg, format, baselinePath, showNonViable, markdownSummary, ignoreLikelyEquiv, setFlags)
 		loadedConfigPath = *configPath
 	} else if !*noConfig {
-		defaultCfgPath := filepath.Join(cfg.Dir, ".tmt.toml")
-		if _, statErr := os.Stat(defaultCfgPath); statErr == nil {
-			var cfgErr error
+		defaultCfgPath, cfgErr := findConfigFile(cfg.Dir)
+		if cfgErr != nil {
+			fmt.Fprintln(safeErr, cfgErr)
+			return 1
+		}
+		if defaultCfgPath != "" {
 			loadedConfig, cfgErr = loadConfigFile(defaultCfgPath)
 			if cfgErr != nil {
 				fmt.Fprintln(safeErr, cfgErr)
 				return 1
 			}
+			// The project is the base of relative paths, also for .config/tmt.toml.
+			loadedConfig.dir = cfg.Dir
 			autoLoadedConfig = true
 			loadedConfigPath = defaultCfgPath
 			loadedConfig.apply(&cfg, format, baselinePath, showNonViable, markdownSummary, ignoreLikelyEquiv, setFlags)
@@ -197,6 +213,9 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		// Settings that affect verdicts are fingerprinted by value, so the
 		// file itself must not invalidate a checkpoint.
 		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, loadedConfigPath)
+	}
+	if loadedConfig.FailOnGaps != nil && !setFlags["fail-on-gaps"] && !setFlags["no-fail-on-gaps"] {
+		failOnGaps = *loadedConfig.FailOnGaps
 	}
 	if setFlags["timeout"] {
 		cfg.TimeoutExplicit = true
@@ -256,11 +275,11 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		return 1
 	}
 	if cfg.Network == "none" && autoLoadedConfig && loadedConfig.AfterAbnormalExit != nil && !setFlags["after-abnormal-exit"] && strings.TrimSpace(cfg.AfterAbnormalExit) != "" {
-		fmt.Fprintln(safeErr, "after_abnormal_exit from auto-loaded .tmt.toml is disallowed with --network none; pass --after-abnormal-exit explicitly on the command line to allow host-side cleanup")
+		fmt.Fprintf(safeErr, "after_abnormal_exit from auto-loaded %s is disallowed with --network none; pass --after-abnormal-exit explicitly on the command line to allow host-side cleanup\n", relativeTo(cfg.Dir, loadedConfigPath))
 		return 1
 	}
-	if cfg.TimeoutRecheck != "serial" && cfg.TimeoutRecheck != "none" {
-		fmt.Fprintf(safeErr, "invalid --timeout-recheck %q: expected serial or none\n", cfg.TimeoutRecheck)
+	if !campaign.ValidTimeoutRecheck(cfg.TimeoutRecheck) {
+		fmt.Fprintf(safeErr, "invalid --timeout-recheck %q: expected serial, joint or none\n", cfg.TimeoutRecheck)
 		return 1
 	}
 	if cfg.Since == "" && cfg.UndoChanges {
@@ -482,8 +501,23 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	if err != nil || finalErr != nil {
 		return 1
 	}
-	return exitCodeForReport(report, isBaselineCmd, *ignoreLikelyEquiv)
+	code := exitCodeForReport(report, isBaselineCmd, *ignoreLikelyEquiv)
+	if code == exitGaps && !failOnGaps {
+		return 0
+	}
+	return code
 }
+
+// relativeTo returns path relative to dir, or path itself if that is impossible.
+func relativeTo(dir, path string) string {
+	if rel, err := filepath.Rel(dir, path); err == nil {
+		return rel
+	}
+	return path
+}
+
+// exitGaps is the exit code of a complete run that found unsuppressed gaps.
+const exitGaps = 2
 
 // validateReportFormat checks the effective --format and --markdown-summary
 // after .tmt.toml values have been merged.
@@ -522,7 +556,7 @@ func exitCodeForReport(report campaign.Report, isBaselineCmd, ignoreLikelyEquiv 
 			if ignoreLikelyEquiv && isLikelyEquivalentGateExempt(finding) {
 				continue
 			}
-			return 2
+			return exitGaps
 		}
 	}
 	return 0

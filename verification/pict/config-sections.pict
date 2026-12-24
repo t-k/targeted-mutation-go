@@ -1,0 +1,9 @@
+# One configuration file, possibly shared with the other TMT tools.
+File: tmt.toml, .config/tmt.toml, .tmt.toml
+Common: absent, top, analyze
+# "first" also stands before [analyze].
+Go: absent, first, last
+Other: none, rust, c, kotlin, swift, python, ts, fstar, subsection, array-table, unknown
+Content: plain, multiline-array, multiline-string, escaped-quotes, quoted-key, array-string
+
+IF [Other] IN {"none", "unknown"} THEN [Content] = "plain";

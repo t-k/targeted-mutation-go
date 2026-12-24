@@ -1,0 +1,5 @@
+# What decides whether gaps set the exit code. Flags are given in the listed order.
+Flags: none, on, off, off-value, on-then-off, off-then-on
+Config: none, yes, no
+Outcome: clean, gap, incomplete, error
+Command: analyze, baseline, report-only

@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `--no-fail-on-gaps` (`fail_on_gaps = false`) exits with `0` instead of `2` when gaps remain. Errors still exit with `1` and incomplete runs with `3`. `--fail-on-gaps` is the default.
+- `tmt.toml` and `.config/tmt.toml` are loaded like `.tmt.toml`. More than one of them in `--dir` is an error.
+- Configuration files can have a `[go]` section, whose keys replace those at the top level. The sections of the other TMT tools are ignored, so one file can serve all of them.
+- `--timeout-recheck joint` confirms several timeouts of one test package side by side, with a longer limit and with the tests without a mutant as a control. It is faster when many mutants hang. The control makes false kills by load rarer but does not rule them out, because tests that mostly wait do not notice that the processors are busy; mutants that wait for each other can be reported as killed as well. It is therefore not the default, and later runs with the same `--checkpoint` do not reuse these kills but evaluate the mutants again. `--report-only` shows them as part of the report of the completed run.
+
+### Changed
+
+- **Migration:** a `tmt.toml` or `.config/tmt.toml` that already exists for another TMT tool is now read by this one too. If it stands next to a `.tmt.toml`, or if settings of the other tool are at the top level instead of in its own section, the command exits with `1` until this is resolved: merge the files and move the settings of each tool into its section (`[go]`, `[rust]`, `[ts]`, …), select one file with `--config`, or pass `--no-config`.
+- A configuration file that cannot be examined, for example for lack of permission, is an error instead of being ignored.
+- With an explicit `--timeout`, `--jobs` above 1 and a single test package, the instrumented binary is built while the ordinary `go test` baseline runs. If that baseline does not build or pass next to it, it runs again alone. If the instrumented baseline does not pass with that binary, the binary is built once more and the baseline repeated. Without `--timeout`, and with `--source-only`, several test packages or `--since` with modified tests, the build still follows the baseline.
+
 ## [0.12.1] - 2026-12-23
 
 ### Changed
