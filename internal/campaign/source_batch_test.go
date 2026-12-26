@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/t-k/targeted-mutation-go/internal/checkpoint"
 	"github.com/t-k/targeted-mutation-go/internal/target"
 )
 
@@ -74,12 +75,14 @@ func TestF(t *testing.T){
 	s.runCtx = t.Context()
 	short, cancel := context.WithCancel(t.Context())
 	cancel()
+	completed := make([]sourceResult, len(s.sources))
 	for i, j := range s.sources {
 		c, n := s.sourceBatch(short, j, base)
 		if (c.bin == nil) != (i == 1) || i == 0 && n != 3 || i != 0 && n != 0 {
 			t.Fatalf("case %d: %+v builds=%d", i, c, n)
 		}
 		got := s.runSourceCounted(t.Context(), j, base)
+		completed[i] = got
 		if (got.replays == 1) != (i != 1) {
 			t.Fatal(got.replays)
 		}
@@ -88,6 +91,41 @@ func TestF(t *testing.T){
 			t.Fatalf("%d: %+v vs %+v", i, got, want)
 		}
 	}
+	sample := s.auditCandidates(nil, nil, completed)
+	var report Report
+	if err := s.auditProbes(t.Context(), &report, sample, base); err != nil || report.Audited != 2 || report.SourceRuns != 2 || len(report.Findings) != 0 {
+		t.Fatal(err, report)
+	}
+	t.Run("resumed disagreement", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "journal")
+		resumed := *s
+		open := func() {
+			j, err := checkpoint.Open[checkpointFinding](path, "audit")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resumed.journal = j
+		}
+		open()
+		wrong := completed[0]
+		wrong.finding.Status = "source-survivor"
+		f := s.sources[0].finding
+		if saved := resumed.cachedEdit(f, nil, nil, func() sourceResult { return wrong }); saved.err != nil {
+			t.Fatal(saved.err)
+		}
+		if err := resumed.journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+		open()
+		defer resumed.journal.Close()
+		restored := resumed.cachedEdit(f, nil, nil, func() sourceResult { t.Fatal("cache miss"); return sourceResult{} })
+		resumed.sources = s.sources[:1]
+		candidates := resumed.auditCandidates(nil, nil, []sourceResult{restored})
+		var r Report
+		if err := resumed.auditProbes(t.Context(), &r, candidates, base); err != nil || r.Audited != 1 || len(r.Findings) != 1 || r.Findings[0].Status != "audit-disagreement" || r.Findings[0].Detail != "batch verdict source-survivor, source verdict killed" {
+			t.Fatal(err, r)
+		}
+	})
 	t.Setenv("BATCH_TIMEOUT_TEST", "yes")
 	s.cfg.Timeout = time.Second
 	got := s.runSourceCounted(t.Context(), s.sources[2], base)
@@ -179,5 +217,13 @@ func TestBatchAnalysisFullParity(t *testing.T) {
 func TestBatchEnvironment(t *testing.T) {
 	if got := cleanEnvFrom([]string{"TMT_GO_BATCH_MUTANT=42", "tmt_go_batch_mutant=3"}, true); len(got) != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestEmptyAuditWarning(t *testing.T) {
+	var w strings.Builder
+	s := session{cfg: Config{Warn: &w, Audit: 3}}
+	if err := s.auditProbes(t.Context(), &Report{}, nil, commandResult{}); err != nil || w.String() != "note: --audit 3 matched 0 auditable candidate(s)\n" {
+		t.Fatal(err, w.String())
 	}
 }

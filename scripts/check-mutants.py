@@ -629,7 +629,7 @@ mutants = {
     ),
     "a stopped go command leaves nothing behind": (
         "internal/campaign/campaign.go", "./internal/campaign", "^TestWatchedGoTest$",
-        "cleanup.removeGoWorkDir(run.workDir)", "",
+        "cleanup.removeGoWorkDir(run.workDir)", "_ = cleanup",
     ),
     "tests see the GOTMPDIR of the user": (
         "internal/campaign/campaign.go", "./internal/campaign", "^TestWatchedGoTest$",

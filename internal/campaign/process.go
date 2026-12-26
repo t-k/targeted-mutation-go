@@ -46,6 +46,7 @@ type killGraceOutcome struct {
 }
 
 type commandResult struct {
+	rawSignalDetail    string
 	kind               string
 	detail             string
 	failed             []string
@@ -385,6 +386,19 @@ func classifyCommandResult(result *commandResult, err error, output *commandOutp
 			result.detail = err.Error()
 		}
 	}
+	if result.signalKilled && result.kind == "error" {
+		reason := output.signalReason
+		if reason == "" && err != nil {
+			reason = err.Error()
+		}
+		if reason == "signal: killed" {
+			result.rawSignalDetail = result.detail
+			result.detail = "process killed by signal (possibly out of memory): " + reason
+			if len(result.inflight) > 0 {
+				result.detail += "; running: " + summarizeList(result.inflight, 5)
+			}
+		}
+	}
 	testStarted := output.direct || len(output.startedPkgs) > 0 || len(output.startedTests) > 0
 	if testStarted && result.kind != "passed" && result.kind != "build-error" {
 		switch {
@@ -555,21 +569,21 @@ func isExternalSignalLine(line string) (string, bool) {
 	return "", false
 }
 
-// isTestLogSignalCandidate reports whether line looks like a t.Log header
+// testLogSignal returns the signal if line looks like a t.Log header
 // line that ends with an external signal report (and is not exactly one).
 // Whether it is the test's own log message or unterminated output followed
 // by the go command's report is decided by what the stream does next.
-func isTestLogSignalCandidate(line string) bool {
+func testLogSignal(line string) string {
 	if !testingLogLine.MatchString(line) {
-		return false
+		return ""
 	}
 	trimmed := strings.TrimSpace(line)
 	for _, sig := range externalSignalLines {
 		if trimmed != sig && strings.HasSuffix(trimmed, sig) {
-			return true
+			return sig
 		}
 	}
-	return false
+	return ""
 }
 
 func isCrashLine(line string) (string, bool) {
@@ -611,6 +625,7 @@ type commandOutput struct {
 	timedOut         bool
 	crashed          bool
 	signalKilled     bool
+	signalReason     string
 	crashReason      string
 	crashedByPkg     map[string]bool
 	crashReasonByPkg map[string]string
@@ -646,16 +661,19 @@ type commandOutput struct {
 	// or the package passing, means it was a real log line; otherwise it was
 	// output cut off by an external kill, resolved when the package fails or
 	// the output ends.
-	pendingSignals map[string]bool
+	pendingSignals map[string]string
 }
 
 // resolvePendingSignalsFor treats unresolved candidates (for pkg, or all when
 // pkg is "*") as external signal reports.
 func (o *commandOutput) resolvePendingSignalsFor(pkg string) {
-	for key := range o.pendingSignals {
+	for _, key := range slices.Sorted(maps.Keys(o.pendingSignals)) {
 		keyPkg, _, _ := strings.Cut(key, "\x00")
 		if pkg == "*" || keyPkg == pkg {
 			o.signalKilled = true
+			if o.signalReason == "" {
+				o.signalReason = o.pendingSignals[key]
+			}
 			delete(o.pendingSignals, key)
 		}
 	}
@@ -777,6 +795,9 @@ func (o *commandOutput) noteCrash(pkg, text string) {
 	if reason, external := isExternalSignalLine(text); external {
 		if !o.direct || strings.HasPrefix(reason, "SIGQUIT:") {
 			o.signalKilled = true
+			if o.signalReason == "" {
+				o.signalReason = reason
+			}
 			return
 		}
 	}
@@ -1045,11 +1066,11 @@ func (o *commandOutput) finish() {
 		}
 		o.notePanicLine(event.Package, event.Output)
 	} else if event.Output != "" {
-		if event.Test != "" && isTestLogSignalCandidate(event.Output) {
+		if sig := testLogSignal(event.Output); event.Test != "" && sig != "" {
 			if o.pendingSignals == nil {
-				o.pendingSignals = make(map[string]bool)
+				o.pendingSignals = make(map[string]string)
 			}
-			o.pendingSignals[event.Package+"\x00"+event.Test] = true
+			o.pendingSignals[event.Package+"\x00"+event.Test] = sig
 		}
 		o.noteCrash(event.Package, event.Output)
 		o.noteCrashStack(event.Package, event.Output)

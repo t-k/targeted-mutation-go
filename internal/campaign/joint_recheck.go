@@ -107,8 +107,10 @@ func (s *session) confirmTimeoutsTogether(ctx context.Context, results []sourceR
 		if bin == nil {
 			continue
 		}
+		control := s.serialSession()
+		control.memWorkers, control.sharedMemoryBudget = workers+1, true
 		joint := jointRun{session: s, pkg: pkg, inventory: inventory[pkg], isKill: isKill, slack: s.cfg.ControlSlack, control: func(ctx context.Context) commandResult {
-			return s.serialSession().runBinaryOptions(ctx, bin, "", "", s.cfg.TestRun, false)
+			return control.runBinaryOptions(ctx, bin, "", "", s.cfg.TestRun, false)
 		}}
 		confirmed += joint.confirm(ctx, workers, timeouts[pkg], results, job)
 		cleanup()
@@ -185,6 +187,7 @@ func (j *jointRun) confirm(ctx context.Context, workers int, timeouts []int, res
 	progress := startProgress(j.session.cfg.Warn, "joint timeout rechecks", len(timeouts))
 	defer progress.stop()
 	extended := j.session.serialSession()
+	extended.memWorkers, extended.sharedMemoryBudget = workers+1, true
 	extended.cfg.Timeout = jointLimit(extended.cfg.Timeout)
 	confirmed := 0
 	for batch := range slices.Chunk(timeouts, workers) {

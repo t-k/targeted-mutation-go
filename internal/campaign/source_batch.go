@@ -181,7 +181,7 @@ func (s *session) runBatchBinary(ctx context.Context, c batchCase) commandResult
 		args = append(args, "-test.skip="+s.cfg.SkipTest)
 	}
 	env := append(binaryEnv(s.env, "", ""), "TMT_GO_BATCH_MUTANT="+strconv.Itoa(c.id))
-	run := runCommandWatched(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", s.newHangWatch(c.bin.pkg), c.bin.dir, env, c.bin.binary, args...)
+	run := runCommandWatched(ctx, s.cfg.Timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", s.newHangWatch(c.bin.pkg), c.bin.dir, s.testMemoryEnv(env), c.bin.binary, args...)
 	if c.id != 0 {
 		s.attributeInitPanic(&run)
 	}

@@ -128,3 +128,48 @@ func TestBatchInitializerAcrossFiles(t *testing.T) {
 		t.Fatal(b)
 	}
 }
+
+func TestBatchSchemataExcludesInitDependentFunc(t *testing.T) {
+	src := []byte(`package p
+type Foo struct{}
+type Bar struct{}
+var X = NewFoo()
+func NewFoo() int { return Foo{}.String()+10 }
+func (Foo) String() int { return 11 }
+func (Bar) String() int { return 12 }
+var Y = via(Foo{})
+func via(v interface{Set() int}) int { return v.Set() }
+func (Foo) Set() int {return 13}
+func (Bar) Set() int {return 14}
+func (Bar) NewFoo() int {return 15}
+var Z = Foo{}.Value
+func (Foo) Value() int {return 16}
+`)
+	var edits []*Edit
+	for _, n := range []string{"10", "11", "12", "13", "14", "15", "16"} {
+		i := strings.Index(string(src), n)
+		edits = append(edits, &Edit{Start: i, End: i + 2, After: "99"})
+	}
+	ids := map[*Edit]int{}
+	BatchSchemata(src, edits, ids)
+	if len(ids) != 2 || ids[edits[2]] != 1 || ids[edits[5]] != 2 {
+		t.Fatal(ids)
+	}
+}
+
+func TestBatchRedeclaredPlatformTypes(t *testing.T) {
+	dir := t.TempDir()
+	for name, src := range map[string]string{
+		"p_darwin.go": "package p; type Platform = A",
+		"p_linux.go":  "package p; type Platform = B",
+		"p.go":        "package p; type A struct{}; type B struct{}; func(A) Value()int{return 1};func(B) Value()int{return 2};var X=Platform{}.Value()",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := NewBatch(Package{Name: "p", Dir: dir})
+	if b == nil || !b.excluded["A.Value"] || !b.excluded["B.Value"] {
+		t.Fatal(b)
+	}
+}

@@ -18,8 +18,9 @@ func auditVerdict(status string) string {
 	return ""
 }
 
-// auditCandidate is a probe verdict that a source edit can check.
+// auditCandidate is a probe or batch verdict that a source edit can check.
 type auditCandidate struct {
+	batched bool
 	finding Finding
 	job     sourceJob
 	focus   *focusedRun // what confirmed a timeout, if not the whole package
@@ -68,7 +69,7 @@ func auditSample(candidates []auditCandidate, n int) []auditCandidate {
 	return sample
 }
 
-// auditCandidates lists every completed probe verdict that has a source form.
+// auditCandidates lists every completed probe or batch verdict that has a source form.
 func (s *session) auditCandidates(probes []probeJob, completed []sourceResult, sourceCompleted []sourceResult) []auditCandidate {
 	var candidates []auditCandidate
 	for i, probe := range probes {
@@ -84,26 +85,26 @@ func (s *session) auditCandidates(probes []probeJob, completed []sourceResult, s
 		}
 	}
 	for i, job := range s.sources {
-		if job.edit == nil || job.edit.Site == nil || !job.edit.Site.IsSchemata() {
+		if job.edit == nil || (!sourceCompleted[i].batched && (job.edit.Site == nil || !job.edit.Site.IsSchemata())) {
 			continue
 		}
 		f := sourceCompleted[i].finding
-		if auditVerdict(f.Status) == "" || (f.Evidence != "replayed" && f.Evidence != "observed") {
+		if auditVerdict(f.Status) == "" || (!sourceCompleted[i].batched && f.Evidence != "replayed" && f.Evidence != "observed") {
 			continue
 		}
-		candidates = append(candidates, auditCandidate{finding: f, job: job, focus: sourceCompleted[i].focus})
+		candidates = append(candidates, auditCandidate{finding: f, job: job, batched: sourceCompleted[i].batched, focus: sourceCompleted[i].focus})
 	}
 	return candidates
 }
 
-// auditProbes checks the sampled probe verdicts with real source edits.
+// auditProbes checks the sampled verdicts with real source edits.
 func (s *session) auditProbes(ctx context.Context, report *Report, sample []auditCandidate, baseline commandResult) error {
 	for _, candidate := range sample {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		f := candidate.finding
-		result := s.focusedOn(candidate.focus).runSource(ctx, candidate.job, baseline)
+		result := s.focusedOn(candidate.focus).runIndividualSource(ctx, candidate.job, baseline)
 		if result.err != nil {
 			return result.err
 		}
@@ -118,7 +119,11 @@ func (s *session) auditProbes(ctx context.Context, report *Report, sample []audi
 			continue
 		}
 		f.Rule, f.Evidence = "audit", "source-replay"
-		f.Detail = fmt.Sprintf("probe verdict %s, source verdict %s", f.Status, got)
+		origin := "probe"
+		if candidate.batched {
+			origin = "batch"
+		}
+		f.Detail = fmt.Sprintf("%s verdict %s, source verdict %s", origin, f.Status, got)
 		f.Tests, f.Witness = result.finding.Tests, nil
 		if auditVerdict(got) == "" {
 			f.Status = "not-evaluated"
@@ -130,6 +135,9 @@ func (s *session) auditProbes(ctx context.Context, report *Report, sample []audi
 		}
 		s.identify(&f)
 		report.add(f, s.cfg.KilledFindings)
+	}
+	if s.cfg.Audit > 0 && report.Audited == 0 && s.cfg.Warn != nil {
+		fmt.Fprintf(s.cfg.Warn, "note: --audit %d matched 0 auditable candidate(s)\n", s.cfg.Audit)
 	}
 	return nil
 }

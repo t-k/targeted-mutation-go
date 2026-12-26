@@ -506,12 +506,13 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		}
 		// The record does not tell which of several tests crashed.
 		unattributed := saved.Unattributed || strings.HasPrefix(restored.Detail, crashKillDetail) && len(topLevelTests(restored.Tests)) > 1
-		return sourceResult{jobResult: jobResult{finding: restored, leaked: saved.Leaked, unattributed: unattributed, focus: saved.Focus.run()}, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
+		return sourceResult{jobResult: jobResult{finding: restored, leaked: saved.Leaked, unattributed: unattributed, focus: saved.Focus.run()}, batched: saved.Batched, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
 	}
 	result := run()
 	if cacheableResult(result.jobResult, result.timedOutKilled) {
 		s.annotateFindingLikelyEquivalent(&result.finding)
 		entry := s.cachedSnapshot(result.finding)
+		entry.Batched = result.batched
 		if s.cfg.Jobs > 1 && result.finding.Status == "killed" {
 			result.provisional, entry.ParallelKill = true, true
 			entry.Unattributed, entry.Leaked = result.unattributed, result.leaked

@@ -22,6 +22,7 @@ type sourceJob struct {
 }
 
 type sourceResult struct {
+	batched bool
 	jobResult
 	replays, skipped int
 	resumed          bool
@@ -257,12 +258,20 @@ func (s *session) runSourceCounted(ctx context.Context, job sourceJob, baseline 
 			if run.testTimedOut {
 				run.timedOutPkgs = map[string]bool{job.pkgPath: true}
 			}
-			return sourceResult{replays: replays, jobResult: s.sourceVerdict(jobResult{finding: job.finding, runs: builds}, job, baseline, run, []string{job.pkgPath}, s.cfg.Timeout)}
+			return sourceResult{batched: true, replays: replays, jobResult: s.sourceVerdict(jobResult{finding: job.finding, runs: builds}, job, baseline, run, []string{job.pkgPath}, s.cfg.Timeout)}
 		}
 	}
 	result := s.runIndividualSource(ctx, job, baseline)
 	result.runs += builds
 	return sourceResult{jobResult: result, replays: replays}
+}
+
+func (s *session) individualSession() *session {
+	serial := *s
+	serial.memWorkers = s.memoryWorkers()
+	serial.sharedMemoryBudget = true
+	serial.cfg.Jobs = 1
+	return &serial
 }
 
 func (s *session) runIndividualSource(ctx context.Context, job sourceJob, baseline commandResult) jobResult {
@@ -285,8 +294,7 @@ func (s *session) runIndividualSource(ctx context.Context, job sourceJob, baseli
 		return result
 	}
 	overlayFile := filepath.Join(dir, fmt.Sprintf("source-%d.go", len(s.testOverlays)))
-	serial := *s
-	serial.cfg.Jobs = 1
+	serial := s.individualSession()
 	serial.propagateOverlay = s.subprocessTestedPkgs[job.pkgPath]
 
 	// If baseline coverage proves this AST edit lies entirely inside uncovered code,

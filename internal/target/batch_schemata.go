@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,7 @@ func NewBatch(pkg Package) *Batch {
 	if err != nil {
 		return nil
 	}
+	fs := token.NewFileSet()
 	var trees []*ast.File
 	for _, entry := range entries {
 		name := entry.Name()
@@ -35,7 +37,7 @@ func NewBatch(pkg Package) *Batch {
 		if err != nil {
 			return nil
 		}
-		tree, err := parser.ParseFile(token.NewFileSet(), name, data, parser.SkipObjectResolution)
+		tree, err := parser.ParseFile(fs, name, data, parser.SkipObjectResolution)
 		if err != nil {
 			return nil
 		}
@@ -43,13 +45,46 @@ func NewBatch(pkg Package) *Batch {
 			trees = append(trees, tree)
 		}
 	}
-	return newBatch(pkg.Prefix, trees)
+	return newBatch(pkg.Prefix, fs, trees)
 }
 
-func newBatch(prefix string, trees []*ast.File) *Batch {
+func batchFuncKey(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return fn.Name.Name
+	}
+	recv := ast.Unparen(fn.Recv.List[0].Type)
+	if ptr, ok := recv.(*ast.StarExpr); ok {
+		recv = ast.Unparen(ptr.X)
+	}
+	switch t := recv.(type) {
+	case *ast.IndexExpr:
+		recv = t.X
+	case *ast.IndexListExpr:
+		recv = t.X
+	}
+	return types.ExprString(recv) + "." + fn.Name.Name
+}
+
+func newBatch(prefix string, fs *token.FileSet, trees []*ast.File) *Batch {
 	if prefix == "" {
 		prefix = "tmtGo"
 	}
+	// Imports need not be available. Only trust references resolved to a
+	// concrete declaration in these trees, falling back to all namesakes.
+	info := types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
+	redeclared := false
+	cfg := types.Config{Error: func(err error) {
+		if strings.Contains(err.Error(), "redeclared") || strings.Contains(err.Error(), "already declared") {
+			redeclared = true
+		}
+	}}
+	_, _ = cfg.Check("batch", fs, trees, &info)
+	// Platform-specific declarations may resolve selectors to the wrong receiver.
+	if redeclared {
+		info.Uses = nil
+	}
+	keys := map[*types.Func]string{}
+	names := map[string][]string{}
 	funcs := map[string][]ast.Node{}
 	var pending []ast.Node
 	for _, tree := range trees {
@@ -69,19 +104,35 @@ func newBatch(prefix string, trees []*ast.File) *Batch {
 				}
 			case *ast.FuncDecl:
 				if d.Body != nil {
-					funcs[d.Name.Name] = append(funcs[d.Name.Name], d.Body)
+					key := batchFuncKey(d)
+					funcs[key] = append(funcs[key], d.Body)
+					names[d.Name.Name] = append(names[d.Name.Name], key)
+					if f, ok := info.Defs[d.Name].(*types.Func); ok {
+						keys[f] = key
+					}
 				}
 			}
 		}
 	}
 	excluded := map[string]bool{}
+	exclude := func(key string) {
+		if !excluded[key] {
+			excluded[key] = true
+			pending = append(pending, funcs[key]...)
+		}
+	}
 	for len(pending) > 0 {
 		n := pending[0]
 		pending = pending[1:]
 		ast.Inspect(n, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && !excluded[id.Name] && len(funcs[id.Name]) > 0 {
-				excluded[id.Name] = true
-				pending = append(pending, funcs[id.Name]...)
+			if id, ok := n.(*ast.Ident); ok {
+				if f, ok := info.Uses[id].(*types.Func); ok && keys[f.Origin()] != "" {
+					exclude(keys[f.Origin()])
+				} else {
+					for _, key := range names[id.Name] {
+						exclude(key)
+					}
+				}
 			}
 			return true
 		})
@@ -173,7 +224,7 @@ func (b *Batch) Schemata(src []byte, edits []*Edit, ids map[*Edit]int, diagnose 
 		return nil
 	}
 	if b == nil {
-		b = newBatch("", []*ast.File{tree})
+		b = newBatch("", fs, []*ast.File{tree})
 	}
 	tf := fs.File(tree.Pos())
 	remaining := limit - len(src)
@@ -181,7 +232,7 @@ func (b *Batch) Schemata(src []byte, edits []*Edit, ids map[*Edit]int, diagnose 
 	last := 0
 	for _, d := range tree.Decls {
 		fn, ok := d.(*ast.FuncDecl)
-		if !ok || b.excluded[fn.Name.Name] || !batchSafe(fn, tf, src) {
+		if !ok || b.excluded[batchFuncKey(fn)] || !batchSafe(fn, tf, src) {
 			continue
 		}
 		lo, hi := tf.Offset(fn.Body.Lbrace)+1, tf.Offset(fn.Body.Rbrace)

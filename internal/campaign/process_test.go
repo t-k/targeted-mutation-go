@@ -167,3 +167,35 @@ func TestDefaultJobs(t *testing.T) {
 		}
 	}
 }
+
+func TestSignalKilledSummary(t *testing.T) {
+	var o commandOutput
+	o.noteCrash("p", "signal: killed")
+	r := commandResult{signalKilled: o.signalKilled, inflight: []string{"TestGrow"}, detail: strings.Repeat("PASS", 1000)}
+	classifyCommandResult(&r, fmt.Errorf("exit status 1"), &o, false, false, nil, 1)
+	if r.kind != "error" || !strings.Contains(r.detail, "signal: killed") || !strings.Contains(r.detail, "TestGrow") || !strings.Contains(r.detail, "out of memory") || strings.Contains(r.detail, "PASS") {
+		t.Fatal(r.kind, len(r.detail))
+	}
+}
+
+func TestSignalDiagnostics(t *testing.T) {
+	for _, reason := range []string{"signal: terminated", "signal: aborted", "SIGQUIT: quit", "signal: killed"} {
+		o := commandOutput{signalReason: reason}
+		r := commandResult{signalKilled: true, detail: "stack trace", inflight: []string{"A", "B", "C", "D", "E", "F"}}
+		classifyCommandResult(&r, fmt.Errorf("exit status 1"), &o, false, false, nil, 1)
+		kill := reason == "signal: killed"
+		if strings.Contains(r.detail, "out of memory") != kill || kill && !strings.Contains(r.detail, "+1 more") || !kill && r.detail != "stack trace" {
+			t.Error(reason, r.detail)
+		}
+	}
+	for _, initial := range []string{"", "existing"} {
+		o := commandOutput{signalReason: initial, pendingSignals: map[string]string{"z": "last", "a": "first"}}
+		o.resolvePendingSignals()
+		if initial == "" {
+			initial = "first"
+		}
+		if o.signalReason != initial || len(o.pendingSignals) != 0 {
+			t.Error(o.signalReason)
+		}
+	}
+}

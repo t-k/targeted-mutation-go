@@ -187,6 +187,7 @@ type ignoreSpecKey struct {
 const defaultBaselineTimeout = 2 * time.Minute
 
 type checkpointFinding struct {
+	Batched bool `json:"batched,omitempty"`
 	Finding
 	// A missing decision identifies records written before snapshot support.
 	Ignored              *bool  `json:"ignored,omitempty"`
@@ -273,13 +274,15 @@ type session struct {
 	// findings are computed identically in every shard and emitted once.
 	sourceCandidates map[string]*untestedPackage
 	// runCtx is the campaign's context; hooks are skipped once it is done.
-	runCtx          context.Context
-	coverage        coverageIndex
-	workerProcs     int
-	baselineTimeout time.Duration
-	killGraceStats  *killGraceCounter
-	collisions      *collisionLog
-	abnormalHookMu  *sync.Mutex
+	runCtx             context.Context
+	coverage           coverageIndex
+	workerProcs        int
+	memWorkers         int
+	sharedMemoryBudget bool
+	baselineTimeout    time.Duration
+	killGraceStats     *killGraceCounter
+	collisions         *collisionLog
+	abnormalHookMu     *sync.Mutex
 	// testElapsed holds how long the top-level tests of each package took in the
 	// ordinary baseline. watchTests stops the run of a mutant once one of them takes
 	// too long, and focus runs the tests that hung before all others.
@@ -521,7 +524,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 	if cfg.Jobs > 1 {
 		workerProcs = max(1, runtime.GOMAXPROCS(0)/cfg.Jobs)
 	}
-	s := session{runCtx: ctx, cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, killGraceStats: &killGraceCounter{}, collisions: &collisionLog{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List, changedTests: previous}
+	s := session{runCtx: ctx, cfg: cfg, env: env, scratch: scratch, packages: packages, testPackages: packages, shard: shard, workerProcs: workerProcs, memWorkers: cfg.Jobs, killGraceStats: &killGraceCounter{}, collisions: &collisionLog{}, abnormalHookMu: &sync.Mutex{}, ignoreScope: productionScope, productionScope: productionScope, weakenedActive: len(previous) != 0 && !cfg.List, changedTests: previous}
 	defer s.collisions.warn(cfg.Warn, cfg.Jobs)
 	defer func() { s.noteTimeoutWaits(time.Since(clock.began)) }()
 	s.idRoot = resolveIdentityRoot(ctx, cfg.Dir, env)
@@ -1156,6 +1159,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 					item.replays += rechecked.replays
 					item.runs += rechecked.runs
 					item.finding = rechecked.finding
+					item.batched = rechecked.batched
 					item.deadlineExceeded = rechecked.deadlineExceeded
 					item.timedOutKilled = rechecked.timedOutKilled
 					item.signalKilled = rechecked.signalKilled
@@ -1173,6 +1177,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 					}
 					item.runs += rechecked.runs
 					item.finding = rechecked.finding
+					item.batched = rechecked.batched
 					item.deadlineExceeded = rechecked.deadlineExceeded
 					item.signalKilled = rechecked.signalKilled
 					item.replays += rechecked.replays
@@ -1191,7 +1196,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 					site = job.edit.Site
 					siteReached = reached[site.ID]
 				}
-				if err := s.storeCachedFinding(job.finding, site, siteReached, item.finding, item.focus); err != nil {
+				if err := s.storeCachedResult(job.finding, site, siteReached, item.finding, item.focus, item.batched); err != nil {
 					sourceRecheckProgress.stop()
 					return report, err
 				}
@@ -1770,6 +1775,9 @@ func (s *session) recordKillGrace(res commandResult) commandResult {
 }
 
 func (s *session) recordTestResult(res commandResult) commandResult {
+	if s.cfg.Verbose && res.rawSignalDetail != "" {
+		res.detail += "\n" + res.rawSignalDetail
+	}
 	res = s.recordKillGrace(res)
 	if res.timeoutWait > 0 {
 		now := time.Now()
@@ -2700,8 +2708,16 @@ func (s *session) storeCachedFinding(f Finding, site *target.Site, reached []*co
 		return nil
 	}
 	key := s.cachedEditKey(f, site, reached)
+	// A narrowed confirmation settles the original parallel verdict.
+	provisional, _ := s.journal.Get(provisionalKillKey(key))
+	return s.storeCachedResult(f, site, reached, result, focus, provisional.Batched)
+}
+
+func (s *session) storeCachedResult(f Finding, site *target.Site, reached []*consumer, result Finding, focus *focusedRun, batched bool) error {
+	key := s.cachedEditKey(f, site, reached)
 	s.annotateFindingLikelyEquivalent(&result)
 	entry := s.cachedSnapshot(result)
+	entry.Batched = batched
 	entry.Focus = focus.saved()
 	return s.journal.Put(key, entry)
 }
@@ -3719,7 +3735,7 @@ func (s *session) runBinaryOptionsWithTimeout(ctx context.Context, bin *consumer
 	if s.cfg.SkipTest != "" {
 		args = append(args, "-test.skip="+s.cfg.SkipTest)
 	}
-	run := runCommandWatched(ctx, timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", s.newHangWatch(bin.pkg), bin.dir, binaryEnv(s.env, trace, mutation), bin.binary, args...)
+	run := runCommandWatched(ctx, timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", s.newHangWatch(bin.pkg), bin.dir, s.testMemoryEnv(binaryEnv(s.env, trace, mutation)), bin.binary, args...)
 	if failfast { // only mutant runs stop at the first failure
 		s.attributeInitPanic(&run)
 	}
@@ -3984,7 +4000,7 @@ func (s *session) goTestBaselineWithCover(ctx context.Context, coverProfile stri
 	args = append(args, s.testFilterFlags()...)
 	args = append(args, s.buildFlags()...)
 	args = append(args, patterns...)
-	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, testEnv(), "go", args...))
+	return s.recordTestResult(runCommandIsolated(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", s.cfg.Dir, s.testMemoryEnv(testEnv()), "go", args...))
 }
 
 // testFilterFlags returns the go test flags for --test and --skip-test.
@@ -4053,7 +4069,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 		overrides = append(overrides, "GOTMPDIR="+s.scratch)
 		cleanup = &session{env: goEnvironment{GOTMPDIR: s.scratch}}
 	}
-	run := runCommandWatched(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", watch, s.cfg.Dir, testEnv(overrides...), "go", args...)
+	run := runCommandWatched(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", watch, s.cfg.Dir, s.testMemoryEnv(testEnv(overrides...)), "go", args...)
 	if watch != nil {
 		cleanup.removeGoWorkDir(run.workDir)
 	}
