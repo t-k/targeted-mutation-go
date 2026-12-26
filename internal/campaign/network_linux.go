@@ -19,9 +19,9 @@ import (
 // test would run as uid 0 and gain CAP_DAC_OVERRIDE over its own files.
 var linuxNetworkNoneMapBack struct {
 	sync.Mutex
-	enabled  bool
-	unshare  string
-	uid, gid int
+	enabled, privateTmp bool
+	unshare             string
+	uid, gid            int
 }
 
 func checkNetworkIsolation(ctx context.Context) error {
@@ -39,11 +39,21 @@ func checkNetworkIsolation(ctx context.Context) error {
 	uid, gid := os.Getuid(), os.Getgid()
 	enabled := false
 	if uid != 0 {
-		probe := exec.CommandContext(ctx, unsharePath, linuxNetworkNoneArgs(unsharePath, uid, gid, true, "id", []string{"-u"})...)
+		probe := exec.CommandContext(ctx, unsharePath, linuxNetworkNoneArgs(unsharePath, uid, gid, true, false, "id", []string{"-u"})...)
 		out, err := probe.Output()
 		enabled = err == nil && strings.TrimSpace(string(out)) == strconv.Itoa(uid)
 	}
+	// Probe the complete optional wrapper, including a bind and uid restoration.
+	privateTmp := false
+	if info, err := os.Lstat("/tmp"); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+		if dir, err := os.MkdirTemp("/tmp", "tmt-probe-"); err == nil {
+			defer os.Remove(dir)
+			probe := exec.CommandContext(ctx, unsharePath, linuxNamespaceArgs(unsharePath, uid, gid, enabled, true, true, "test", []string{"-d", dir})...)
+			privateTmp = probe.Run() == nil
+		}
+	}
 	linuxNetworkNoneMapBack.Lock()
+	linuxNetworkNoneMapBack.privateTmp = privateTmp
 	linuxNetworkNoneMapBack.enabled = enabled
 	linuxNetworkNoneMapBack.unshare = unsharePath
 	linuxNetworkNoneMapBack.uid, linuxNetworkNoneMapBack.gid = uid, gid
@@ -63,32 +73,14 @@ func networkNoneIdentityPreserved() bool {
 	return linuxNetworkNoneMapBack.enabled
 }
 
-func linuxNetworkNoneArgs(unsharePath string, uid, gid int, mapBack bool, path string, args []string) []string {
-	// Bring up loopback inside the isolated network namespace so local fakes (127.0.0.1) still work
-	// while all external network traffic fails with ENETUNREACH.
-	script := `ip link set lo up && exec "$@"`
-	if mapBack {
-		// unshare without --fork execs the target, so the test process keeps the
-		// PID (and process group) that the caller started.
-		script = `ip link set lo up && exec "$0" --user --map-user=` + strconv.Itoa(uid) + ` --map-group=` + strconv.Itoa(gid) + ` -- "$@"`
-	}
-	wrapped := make([]string, 0, len(args)+8)
-	argv0 := "sh"
-	if mapBack {
-		argv0 = unsharePath
-	}
-	wrapped = append(wrapped, "--user", "--map-root-user", "--net", "--",
-		"sh", "-c", script, argv0, path)
-	return append(wrapped, args...)
-}
-
 func wrapNetworkNone(path string, args []string) (string, []string) {
 	linuxNetworkNoneMapBack.Lock()
 	mapBack := linuxNetworkNoneMapBack.enabled
+	privateTmp := linuxNetworkNoneMapBack.privateTmp
 	unsharePath := linuxNetworkNoneMapBack.unshare
 	uid, gid := linuxNetworkNoneMapBack.uid, linuxNetworkNoneMapBack.gid
 	linuxNetworkNoneMapBack.Unlock()
-	return "unshare", linuxNetworkNoneArgs(unsharePath, uid, gid, mapBack, path, args)
+	return "unshare", linuxNetworkNoneArgs(unsharePath, uid, gid, mapBack, privateTmp, path, args)
 }
 
 // networkNoneExtraEnv forces Go's pure resolver inside the network namespace.

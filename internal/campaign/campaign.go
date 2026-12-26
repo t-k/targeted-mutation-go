@@ -95,6 +95,7 @@ type Config struct {
 
 type consumer struct {
 	pkg, dir, binary string
+	builtTogether    bool
 	seen             map[int]analysis.Summary
 	tests            []string
 }
@@ -2968,6 +2969,7 @@ func (s *session) prepare(ctx context.Context, base commandResult, instrTimeout 
 			return fmt.Errorf("%s", msg)
 		}
 	}
+	s.buildTogether(ctx)
 	observe := func(bin *consumer) prepareOutcome {
 		if err := s.buildInstrumented(ctx, bin); err != nil {
 			var be *testBuildError
@@ -4044,9 +4046,16 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	if flags, ok := overlayGoFlags(s.env.GOFLAGS, overlay); ok && s.propagateOverlay {
 		overrides = append(overrides, "GOFLAGS="+flags)
 	}
+	// A WORK path in a private /tmp may name an unrelated directory on
+	// the host. Keep watched builds in a shared, campaign-owned directory.
+	cleanup := s
+	if watch != nil && runtime.GOOS == "linux" && s.cfg.Network == "none" && s.env.GOTMPDIR == "" {
+		overrides = append(overrides, "GOTMPDIR="+s.scratch)
+		cleanup = &session{env: goEnvironment{GOTMPDIR: s.scratch}}
+	}
 	run := runCommandWatched(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Network == "none", watch, s.cfg.Dir, testEnv(overrides...), "go", args...)
 	if watch != nil {
-		s.removeGoWorkDir(run.workDir)
+		cleanup.removeGoWorkDir(run.workDir)
 	}
 	if failfast { // only mutant runs stop at the first failure
 		s.attributeInitPanic(&run)

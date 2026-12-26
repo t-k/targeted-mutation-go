@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -119,10 +121,10 @@ func (s *session) builtEarly(bin *consumer) bool {
 	return s.early != nil && s.early.ready() && s.early.binary == bin.binary
 }
 
-// buildInstrumented builds bin with probes, unless the early build did. An early
+// buildInstrumented builds bin with probes, unless already built. An early
 // build that failed or was stopped is repeated here, where its failure is reported.
 func (s *session) buildInstrumented(ctx context.Context, bin *consumer) error {
-	if s.builtEarly(bin) {
+	if bin.builtTogether || s.builtEarly(bin) {
 		return nil
 	}
 	jobs := 1
@@ -131,4 +133,70 @@ func (s *session) buildInstrumented(ctx context.Context, bin *consumer) error {
 		jobs = max(1, min(s.cfg.Jobs, runtime.GOMAXPROCS(0))/min(s.cfg.Jobs, consumers))
 	}
 	return s.buildTest(ctx, s.overlay, bin, jobs, true)
+}
+
+// goTestBinaryName follows cmd/go's module-aware DefaultExecName.
+// An empty result leaves ambiguous paths to the individual builds.
+func goTestBinaryName(pkgPath string) string {
+	dir, name := path.Split(pkgPath)
+	if v, ok := strings.CutPrefix(name, "v"); ok && v != "" && v != "1" && v[0] != '0' && strings.Trim(v, "0123456789") == "" {
+		_, name = path.Split(strings.TrimSuffix(dir, "/"))
+	}
+	if name == "" || name == "." || name == ".." {
+		return ""
+	}
+	return name + ".test" + exeSuffix()
+}
+
+// buildTogether shares compilation of instrumented dependencies. Like buildTest,
+// it resolves every import path from cfg.Dir. Consumer directories are only
+// working directories for running the resulting tests.
+func (s *session) buildTogether(ctx context.Context) {
+	if len(s.consumers) < 2 || len(s.virtualDirs) != 0 || s.early != nil {
+		return
+	}
+	names := make(map[string]bool, len(s.consumers))
+	for _, bin := range s.consumers {
+		name := strings.ToLower(goTestBinaryName(bin.pkg))
+		if name == "" || names[name] {
+			return
+		}
+		names[name] = true
+	}
+	dir, err := os.MkdirTemp(s.scratch, "batch-")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(dir)
+	jobs := max(1, min(s.cfg.Jobs, runtime.GOMAXPROCS(0)))
+	args := []string{"test", "-c", "-vet=off", "-o", dir + string(filepath.Separator), "-overlay=" + s.overlay, fmt.Sprintf("-p=%d", jobs)}
+	args = append(args, s.buildFlags()...)
+	for _, bin := range s.consumers {
+		args = append(args, bin.pkg)
+	}
+	build := runCommandGrace(ctx, s.cfg.BuildTimeout, s.killGrace(), s.cfg.Dir, s.workerEnv(), "go", args...)
+	if build.kind != "passed" {
+		return
+	}
+
+	// Publish only a complete set. On failure the individual builds supply
+	// the usual per-package diagnostics.
+	paths := make([]string, len(s.consumers))
+	for i, bin := range s.consumers {
+		paths[i] = filepath.Join(dir, goTestBinaryName(bin.pkg))
+		if info, err := os.Stat(paths[i]); err != nil || !info.Mode().IsRegular() {
+			return
+		}
+	}
+	for i, bin := range s.consumers {
+		if err := os.Rename(paths[i], bin.binary); err != nil {
+			for _, placed := range s.consumers[:i] {
+				_ = os.Remove(placed.binary)
+			}
+			return
+		}
+	}
+	for i := range s.consumers {
+		s.consumers[i].builtTogether = true
+	}
 }
