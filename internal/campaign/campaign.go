@@ -621,8 +621,15 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 		if len(previous) != 0 {
 			report.WeakenedCheck = s.weakenedCheckPreview(previous, testPackages)
 		}
+		if unsupported := s.unsupportedGoVersion(); unsupported != nil {
+			report.UnsupportedGo = unsupported
+			report.Unevaluated += unsupported.Sites
+		}
 		s.warnProbeSkippedGoVersion()
 		if cfg.RequireReached && len(report.Findings) == 0 && report.Suppressed == 0 {
+			if report.UnsupportedGo != nil {
+				return report, fmt.Errorf("0 mutation candidates selected: %s", report.UnsupportedGo.Message)
+			}
 			return report, fmt.Errorf("0 mutation candidates selected in the target scope")
 		}
 		return report, ctx.Err()
@@ -955,7 +962,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 			return report, err
 		}
 	}
-	if cfg.SourceOnly || len(s.sites) == 0 && slices.ContainsFunc(s.sources, func(job sourceJob) bool {
+	if (cfg.SourceOnly || len(s.sites) == 0) && slices.ContainsFunc(s.sources, func(job sourceJob) bool {
 		return (job.edit == nil || job.edit.StaticNonViable() == "") && !s.compileOnlySource(job)
 	}) {
 		s.checkFailfastControl(ctx, "", base)

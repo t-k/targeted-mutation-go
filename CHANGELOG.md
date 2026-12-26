@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.14.0] - 2026-12-26
+
+### Added
+
+- Batch Schemata for `--full`: eligible source mutations in a package are compiled into a single test binary with a clean-control check and selected at runtime instead of compiling each edit separately. `--audit` samples and verifies batched edits against single-file source edits, and `--checkpoint` records batched provenance.
+- Observed-equivalent probe replay deduplication: mutants that produce the same observed runtime outcomes at the same site share replay results when sound, reducing redundant test executions.
+- Static isolation analysis (`analyzePackageIsolation`): skips serial collision rechecks for ordinary kills in pure test packages while preserving soundness.
+- Multi-package shared `go test -c -o <dir>/` compilation in `prepare` when building two or more test packages together (works with `--jobs 1` as well; single-package early build beside the baseline remains unchanged).
+- Linux `--network none` now isolates `/tmp` in a private mount namespace (with automatic safe fallback when mount namespaces are unavailable).
+- Linux cgroup v1/v2 hierarchical `GOMEMLIMIT` budgeting for parallel workers to reduce container OOM kills under `--jobs` above 1, and concise `SIGKILL` / possible-OOM diagnostics in `detail`.
+
+### Changed
+
+- **Performance:** Function-entry probe dispatch (`PROBEInRange`), arithmetic `WantMask`, 1-word replay trace, whole-body `go/types` pre-filtering of non-viable edits before compilation, skipping redundant `go vet` on instrumented builds, `RWMutex` process registry, count-based parallel recheck, and Batch Schemata reduce wall-clock runtime on `./internal/analysis` (macOS arm64) by 1.35x (default) / 2.81x (`--full`) at `--jobs 4`, and 2.26x (default) / 4.71x (`--full`) comparing the new default `--jobs 8` against v0.13.0 `--jobs 4`, with identical verdicts.
+- Default `--jobs` increased from `min(4, GOMAXPROCS)` to `min(8, max(4, GOMAXPROCS/2))` (capped at `GOMAXPROCS`).
+- `--list` now populates `unsupported_go_version` and `unevaluated` (reflected in JSON, JSONL `summary`, Markdown, and SARIF as a `warning` notification) when probe sites are skipped for modules targeting Go versions below 1.18, while keeping exit code `0` and `incomplete` `0`. `--list --require-reached` now includes the unsupported-Go reason in its error message.
+- `--audit N` now emits a notice on `stderr` when `0` auditable candidates are matched, including on early exits.
+
+### Fixed
+
+- Per-package `-failfast` compatibility check: packages whose tests use custom runners such as `testing.RunTests` (e.g. `stretchr/testify`) and fail or drop tests under `-failfast` now automatically disable `-failfast` instead of reporting false kills.
+- Fixed parsing of `test2json` test names containing spaces or parentheses.
+- Tightened `panic: ` detection for panics whose message begins with a newline (e.g. `panic("\nboom")`) and preserved init-frame attribution.
+- Propagated `signalKilled` on `error` paths so parallel OOM/signal kills are properly rechecked serially instead of leaving unconfirmed verdicts.
+- Improved `go/types` init-dependency analysis for Batch Schemata to avoid over-excluding eligible functions while falling back safely on redeclarations.
+
 ## [0.13.0] - 2026-12-24
 
 ### Added

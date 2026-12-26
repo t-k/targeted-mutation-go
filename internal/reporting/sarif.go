@@ -161,8 +161,12 @@ func WriteSARIF(w io.Writer, report campaign.Report, id func(campaign.Finding) s
 		invocation["toolExecutionNotifications"] = notifications
 	}
 	if report.UnsupportedGo != nil {
+		level := "error"
+		if report.Incomplete == 0 {
+			level = "warning"
+		}
 		invocation["toolExecutionNotifications"] = []map[string]any{{
-			"level":   "error",
+			"level":   level,
 			"message": sarifMessage{Text: report.UnsupportedGo.Message},
 		}}
 	}

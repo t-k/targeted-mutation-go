@@ -75,8 +75,14 @@ func TestBatch1OldGoModuleOtherModes(t *testing.T) {
 			t.Errorf("%s: exit %d, %+v", mode, code, report)
 		}
 	}
-	if report, code := analyzeJSON(t, dir, "--list"); code != 0 || report.Incomplete != 0 {
+	if report, code := analyzeJSON(t, dir, "--list"); code != 0 || report.Incomplete != 0 || report.UnsupportedGo == nil || report.UnsupportedGo.Sites != 1 || report.Unevaluated != 1 {
 		t.Errorf("--list: exit %d, %+v", code, report)
+	}
+	if code, out, errOut := runCLI("analyze", "--dir", dir, "--no-config", "--list", "--format", "sarif"); code != 0 || !strings.Contains(strings.ReplaceAll(out, " ", ""), `"executionSuccessful":true`) || !strings.Contains(strings.ReplaceAll(out, " ", ""), `"level":"warning"`) || strings.Contains(strings.ReplaceAll(out, " ", ""), `"level":"error"`) {
+		t.Errorf("--list sarif: exit %d\n%s%s", code, out, errOut)
+	}
+	if code, _, errOut := runCLI("analyze", "--dir", dir, "--no-config", "--list", "--require-reached"); code != 1 || !strings.Contains(errOut, "go 1.15") {
+		t.Errorf("--list --require-reached: exit %d\n%s", code, errOut)
 	}
 	output := filepath.Join(t.TempDir(), "baseline.json")
 	if code, _, _ := runCLI("baseline", "--dir", dir, "--no-config", "--out", output); code != 3 {

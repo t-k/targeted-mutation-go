@@ -647,7 +647,7 @@ func TestHangs(t *testing.T) {
 				cfg := Config{Dir: dir, Patterns: []string{"."}, Jobs: 4, Rules: []string{"guard-outcome"}, KilledFindings: true}
 				switch kind {
 				case "source":
-					cfg.SourceOnly, baselines = true, 1
+					cfg.SourceOnly = true
 				case "comparison":
 					source, tests, cfg.Rules = hookComparison, strings.ReplaceAll(tests, "Weigh(-1)", "Weigh(0)"), []string{"boundary"}
 				}
