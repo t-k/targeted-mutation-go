@@ -143,7 +143,7 @@ func TestCandidateDiagnosticsRejectUnrelatedFailedBuild(t *testing.T) {
 
 func TestBodyTypecheckSourceOnlyBypass(t *testing.T) {
 	s := session{scratch: filepath.Join(t.TempDir(), "absent")}
-	job := sourceJob{edit: &target.Edit{Kind: "integer-step", MissingReturn: true}}
+	job := sourceJob{edit: &target.Edit{Kind: "integer-step", BodyTypeError: true}}
 	result := s.runSource(t.Context(), job, commandResult{})
 	if result.err != nil || result.finding.Status != "non-viable" || result.finding.Evidence != "static" || result.finding.Detail != "function body type error" {
 		t.Fatal(result)
