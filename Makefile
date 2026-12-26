@@ -63,8 +63,11 @@ check-tla:
 		fi; \
 		echo "$$1 (neg -> $$3): ok"; \
 	}; \
+	check_neg SourceReplayFalseReject SourceReplay RejectedDoesNotRun; \
+	check_neg SourceReplaySkipViability SourceReplay NoFalseVerdict; \
 	check_neg CheckpointNoFirstSync Checkpoint CommittedBatchComplete; \
 	check_neg CheckpointEarlyAck Checkpoint AcknowledgedPublishSurvives; \
+	check_neg ProcessSignalsStartRace ProcessSignals ForcedExitNoSurvivor; \
 	check_neg SnapshotSinceOnly Snapshot Parity; \
 	check_neg ParallelRecheckNoConfirm ParallelRecheck SerialVerdicts; \
 	check_neg ParallelRecheckDirectSave ParallelRecheck SettledRecordsAreTrue; \

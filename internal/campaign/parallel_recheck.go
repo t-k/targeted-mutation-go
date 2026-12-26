@@ -147,7 +147,7 @@ func inconclusiveInParallel(status string) bool {
 // recheckParallelResults reruns, one at a time, the verdicts of a parallel
 // phase that a collision between workers can explain: every unstable or
 // build-error verdict, every kill made only by tests known to collide, and,
-// within a time budget, the failing tests of the other kills. Kills are sampled
+// within count and time limits, the failing tests of the other kills. Kills are sampled
 // so that each failing test is confirmed once before any of them is confirmed
 // again; the tests of kills the budget does not reach are checked together by
 // findCollidingTests. The kills of colliding tests have a larger budget of their
@@ -171,8 +171,11 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 	budget := max(minConfirmBudget, phase/confirmBudgetShare)
 	start := time.Now()
 	rerunLimit, rerunSpent := s.rerunBudget(phase), time.Duration(0)
+	minConfirmCount := max(s.cfg.Jobs, 8)
+	confirmed := 0
+	limitRepeats := !strings.Contains(s.cfg.TestRun, "/")
 	var skipped []*sourceResult
-	for position, kill := range killConfirmationOrder(results, kills) {
+	for _, kill := range killConfirmationOrder(results, kills) {
 		i := kill.index
 		explained := s.collisions.explains(results[i].accused())
 		if explained && rerunSpent >= rerunLimit {
@@ -180,7 +183,9 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 		}
 		// The first few tests are confirmed even if one confirmation takes
 		// longer than the budget, as with slow builds of source mutations.
-		if !explained && time.Since(start) >= budget && (kill.round != 0 || position >= s.cfg.Jobs) {
+		// Round zero samples distinct failure sets before any repeats.
+		countReached := limitRepeats && kill.round != 0 && confirmed >= minConfirmCount
+		if !explained && confirmed >= s.cfg.Jobs && (countReached || time.Since(start) >= budget) {
 			skipped = append(skipped, &results[i])
 			continue // a later kill may still be explained by a known collision
 		}
@@ -190,6 +195,8 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 		}
 		if explained {
 			rerunSpent += time.Since(began)
+		} else {
+			confirmed++
 		}
 		progress.record(results[i].finding.Status)
 	}

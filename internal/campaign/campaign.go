@@ -317,6 +317,12 @@ func buildCapabilities(cfg Config) *Capabilities {
 	}
 }
 
+// DefaultJobs shares the worker limit between the CLI and direct callers.
+func DefaultJobs() int {
+	n := runtime.GOMAXPROCS(0)
+	return min(n, 8, max(4, n/2))
+}
+
 func Run(ctx context.Context, cfg Config) (Report, error) {
 	clock := newPhaseClock()
 	report, err := run(ctx, cfg, clock)
@@ -339,7 +345,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 		return reportFromCheckpoint(ctx, cfg)
 	}
 	if cfg.Jobs <= 0 {
-		cfg.Jobs = min(4, runtime.GOMAXPROCS(0))
+		cfg.Jobs = DefaultJobs()
 	}
 	explicitTimeout := cfg.TimeoutExplicit || cfg.Timeout > 0
 	if cfg.Timeout <= 0 {
@@ -4207,7 +4213,7 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 				_ = os.Remove(trace)
 				trace = ""
 			}
-			tpath, err := newTrace(s.scratch, len(s.sites))
+			tpath, err := newReplayTrace(s.scratch)
 			if err != nil {
 				traceErr = err
 				return commandResult{kind: "error", detail: err.Error()}
@@ -4222,7 +4228,7 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 			}
 			return run, 0, traceErr
 		}
-		flags, err := readFlags(trace, job.site.ID)
+		flags, err := readReplayFlags(trace)
 		_ = os.Remove(trace)
 		return run, flags, err
 	}

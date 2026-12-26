@@ -31,35 +31,35 @@ func PROBENumberDiffers[T PROBENumberType](first, second uint64, left, right T) 
 }
 
 // PROBENumberOp returns the operation to run at site.
-func PROBENumberOp[T PROBENumberType](site int, origOp uint64, left, right T) uint64 {
+func PROBENumberOp[T PROBENumberType](site int, origOp, wantMask uint64, left, right T) uint64 {
 	state := PROBEGetState()
-	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) || state.site >= 0 && state.site != site {
+	if !PROBEValid(state, site) || state.site >= 0 && state.site != site {
 		return origOp
 	}
-	slot := state.slots[site*5 : site*5+5]
 	if state.site >= 0 {
 		flags := uint64(8)
 		if PROBENumberDiffers(origOp, state.mask, left, right) {
 			flags |= 16
 		}
-		PROBERecord(&slot[0], flags)
+		PROBERecord(PROBEFlags(state, site), flags)
 		return state.mask
 	}
+	slot := state.slots[site*5 : site*5+5]
 	PROBERecord(&slot[0], 1)
 	seen := PROBEatomic.LoadUint64(&slot[1])
 	for _, op := range [...]uint64{1, 2, 3, 4, 10} {
-		if op != origOp && seen&(1<<op) == 0 && PROBENumberDiffers(origOp, op, left, right) {
+		if op != origOp && (wantMask == 0 || wantMask&(1<<op) != 0) && seen&(1<<op) == 0 && PROBENumberDiffers(origOp, op, left, right) {
 			PROBERecord(&slot[1], 1<<op)
 		}
 	}
 	return origOp
 }
 
-func PROBENumber[T PROBENumberType](site int, origOp uint64, left, right T) T {
-	return PROBEApplyNumber(PROBENumberOp(site, origOp, left, right), left, right)
+func PROBENumber[T PROBENumberType](site int, origOp, wantMask uint64, left, right T) T {
+	return PROBEApplyNumber(PROBENumberOp(site, origOp, wantMask, left, right), left, right)
 }
 
-func PROBEAssignNumber[T PROBENumberType](site int, origOp uint64, dst *T, right T) {
+func PROBEAssignNumber[T PROBENumberType](site int, origOp, wantMask uint64, dst *T, right T) {
 	left := *dst
-	*dst = PROBEApplyNumber(PROBENumberOp(site, origOp, left, right), left, right)
+	*dst = PROBEApplyNumber(PROBENumberOp(site, origOp, wantMask, left, right), left, right)
 }

@@ -3,6 +3,7 @@ package campaign
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -114,5 +115,55 @@ func TestWorkerEnvBudgetsGOMAXPROCS(t *testing.T) {
 	binEnv := binaryEnv(goEnvironment{GOROOT: "/go"}, "/tmp/t", "0:1:0:false")
 	if !slices.Contains(binEnv, "TMT_GO_TRACE=/tmp/t") || !slices.Contains(binEnv, "TMT_GO_MUTATION=0:1:0:false") {
 		t.Fatalf("unexpected binaryEnv: %v", binEnv)
+	}
+}
+
+func TestProcessRegistryConcurrentStartsAndSweep(t *testing.T) {
+	var r processRegistry
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	done := make(chan error, 2)
+	killed := make(chan struct{}, 2)
+	for range 2 {
+		go func() {
+			done <- r.start(new(killGraceOutcome), func() (func(), error) {
+				entered <- struct{}{}
+				<-release
+				return func() { killed <- struct{}{} }, nil
+			})
+		}()
+	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("starts did not overlap")
+		}
+	}
+	swept := make(chan struct{})
+	go func() { r.killAll(); close(swept) }()
+	close(release)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-swept
+	if len(killed) != 2 {
+		t.Fatalf("killed %d groups, want 2", len(killed))
+	}
+	if err := r.start(new(killGraceOutcome), nil); err != errForcedShutdown {
+		t.Fatalf("start after sweep: %v", err)
+	}
+}
+
+func TestDefaultJobs(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
+	for n, want := range map[int]int{1: 1, 4: 4, 8: 4, 11: 5, 16: 8, 32: 8} {
+		runtime.GOMAXPROCS(n)
+		if got := DefaultJobs(); got != want {
+			t.Errorf("GOMAXPROCS=%d: got %d, want %d", n, got, want)
+		}
 	}
 }

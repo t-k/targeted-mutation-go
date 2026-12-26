@@ -26,7 +26,47 @@ func Rewrite(file *File, prefix string) []byte {
 		}
 		return 0
 	})
-	return []byte(rewriteSpan(file.Data, prefix, 0, len(file.Data), sites))
+	var out bytes.Buffer
+	previous := 0
+	for i := range file.Funcs {
+		fn := &file.Funcs[i]
+		n := 0
+		for n < len(sites) && sites[n].Start < fn.Start {
+			n++
+		}
+		first := n
+		for n < len(sites) && sites[n].End <= fn.End {
+			id := sites[n].ID
+			if n == first || id < fn.MinSite {
+				fn.MinSite = id
+			}
+			if n == first || id > fn.MaxSite {
+				fn.MaxSite = id
+			}
+			n++
+		}
+		if first == n || fn.Skip {
+			continue
+		}
+		out.WriteString(rewriteSpan(file.Data, prefix, previous, fn.Start, sites[:first]))
+		line := fmt.Sprintf("/*line :%d:%d*/", fn.Line, fn.Column)
+		fmt.Fprintf(&out, "if !%sInRange(%d, %d) {%s", prefix, fn.MinSite, fn.MaxSite, line)
+		out.Write(file.Data[fn.Start:fn.End])
+		if fn.Void {
+			out.WriteString("; return }; ")
+		} else {
+			out.WriteString("} else {")
+		}
+		out.WriteString(line)
+		out.WriteString(rewriteSpan(file.Data, prefix, fn.Start, fn.End, sites[first:n]))
+		if !fn.Void {
+			out.WriteString("}")
+		}
+		previous = fn.End
+		sites = sites[n:]
+	}
+	out.WriteString(rewriteSpan(file.Data, prefix, previous, len(file.Data), sites))
+	return out.Bytes()
 }
 
 func rewriteSpan(data []byte, prefix string, start, end int, sites []*Site) string {
@@ -68,7 +108,7 @@ func writeSite(result *bytes.Buffer, data []byte, prefix string, site *Site, des
 		leftDesc := filterSpan(descendants, site.LeftStart, site.LeftEnd)
 		left := rewriteSpan(data, prefix, site.LeftStart, site.LeftEnd, leftDesc)
 		if site.IncDec {
-			fmt.Fprintf(result, "%sAssign(%d, %d, &(%s), 1", prefix, site.ID, site.ArithOp, left)
+			fmt.Fprintf(result, "%sAssign(%d, %d, %d, &(%s), 1", prefix, site.ID, site.ArithOp, site.WantMask, left)
 			lines := bytes.Count(data[site.Start:site.End], []byte("\n")) - bytes.Count(data[site.LeftStart:site.LeftEnd], []byte("\n"))
 			if lines > 0 {
 				result.WriteByte(',')
@@ -83,7 +123,7 @@ func writeSite(result *bytes.Buffer, data []byte, prefix string, site *Site, des
 		if site.Number {
 			fn = "AssignNumber"
 		}
-		fmt.Fprintf(result, "%s%s(%d, %d, &(%s), %s", prefix, fn, site.ID, site.ArithOp, left, right)
+		fmt.Fprintf(result, "%s%s(%d, %d, %d, &(%s), %s", prefix, fn, site.ID, site.ArithOp, site.WantMask, left, right)
 		writeTrailingNewlines(result, data, site)
 		result.WriteString(")")
 		return
@@ -111,7 +151,7 @@ func writeSite(result *bytes.Buffer, data []byte, prefix string, site *Site, des
 				right = fmt.Sprintf("%sUint(%s)", prefix, right)
 			}
 		}
-		fmt.Fprintf(result, "%s%s(%d, %d, %s, %s", prefix, fn, site.ID, site.ArithOp, left, right)
+		fmt.Fprintf(result, "%s%s(%d, %d, %d, %s, %s", prefix, fn, site.ID, site.ArithOp, site.WantMask, left, right)
 		writeTrailingNewlines(result, data, site)
 		result.WriteString(")")
 		return

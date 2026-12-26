@@ -106,6 +106,9 @@ jobs:
               cat "$RUNNER_TEMP/tlc-$1.log"; echo "TLC negative $1 did not violate $3"; exit 1
             fi
           }
+          check_neg SourceReplayFalseReject SourceReplay RejectedDoesNotRun
+          check_neg SourceReplaySkipViability SourceReplay NoFalseVerdict
+          check_neg ProcessSignalsStartRace ProcessSignals ForcedExitNoSurvivor
           check_neg CheckpointNoFirstSync Checkpoint CommittedBatchComplete
           check_neg CheckpointEarlyAck Checkpoint AcknowledgedPublishSurvives
           check_neg SnapshotSinceOnly Snapshot Parity

@@ -10,7 +10,7 @@
 
 func PROBELogicOp(site int) (*PROBEState, uint64) {
 	state := PROBEGetState()
-	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) || state.site >= 0 && state.site != site {
+	if !PROBEValid(state, site) || state.site >= 0 && state.site != site {
 		return nil, 0
 	}
 	if state.site < 0 {
@@ -25,13 +25,13 @@ func PROBELogicStart(site int) bool {
 	case state == nil:
 		return (0 != 0)
 	case op == 0:
-		PROBERecord(&state.slots[site*5], 32)
+		PROBERecord(PROBEFlags(state, site), 32)
 		return (0 != 0)
 	case op == 2 || op >= 5:
-		PROBERecord(&state.slots[site*5], 24)
+		PROBERecord(PROBEFlags(state, site), 24)
 		return (0 == 0)
 	}
-	PROBERecord(&state.slots[site*5], 8)
+	PROBERecord(PROBEFlags(state, site), 8)
 	return (0 != 0)
 }
 
@@ -44,14 +44,14 @@ func PROBELogicLeft(site int, origOp uint64, left bool) bool {
 	switch op {
 	case 0:
 		if !goesOn {
-			PROBERecord(&state.slots[site*5], 1)
+			PROBERecord(PROBEFlags(state, site), 1)
 		}
 	case 1:
-		PROBERecord(&state.slots[site*5], 24)
+		PROBERecord(PROBEFlags(state, site), 24)
 		return !goesOn
 	case 3:
 		if goesOn {
-			PROBERecord(&state.slots[site*5], 24)
+			PROBERecord(PROBEFlags(state, site), 24)
 		}
 		return left
 	}
@@ -73,7 +73,7 @@ func PROBELogicRight(site int, origOp uint64, right bool) bool {
 			if right == (origOp == 2) {
 				bit = 2
 			}
-			PROBERecord(&state.slots[site*5], bit)
+			PROBERecord(PROBEFlags(state, site), bit)
 		case 1:
 			inverted = !inverted
 		case 2:
@@ -95,7 +95,7 @@ func PROBELogicInvert(site int, origOp uint64) bool {
 	case 2, 3, 6:
 		return (0 != 0)
 	case 4:
-		PROBERecord(&state.slots[site*5], 24)
+		PROBERecord(PROBEFlags(state, site), 24)
 		return !inverted
 	case 5:
 		return (0 == 0)

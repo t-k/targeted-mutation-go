@@ -3,7 +3,7 @@
 // from the original there. It reports whether that mutant is switched on.
 func PROBESwitch(site int, differs bool) bool {
 	state := PROBEGetState()
-	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) || state.site >= 0 && state.site != site {
+	if !PROBEValid(state, site) || state.site >= 0 && state.site != site {
 		return (0 != 0)
 	}
 	flags := uint64(1)
@@ -13,7 +13,7 @@ func PROBESwitch(site int, differs bool) bool {
 	if differs {
 		flags *= 3
 	}
-	PROBERecord(&state.slots[site*5], flags)
+	PROBERecord(PROBEFlags(state, site), flags)
 	return state.site >= 0
 }
 

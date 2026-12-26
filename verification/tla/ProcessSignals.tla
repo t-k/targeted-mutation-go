@@ -36,16 +36,14 @@ Init ==
     /\ exitObserved = FALSE      \* waitid reported termination
 
 \* A test, build or hook process starts (hooks may start after the first signal).
-StartAtomic ==
-    /\ AtomicStart /\ leader = "none" /\ ~forced /\ cli # "dead"
-    /\ leader' = "running" /\ registered' = TRUE /\ desc' \in {"none", "alive"}
-    /\ UNCHANGED <<enumKnown, cancel, graceUsed, cleaned, cli, sigs, exitObserved, forced>>
-StartUnlocked ==
-    /\ ~AtomicStart /\ leader = "none" /\ cli # "dead"
+\* Each admitted start holds a read lock until registration. One group
+\* represents any one of the concurrent readers the sweep must wait for.
+Start ==
+    /\ leader = "none" /\ ~forced /\ cli # "dead"
     /\ leader' = "running" /\ desc' \in {"none", "alive"}
     /\ UNCHANGED <<enumKnown, cancel, graceUsed, cleaned, cli, sigs, exitObserved, registered, forced>>
 RegisterLate ==
-    /\ ~AtomicStart /\ leader # "none" /\ ~registered /\ cli # "dead"
+    /\ leader # "none" /\ ~registered /\ cli # "dead"
     /\ registered' = TRUE
     /\ UNCHANGED <<leader, desc, enumKnown, cancel, graceUsed, cleaned, cli, sigs, exitObserved, forced>>
 
@@ -69,6 +67,7 @@ Signal1 ==
 \* CLI ends with the signal's default action.
 Signal2 ==
     /\ cli = "cancelling" /\ sigs = 1
+    /\ (~AtomicStart \/ leader = "none" \/ registered)
     /\ sigs' = 2 /\ cli' = "dead" /\ forced' = TRUE
     /\ leader' = IF registered /\ leader \in {"running", "stopped"} THEN "exited" ELSE leader
     /\ desc' = IF registered /\ desc = "alive" THEN "dead" ELSE desc
@@ -112,7 +111,7 @@ Reap ==
     /\ leader' = "reaped"
     /\ UNCHANGED <<desc, enumKnown, cancel, graceUsed, cleaned, cli, sigs, exitObserved, registered, forced>>
 
-Next == StartAtomic \/ StartUnlocked \/ RegisterLate \/ Stop \/ Continue \/ Exit \/ ObserveExit \/ Signal1 \/ Signal2 \/ CancelTerm \/ GraceWait \/ CancelKill \/ Cleanup \/ Reap
+Next == Start \/ RegisterLate \/ Stop \/ Continue \/ Exit \/ ObserveExit \/ Signal1 \/ Signal2 \/ CancelTerm \/ GraceWait \/ CancelKill \/ Cleanup \/ Reap
          \/ ((leader = "reaped" \/ cli = "dead") /\ UNCHANGED vars)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(ObserveExit) /\ WF_vars(Cleanup) /\ WF_vars(Reap) /\ WF_vars(CancelKill) /\ WF_vars(CancelTerm) /\ WF_vars(GraceWait) /\ WF_vars(RegisterLate)

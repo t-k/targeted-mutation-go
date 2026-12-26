@@ -80,6 +80,7 @@ type File struct {
 	Path           string
 	Data           []byte
 	Sites          []*Site
+	Funcs          []FuncSpan
 	Edits          []Edit
 	AutoSuppressed []AutoSuppressedEdit
 	Owners         []Declaration
@@ -301,6 +302,7 @@ type Declaration struct {
 }
 
 type Site struct {
+	WantMask                uint64
 	ID                      int
 	File                    string
 	Line, Column            int
@@ -523,10 +525,13 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 				}
 			}
 			if options.Full || options.SourceOnly {
-				discoverSourceEdits(file, syntax, astFile, pkg, scope, cgoWithoutTypes, portable, testDecls)
+				discoverSourceEdits(file, syntax, astFile, pkg, scope, cgoWithoutTypes, portable, !options.SourceOnly, testDecls)
 			} else if options.Targeted && !cgoWithoutTypes && !oldGoVersion {
 				discoverTargetedEdits(file, syntax, astFile, pkg, scope, portable, testDecls)
 				file.Sites = file.referencedSites()
+			}
+			if len(file.Sites) > 0 {
+				file.collectFuncs(syntax, astFile, pkg.TypesInfo)
 			}
 			if len(file.Sites)+len(file.Edits) > 0 {
 				p.Files = append(p.Files, file)
@@ -550,7 +555,7 @@ func Discover(ctx context.Context, dir string, patterns []string, tags string, s
 						Owners:  declarationOwners(syntax, fset.File(syntax.Pos()), data),
 						Ignored: ParseIgnoreComments(fset, syntax, data),
 					}
-					discoverSourceEdits(file, syntax, fset.File(syntax.Pos()), pkg, scope, true, false, testDecls)
+					discoverSourceEdits(file, syntax, fset.File(syntax.Pos()), pkg, scope, true, false, false, testDecls)
 					if len(file.Edits) > 0 {
 						p.Files = append(p.Files, file)
 					}
@@ -2762,4 +2767,61 @@ func inUnsafePointerConversion(stack []ast.Node, info *types.Info) bool {
 		}
 	}
 	return false
+}
+
+// FuncSpan describes the interior of a function body. Site IDs are assigned
+// by the campaign after filtering, so Rewrite resolves the bounds there.
+type FuncSpan struct {
+	Start, End, Line, Column int
+	MinSite, MaxSite         int
+	Void, Skip               bool
+}
+
+func (f *File) collectFuncs(tree *ast.File, positions *token.File, info *types.Info) {
+	for _, edit := range f.Edits {
+		if s := edit.Site; s != nil && (s.Arith || s.Assign || s.Shift) && edit.ArithOp != 0 {
+			s.WantMask |= 1 << edit.ArithOp
+		}
+	}
+	starts := make([]int, len(f.Sites))
+	for i, s := range f.Sites {
+		starts[i] = s.Start
+	}
+	slices.Sort(starts)
+	for _, decl := range tree.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		start, end := positions.Offset(fn.Body.Lbrace)+1, positions.Offset(fn.Body.Rbrace)
+		i, _ := slices.BinarySearch(starts, start)
+		if i == len(starts) || starts[i] >= end {
+			continue
+		}
+		pos := positions.Position(fn.Body.Lbrace)
+		span := FuncSpan{Start: start, End: end, Line: pos.Line, Column: pos.Column + 1, Void: fn.Type.Results.NumFields() == 0}
+		body := f.Data[start:end]
+		span.Skip = bytes.Contains(body, []byte("//line ")) || bytes.Contains(body, []byte("/*line "))
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch stmt := n.(type) {
+			case *ast.LabeledStmt, *ast.FuncLit:
+				span.Skip = true
+			case *ast.BranchStmt:
+				span.Skip = span.Skip || stmt.Tok == token.GOTO
+			}
+			return !span.Skip
+		})
+		// Moving a short declaration into a nested block can shadow a parameter
+		// or named result that was previously reassigned.
+		for _, stmt := range fn.Body.List {
+			if a, ok := stmt.(*ast.AssignStmt); ok && a.Tok == token.DEFINE {
+				for _, lhs := range a.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && info.Defs[id] == nil && info.Uses[id] != nil && info.Uses[id].Pos() < fn.Body.Lbrace {
+						span.Skip = true
+					}
+				}
+			}
+		}
+		f.Funcs = append(f.Funcs, span)
+	}
 }

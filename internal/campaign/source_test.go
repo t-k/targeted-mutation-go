@@ -3,6 +3,7 @@ package campaign
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -137,5 +138,18 @@ func TestCandidateDiagnosticsRejectUnrelatedFailedBuild(t *testing.T) {
 	run.kind = "build-error"
 	if reason, ok := nonViableReason(run); ok {
 		t.Fatalf("nonViableReason masked an unrelated build failure: %q", reason)
+	}
+}
+
+func TestBodyTypecheckSourceOnlyBypass(t *testing.T) {
+	s := session{scratch: filepath.Join(t.TempDir(), "absent")}
+	job := sourceJob{edit: &target.Edit{Kind: "integer-step", MissingReturn: true}}
+	result := s.runSource(t.Context(), job, commandResult{})
+	if result.err != nil || result.finding.Status != "non-viable" || result.finding.Evidence != "static" || result.finding.Detail != "function body type error" {
+		t.Fatal(result)
+	}
+	s.cfg.SourceOnly = true
+	if result := s.runSource(t.Context(), job, commandResult{}); !os.IsNotExist(result.err) {
+		t.Fatalf("source-only did not attempt overlay setup: %+v", result)
 	}
 }

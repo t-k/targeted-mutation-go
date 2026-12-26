@@ -1,0 +1,12 @@
+Context	Edit	Raw
+plain	negative	no
+plain	overflow	no
+plain	pointer	no
+plain	block	no
+plain	case	no
+plain	unused	no
+plain	valid	no
+plain	syntax	no
+method	negative	no
+plain	negative	yes
+plain	shadow	no

@@ -1,10 +1,14 @@
 ---------------------------- MODULE SourceReplay ----------------------------
 EXTENDS Naturals
 
-VARIABLES phase, builds, probes, cleanBaseline, compiled, evidence, outcome
-vars == <<phase, builds, probes, cleanBaseline, compiled, evidence, outcome>>
+SkipViability == FALSE
+FalseReject == FALSE
+
+VARIABLES sourceViable, phase, builds, probes, cleanBaseline, compiled, evidence, outcome
+vars == <<sourceViable, phase, builds, probes, cleanBaseline, compiled, evidence, outcome>>
 
 Init ==
+    /\ sourceViable \in BOOLEAN
     /\ phase = "baseline"
     /\ builds = 0
     /\ probes = 0
@@ -27,12 +31,14 @@ PlanSource ==
     /\ UNCHANGED <<cleanBaseline, compiled, probes, evidence, outcome>>
 
 Reject ==
+    /\ (~sourceViable \/ FalseReject)
     /\ phase = "plan"
     /\ phase' = "done"
     /\ outcome' = "non-viable"
     /\ UNCHANGED <<builds, probes, cleanBaseline, compiled, evidence>>
 
 Observe(agrees, verify) ==
+    /\ (sourceViable \/ SkipViability)
     /\ phase = "plan"
     /\ agrees /\ ~verify
     /\ phase' = "done"
@@ -48,6 +54,7 @@ PlanProbe(agrees, verify, reached) ==
     /\ UNCHANGED <<builds, cleanBaseline, compiled, evidence, outcome>>
 
 ProbeFinished(confirmed, passed) ==
+    /\ (confirmed => sourceViable)
     /\ phase = "probe"
     /\ phase' = IF confirmed THEN "done" ELSE "building"
     /\ builds' = IF confirmed THEN 0 ELSE 1
@@ -56,6 +63,8 @@ ProbeFinished(confirmed, passed) ==
     /\ UNCHANGED <<probes, cleanBaseline, compiled>>
 
 Build(passed, repairable) ==
+    /\ (passed => sourceViable)
+    /\ (sourceViable /\ ~passed => repairable /\ builds = 1)
     /\ phase = "building"
     /\ compiled' = passed
     /\ phase' = IF passed THEN "testing" ELSE
@@ -81,7 +90,7 @@ Interrupt ==
     /\ outcome' = "error"
     /\ UNCHANGED <<builds, probes, cleanBaseline, compiled, evidence>>
 
-Next ==
+Step ==
     \/ \E p \in BOOLEAN : Baseline(p)
     \/ PlanSource
     \/ Reject
@@ -94,11 +103,14 @@ Next ==
     \/ Interrupt
     \/ phase = "done" /\ UNCHANGED vars
 
+Next == Step /\ UNCHANGED sourceViable
+
 Spec == Init /\ [][Next]_vars
 
 BoundedAttempts == builds \in 0..2 /\ probes \in 0..1
 NoFalseVerdict == outcome \in {"survived", "killed"} =>
+    /\ sourceViable
     /\ cleanBaseline /\ phase = "done"
     /\ compiled \/ evidence = "probe-applied" \/ (outcome = "survived" /\ evidence = "observed-equivalent")
-RejectedDoesNotRun == outcome = "non-viable" => ~compiled /\ phase = "done"
+RejectedDoesNotRun == outcome = "non-viable" => ~sourceViable /\ ~compiled /\ phase = "done"
 =============================================================================

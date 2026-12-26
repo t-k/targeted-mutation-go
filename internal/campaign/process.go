@@ -1162,7 +1162,8 @@ var errForcedShutdown = errors.New("forced shutdown in progress: not starting ne
 // An entry is removed under outcome.mu before cmd.Wait reaps the leader, so
 // the process group / job a kill function targets cannot have been recycled.
 type processRegistry struct {
-	mu     sync.Mutex
+	rw     sync.RWMutex
+	mapMu  sync.Mutex
 	forced bool
 	kill   map[*killGraceOutcome]func()
 }
@@ -1170,8 +1171,8 @@ type processRegistry struct {
 // start runs startFn (which starts the process and returns its kill
 // function) atomically with respect to killAll.
 func (r *processRegistry) start(outcome *killGraceOutcome, startFn func() (func(), error)) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.rw.RLock()
+	defer r.rw.RUnlock()
 	if r.forced {
 		return errForcedShutdown
 	}
@@ -1180,6 +1181,8 @@ func (r *processRegistry) start(outcome *killGraceOutcome, startFn func() (func(
 		return err
 	}
 	if kill != nil {
+		r.mapMu.Lock()
+		defer r.mapMu.Unlock()
 		if r.kill == nil {
 			r.kill = make(map[*killGraceOutcome]func())
 		}
@@ -1189,14 +1192,16 @@ func (r *processRegistry) start(outcome *killGraceOutcome, startFn func() (func(
 }
 
 func (r *processRegistry) remove(outcome *killGraceOutcome) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mapMu.Lock()
+	defer r.mapMu.Unlock()
 	delete(r.kill, outcome)
 }
 
 func (r *processRegistry) killAll() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.rw.Lock()
+	defer r.rw.Unlock()
+	r.mapMu.Lock()
+	defer r.mapMu.Unlock()
 	r.forced = true
 	for _, kill := range r.kill {
 		kill()

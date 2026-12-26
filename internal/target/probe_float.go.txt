@@ -9,9 +9,9 @@ func PROBECompareFloat[T ~float32 | ~float64](site int, mask uint64, left, right
 		order = 2
 	}
 	state := PROBEGetState()
-	if state.slots != nil && site >= 0 && site*5+5 <= len(state.slots) {
+	if PROBEValid(state, site) {
 		if state.site < 0 {
-			PROBERecord(&state.slots[site*5], order)
+			PROBERecord(PROBEFlags(state, site), order)
 		} else if state.site == site {
 			return PROBEActivate(state, site, mask, order, order)
 		}

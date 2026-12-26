@@ -1,9 +1,13 @@
 
 type PROBEUint = uint
 
-func PROBEArith[T PROBEInteger](site int, origOp uint64, left, right T) T {
+func PROBEArith[T PROBEInteger](site int, origOp, wantMask uint64, left, right T) T {
+	return PROBECompute(site, origOp, wantMask, left, right, 0)
+}
+
+func PROBECompute[T PROBEInteger](site int, origOp, wantMask uint64, left, right T, assignBit uint64) T {
 	state := PROBEGetState()
-	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) {
+	if !PROBEValid(state, site) {
 		return PROBEApplyArith(origOp, left, right)
 	}
 	if state.site >= 0 {
@@ -13,11 +17,11 @@ func PROBEArith[T PROBEInteger](site int, origOp uint64, left, right T) T {
 		origPanics := (origOp == 4 || origOp == 5) && right == 0
 		mutPanics := (state.mask == 4 || state.mask == 5) && right == 0
 		if origPanics != mutPanics {
-			PROBERecord(&state.slots[site*5], 24)
+			PROBERecord(PROBEFlags(state, site), 24)
 			return PROBEApplyArith(state.mask, left, right)
 		}
 		if origPanics && mutPanics {
-			PROBERecord(&state.slots[site*5], 8)
+			PROBERecord(PROBEFlags(state, site), 8)
 			return PROBEApplyArith(state.mask, left, right)
 		}
 		orig := PROBEApplyArith(origOp, left, right)
@@ -26,73 +30,67 @@ func PROBEArith[T PROBEInteger](site int, origOp uint64, left, right T) T {
 		if mut != orig {
 			flags |= 16
 		}
-		PROBERecord(&state.slots[site*5], flags)
+		PROBERecord(PROBEFlags(state, site), flags)
 		return mut
 	}
 	slot := state.slots[site*5 : site*5+5]
 	PROBERecord(&slot[0], 1)
-	if origOp <= 5 {
-		const arithAll = (uint64(1) << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)
-		fullMask := arithAll &^ (uint64(1) << origOp)
-		if (origOp == 4 || origOp == 5) && right == 0 {
-			PROBERecord(&slot[1], (1<<1)|(1<<2)|(1<<3))
-			return PROBEApplyArith(origOp, left, right)
+	if wantMask == 0 {
+		wantMask = (1 << 6) - 2
+		if origOp > 5 {
+			wantMask = (1 << 10) - (1 << 6)
 		}
-		orig := PROBEApplyArith(origOp, left, right)
-		if PROBEatomic.LoadUint64(&slot[1])&fullMask != fullMask {
-			var diff uint64
-			if left+right != orig {
-				diff |= 1 << 1
-			}
-			if left-right != orig {
-				diff |= 1 << 2
-			}
-			if left*right != orig {
-				diff |= 1 << 3
-			}
-			if right == 0 {
-				diff |= (1 << 4) | (1 << 5)
-			} else {
-				if left/right != orig {
-					diff |= 1 << 4
-				}
-				if left%right != orig {
-					diff |= 1 << 5
-				}
-			}
-			if diff != 0 {
-				PROBERecord(&slot[1], diff)
-			}
-		}
+		wantMask |= assignBit
+	}
+	pending := wantMask &^ (1 << origOp) &^ PROBEatomic.LoadUint64(&slot[1])
+	if right == 0 && (origOp == 4 || origOp == 5) {
+		PROBERecord(&slot[1], pending&^((1<<4)|(1<<5)))
+		return PROBEApplyArith(origOp, left, right)
+	}
+	orig := PROBEApplyArith(origOp, left, right)
+	if pending == 0 {
 		return orig
 	}
-	const bitAll = (uint64(1) << 6) | (1 << 7) | (1 << 8) | (1 << 9)
-	fullMask := bitAll &^ (uint64(1) << origOp)
-	orig := PROBEApplyArith(origOp, left, right)
-	if PROBEatomic.LoadUint64(&slot[1])&fullMask != fullMask {
-		var diff uint64
-		if left&right != orig {
-			diff |= 1 << 6
-		}
-		if left|right != orig {
-			diff |= 1 << 7
-		}
-		if left^right != orig {
-			diff |= 1 << 8
-		}
-		if left&^right != orig {
-			diff |= 1 << 9
-		}
-		if diff != 0 {
-			PROBERecord(&slot[1], diff)
-		}
+	var diff uint64
+	if pending&(1<<1) != 0 && (left+right != orig) {
+		diff |= 1 << 1
+	}
+	if pending&(1<<2) != 0 && (left-right != orig) {
+		diff |= 1 << 2
+	}
+	if pending&(1<<3) != 0 && (left*right != orig) {
+		diff |= 1 << 3
+	}
+	if pending&(1<<4) != 0 && (right == 0 || left/right != orig) {
+		diff |= 1 << 4
+	}
+	if pending&(1<<5) != 0 && (right == 0 || left%right != orig) {
+		diff |= 1 << 5
+	}
+	if pending&(1<<6) != 0 && (left&right != orig) {
+		diff |= 1 << 6
+	}
+	if pending&(1<<7) != 0 && (left|right != orig) {
+		diff |= 1 << 7
+	}
+	if pending&(1<<8) != 0 && (left^right != orig) {
+		diff |= 1 << 8
+	}
+	if pending&(1<<9) != 0 && (left&^right != orig) {
+		diff |= 1 << 9
+	}
+	if pending&(1<<10) != 0 && (right != orig) {
+		diff |= 1 << 10
+	}
+	if diff != 0 {
+		PROBERecord(&slot[1], diff)
 	}
 	return orig
 }
 
-func PROBEShift[T, U PROBEInteger](site int, origOp uint64, left T, right U) T {
+func PROBEShift[T, U PROBEInteger](site int, origOp, wantMask uint64, left T, right U) T {
 	state := PROBEGetState()
-	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) {
+	if !PROBEValid(state, site) {
 		if origOp == 10 {
 			return left << right
 		}
@@ -106,7 +104,7 @@ func PROBEShift[T, U PROBEInteger](site int, origOp uint64, left T, right U) T {
 			return left >> right
 		}
 		if right < 0 {
-			PROBERecord(&state.slots[site*5], 8)
+			PROBERecord(PROBEFlags(state, site), 8)
 			if state.mask == 10 {
 				return left << right
 			}
@@ -127,24 +125,26 @@ func PROBEShift[T, U PROBEInteger](site int, origOp uint64, left T, right U) T {
 		if mut != orig {
 			flags |= 16
 		}
-		PROBERecord(&state.slots[site*5], flags)
+		PROBERecord(PROBEFlags(state, site), flags)
 		return mut
 	}
 	slot := state.slots[site*5 : site*5+5]
 	PROBERecord(&slot[0], 1)
-	if right < 0 {
+	otherOp := uint64(11)
+	if origOp == 11 {
+		otherOp = 10
+	}
+	if right < 0 || wantMask != 0 && wantMask&(1<<otherOp) == 0 {
 		if origOp == 10 {
 			return left << right
 		}
 		return left >> right
 	}
-	otherOp := uint64(11)
 	var orig, other T
 	if origOp == 10 {
 		orig = left << right
 		other = left >> right
 	} else {
-		otherOp = 10
 		orig = left >> right
 		other = left << right
 	}
@@ -154,107 +154,8 @@ func PROBEShift[T, U PROBEInteger](site int, origOp uint64, left T, right U) T {
 	return orig
 }
 
-func PROBEAssign[T PROBEInteger](site int, origOp uint64, dst *T, right T) {
-	left := *dst
-	state := PROBEGetState()
-	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) {
-		*dst = PROBEApplyArith(origOp, left, right)
-		return
-	}
-	if state.site >= 0 {
-		if state.site != site {
-			*dst = PROBEApplyArith(origOp, left, right)
-			return
-		}
-		origPanics := (origOp == 4 || origOp == 5) && right == 0
-		mutPanics := (state.mask == 4 || state.mask == 5) && right == 0
-		if origPanics != mutPanics {
-			PROBERecord(&state.slots[site*5], 24)
-			*dst = PROBEApplyArith(state.mask, left, right)
-			return
-		}
-		if origPanics && mutPanics {
-			PROBERecord(&state.slots[site*5], 8)
-			*dst = PROBEApplyArith(state.mask, left, right)
-			return
-		}
-		orig := PROBEApplyArith(origOp, left, right)
-		mut := PROBEApplyArith(state.mask, left, right)
-		flags := uint64(8)
-		if mut != orig {
-			flags |= 16
-		}
-		PROBERecord(&state.slots[site*5], flags)
-		*dst = mut
-		return
-	}
-	slot := state.slots[site*5 : site*5+5]
-	PROBERecord(&slot[0], 1)
-	if origOp <= 5 {
-		const arithAll = (uint64(1) << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 10)
-		fullMask := arithAll &^ (uint64(1) << origOp)
-		if (origOp == 4 || origOp == 5) && right == 0 {
-			PROBERecord(&slot[1], (1<<1)|(1<<2)|(1<<3)|(1<<10))
-			*dst = PROBEApplyArith(origOp, left, right)
-			return
-		}
-		orig := PROBEApplyArith(origOp, left, right)
-		if PROBEatomic.LoadUint64(&slot[1])&fullMask != fullMask {
-			var diff uint64
-			if left+right != orig {
-				diff |= 1 << 1
-			}
-			if left-right != orig {
-				diff |= 1 << 2
-			}
-			if left*right != orig {
-				diff |= 1 << 3
-			}
-			if right == 0 {
-				diff |= (1 << 4) | (1 << 5)
-			} else {
-				if left/right != orig {
-					diff |= 1 << 4
-				}
-				if left%right != orig {
-					diff |= 1 << 5
-				}
-			}
-			if right != orig {
-				diff |= 1 << 10
-			}
-			if diff != 0 {
-				PROBERecord(&slot[1], diff)
-			}
-		}
-		*dst = orig
-		return
-	}
-	const bitAll = (uint64(1) << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10)
-	fullMask := bitAll &^ (uint64(1) << origOp)
-	orig := PROBEApplyArith(origOp, left, right)
-	if PROBEatomic.LoadUint64(&slot[1])&fullMask != fullMask {
-		var diff uint64
-		if left&right != orig {
-			diff |= 1 << 6
-		}
-		if left|right != orig {
-			diff |= 1 << 7
-		}
-		if left^right != orig {
-			diff |= 1 << 8
-		}
-		if left&^right != orig {
-			diff |= 1 << 9
-		}
-		if right != orig {
-			diff |= 1 << 10
-		}
-		if diff != 0 {
-			PROBERecord(&slot[1], diff)
-		}
-	}
-	*dst = orig
+func PROBEAssign[T PROBEInteger](site int, origOp, wantMask uint64, dst *T, right T) {
+	*dst = PROBECompute(site, origOp, wantMask, *dst, right, 1<<10)
 }
 
 func PROBEApplyArith[T PROBEInteger](op uint64, left, right T) T {

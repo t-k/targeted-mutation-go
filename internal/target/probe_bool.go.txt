@@ -1,7 +1,7 @@
 
 func PROBEBool(site int, value bool) bool {
 	state := PROBEGetState()
-	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) {
+	if !PROBEValid(state, site) {
 		return value
 	}
 	if state.site >= 0 {
@@ -21,13 +21,13 @@ func PROBEBool(site int, value bool) bool {
 		if mut != value {
 			flags |= 16
 		}
-		PROBERecord(&state.slots[site*5], flags)
+		PROBERecord(PROBEFlags(state, site), flags)
 		return mut
 	}
 	bit := uint64(1)
 	if value {
 		bit = 2
 	}
-	PROBERecord(&state.slots[site*5], bit)
+	PROBERecord(PROBEFlags(state, site), bit)
 	return value
 }

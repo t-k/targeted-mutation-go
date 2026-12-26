@@ -219,8 +219,8 @@ func (job sourceJob) materialize() target.Replacement {
 
 func (s *session) runSource(ctx context.Context, job sourceJob, baseline commandResult) jobResult {
 	result := jobResult{finding: job.finding}
-	if !s.cfg.SourceOnly && job.edit != nil && job.edit.MissingReturn {
-		result.finding.Status, result.finding.Evidence, result.finding.Detail = "non-viable", "static", "missing return"
+	if !s.cfg.SourceOnly && job.edit != nil && job.edit.StaticNonViable() != "" {
+		result.finding.Status, result.finding.Evidence, result.finding.Detail = "non-viable", "static", job.edit.StaticNonViable()
 		return result
 	}
 	dir, err := os.MkdirTemp(s.scratch, "source-")

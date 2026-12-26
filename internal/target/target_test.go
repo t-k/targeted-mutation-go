@@ -243,7 +243,12 @@ func isConstant(p *int) int { return len([1]bool{*p > 0}) }
 		!strings.Contains(instrumented, "return f() > 0") {
 		t.Fatalf("unexpected rewrite:\n%s", instrumented)
 	}
-	if strings.Count(source, "\n") != strings.Count(instrumented, "\n") {
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, file.Path, instrumented, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fset.Position(parsed.End()).Line != strings.Count(source, "\n") {
 		t.Fatal("rewrite changed source line offsets")
 	}
 	runtime := Runtime(pkgs[0])

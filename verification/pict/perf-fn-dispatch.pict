@@ -1,0 +1,7 @@
+# 対象ファイル internal/target/{discover.go,rewrite.go,probe*.txt}, internal/campaign/overlay.go
+# PICT 必須の組み合わせ: perf-fn-dispatch.seed.tsv
+# 既存のフルサイズ記録に加え、入口判定、対象外の無変更、単一ワードのflagsを検査する。
+# TLA+ not_applicable: 既存の初期化・公開プロトコルは不変。並行読み出しはraceで検査する。
+Mode: disabled, baseline, full, compact
+Target: inside, outside
+Operand: zero, positive

@@ -478,3 +478,55 @@ func TestDropSettledParallelKills(t *testing.T) {
 		t.Fatalf("kept %v, want %v", kept, want)
 	}
 }
+
+func TestParallelRecheckCount(t *testing.T) {
+	for _, tc := range []struct{ jobs, groups, want int }{{2, 1, 8}, {2, 12, 12}, {2, 20, 20}, {10, 1, 10}, {10, 24, 24}} {
+		s := &session{cfg: Config{Jobs: tc.jobs}, collisions: &collisionLog{}}
+		results := make([]sourceResult, 48)
+		for i := range results {
+			results[i].finding = Finding{Status: "killed", Tests: []string{fmt.Sprintf("Test%d", i/2%tc.groups)}}
+			results[i].provisional = true
+		}
+		count := 0
+		err := s.recheckParallelResults(t.Context(), time.Hour, results, func(i int) recheckJob {
+			return recheckJob{confirm: func(*session) sourceResult {
+				count++
+				return results[i]
+			}}
+		})
+		if err != nil || count != tc.want {
+			t.Errorf("%+v: confirmed %d, err %v", tc, count, err)
+		}
+		for i, r := range results {
+			if r.serial == r.provisional || (i%2 == 0 && i/2 < min(tc.groups, tc.want) && !r.serial) {
+				t.Fatalf("%+v: unexpected settlement at %d", tc, i)
+			}
+		}
+	}
+}
+
+func TestParallelRecheckExplainedPrefix(t *testing.T) {
+	for _, filter := range []string{"", "TestOther/sub"} {
+		s := &session{cfg: Config{Jobs: 2, TestRun: filter}, collisions: &collisionLog{}}
+		results := make([]sourceResult, 30)
+		for i := range results {
+			name := "TestOther"
+			if i < 20 {
+				name = fmt.Sprintf("TestKnown%d", i)
+				s.collisions.suspect([]string{name})
+			}
+			results[i].finding = Finding{Status: "killed", Tests: []string{name}}
+		}
+		err := s.recheckParallelResults(t.Context(), time.Hour, results, func(i int) recheckJob {
+			return recheckJob{rerun: func(*session) sourceResult { return results[i] }}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, r := range results {
+			if r.serial != (i < 28 || filter != "") {
+				t.Errorf("filter %q index %d serial %v", filter, i, r.serial)
+			}
+		}
+	}
+}

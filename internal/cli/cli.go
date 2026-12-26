@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -85,7 +84,7 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	options.StringVar(&cfg.SkipTest, "skip-test", "", "skip tests matching a Go -skip expression (can be combined with --test)")
 	options.StringVar(&cfg.Comparison, "comparison", "all", "comparison rules (all, boundary, or negation); boundary and negation leave out the other rules of the default profile")
 	options.StringVar(&cfg.Tags, "tags", "", "comma-separated Go build tags")
-	options.IntVar(&cfg.Jobs, "jobs", min(4, runtime.GOMAXPROCS(0)), "maximum concurrent build or mutation workers")
+	options.IntVar(&cfg.Jobs, "jobs", campaign.DefaultJobs(), "maximum concurrent build or mutation workers")
 	options.DurationVar(&cfg.Timeout, "timeout", 0, "timeout per test package process (default: adaptive 5s + 5x test runtime)")
 	options.StringVar(&cfg.TimeoutRecheck, "timeout-recheck", "serial", "confirm parallel timeouts one at a time (serial), several side by side where possible (joint), or not at all (none)")
 	options.DurationVar(&cfg.BuildTimeout, "build-timeout", 5*time.Minute, "timeout per Go build or Go test command")

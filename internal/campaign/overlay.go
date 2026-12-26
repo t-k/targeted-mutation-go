@@ -41,11 +41,23 @@ func makeOverlay(dir string, files []target.Replacement) (string, error) {
 }
 
 func newTrace(dir string, sites int) (string, error) {
+	return createTrace(dir, int64(sites)*bytesPerSite)
+}
+
+func newReplayTrace(dir string) (string, error) {
+	return createTrace(dir, 8)
+}
+
+func readReplayFlags(path string) (uint64, error) {
+	return readFlags(path, 0)
+}
+
+func createTrace(dir string, size int64) (string, error) {
 	file, err := os.CreateTemp(dir, "trace-")
 	if err != nil {
 		return "", err
 	}
-	truncateErr := file.Truncate(int64(sites) * bytesPerSite)
+	truncateErr := file.Truncate(size)
 	closeErr := file.Close()
 	if truncateErr != nil {
 		return "", truncateErr

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 )
 
@@ -43,7 +44,7 @@ func (s *session) startEarlyBuild(ctx context.Context) *earlyBuild {
 	go func() {
 		defer close(e.done)
 		if e.overlay, e.err = makeOverlay(builder.scratch, builder.replacements); e.err == nil {
-			e.err = builder.buildTest(ctx, e.overlay, &bin, 1, false)
+			e.err = builder.buildTest(ctx, e.overlay, &bin, 1, true)
 		}
 	}()
 	return e
@@ -124,5 +125,10 @@ func (s *session) buildInstrumented(ctx context.Context, bin *consumer) error {
 	if s.builtEarly(bin) {
 		return nil
 	}
-	return s.buildTest(ctx, s.overlay, bin, 1, s.virtualDirs[bin.pkg] != "")
+	jobs := 1
+	if s.cfg.Jobs > 1 {
+		consumers := max(1, len(s.consumers))
+		jobs = max(1, min(s.cfg.Jobs, runtime.GOMAXPROCS(0))/min(s.cfg.Jobs, consumers))
+	}
+	return s.buildTest(ctx, s.overlay, bin, jobs, true)
 }

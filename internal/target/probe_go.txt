@@ -40,6 +40,25 @@ func PROBEGetState() *PROBEState {
 	return &PROBEStateValue
 }
 
+func PROBEInRange(minSite, maxSite int) bool {
+	if PROBEatomic.LoadUint32(&PROBEStateOnce) != 2 {
+		PROBEGetState()
+	}
+	state := &PROBEStateValue
+	return state.slots != nil && (state.site < 0 || minSite <= state.site && state.site <= maxSite)
+}
+
+func PROBEValid(state *PROBEState, site int) bool {
+	return site >= 0 && (site < len(state.slots)/5 || len(state.slots) == 1 && state.site == site)
+}
+
+func PROBEFlags(state *PROBEState, site int) *uint64 {
+	if len(state.slots) == 1 {
+		return &state.slots[0]
+	}
+	return &state.slots[site*5]
+}
+
 func PROBEOpen() PROBEState {
 	state := PROBEState{site: -1}
 	path := PROBEos.Getenv("TMT_GO_TRACE")
@@ -110,7 +129,7 @@ func PROBEOrder[T PROBEInteger](left, right T) uint64 {
 func PROBECompare[T PROBEInteger](site int, mask uint64, left, right T) uint64 {
 	order := PROBEOrder(left, right)
 	state := PROBEGetState()
-	if state.slots == nil || site < 0 || site*5+5 > len(state.slots) {
+	if !PROBEValid(state, site) {
 		return order & mask
 	}
 	if state.site >= 0 {
@@ -166,7 +185,7 @@ func PROBEActivate(state *PROBEState, site int, mask, order, mutantOrder uint64)
 	if (order&mask != 0) != (mutant != 0) {
 		flags |= 16
 	}
-	PROBERecord(&state.slots[site*5], flags)
+	PROBERecord(PROBEFlags(state, site), flags)
 	return mutant
 }
 

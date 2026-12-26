@@ -50,9 +50,12 @@ type sourceEdits struct {
 	order     *evalOrder
 }
 
-func discoverSourceEdits(file *File, tree *ast.File, positions *token.File, pkg *packages.Package, scope Scope, rawSource, probes bool, testDecls map[string]bool) {
+func discoverSourceEdits(file *File, tree *ast.File, positions *token.File, pkg *packages.Package, scope Scope, rawSource, probes, checkBodies bool, testDecls map[string]bool) {
 	edits := newSourceEdits(file, positions, pkg, scope, rawSource, probes, testDecls)
 	ast.PreorderStack(tree, nil, edits.visit)
+	if checkBodies {
+		edits.checkBodies(tree)
+	}
 }
 
 func newSourceEdits(file *File, positions *token.File, pkg *packages.Package, scope Scope, rawSource, probes bool, testDecls map[string]bool) *sourceEdits {
@@ -137,9 +140,7 @@ func (e *sourceEdits) visit(node ast.Node, ancestors []ast.Node) bool {
 		}
 	case *ast.BlockStmt:
 		if len(n.List) > 0 {
-			if edit := e.add(n.Lbrace+1, n.Rbrace, n.Lbrace, "empty-block", ""); edit != nil {
-				edit.MissingReturn = requiresTerminator(n, parent)
-			}
+			e.add(n.Lbrace+1, n.Rbrace, n.Lbrace, "empty-block", "")
 		}
 	case *ast.CaseClause:
 		e.caseBody(n.Colon, n.Body)
@@ -163,17 +164,6 @@ func (e *sourceEdits) inScope(start, end token.Pos) bool {
 
 func (e *sourceEdits) text(node ast.Node) string {
 	return string(e.file.Data[e.positions.Offset(node.Pos()):e.positions.Offset(node.End())])
-}
-
-func requiresTerminator(block *ast.BlockStmt, parent ast.Node) bool {
-	// A function with results must end in a terminating statement.
-	switch fn := parent.(type) {
-	case *ast.FuncDecl:
-		return fn.Body == block && fn.Type.Results.NumFields() > 0
-	case *ast.FuncLit:
-		return fn.Body == block && fn.Type.Results.NumFields() > 0
-	}
-	return false
 }
 
 func (e *sourceEdits) add(start, end, anchor token.Pos, kind, replacement string) *Edit {
