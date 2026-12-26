@@ -10,10 +10,13 @@ import (
 	"strings"
 )
 
-// StaticNonViable reports the reason for the extended MissingReturn flag.
+// StaticNonViable reports the reason for a static non-viable edit.
 // A successful check does not prove that the edited package builds.
 func (edit Edit) StaticNonViable() string {
-	if !edit.MissingReturn {
+	if edit.MissingReturn {
+		return "missing return"
+	}
+	if !edit.BodyTypeError {
 		return ""
 	}
 	if edit.Kind == "empty-block" || edit.Kind == "empty-case" {
@@ -56,7 +59,7 @@ func (e *sourceEdits) checkBodies(tree *ast.File) {
 		checked := false
 		for _, i := range indices {
 			edit := &e.file.Edits[i]
-			if edit.Site != nil || edit.MissingReturn {
+			if edit.Site != nil || edit.MissingReturn || edit.BodyTypeError {
 				continue
 			}
 			if !checked {
@@ -75,7 +78,7 @@ func (e *sourceEdits) checkBodies(tree *ast.File) {
 				// The compiler path can repair unused declarations.
 				continue
 			}
-			edit.MissingReturn = msg == "missing return" ||
+			edit.BodyTypeError = msg == "missing return" ||
 				strings.Contains(msg, " overflows ") ||
 				strings.HasPrefix(msg, "cannot use ") && strings.Contains(msg, " as ") ||
 				strings.HasPrefix(msg, "invalid operation: ") || strings.HasPrefix(msg, "cannot take address of ") ||

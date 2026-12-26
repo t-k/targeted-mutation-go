@@ -64,7 +64,7 @@ func TestBodyTypecheckPICT(t *testing.T) {
 			e := newSourceEdits(file, fs.File(tree.Pos()), &packages.Package{Types: pkg, Fset: fs}, nil, raw, false, nil)
 			e.checkBodies(tree)
 			want := strconv.IntSize == 64 && !raw && (context == "plain" || context == "method") && kind != "unused" && kind != "valid" && kind != "syntax" && kind != "shadow"
-			if file.Edits[0].MissingReturn != want {
+			if (file.Edits[0].StaticNonViable() != "") != want {
 				t.Fatalf("want static rejection %v", want)
 			}
 		})
@@ -164,7 +164,7 @@ func TestBodyCheckFallback(t *testing.T) {
 			}
 			e := newSourceEdits(file, fs.File(tree.Pos()), &packages.Package{Types: pkg, Fset: fs}, nil, false, false, samePackageTestDecls(dir, "p"))
 			e.checkBodies(tree)
-			if file.Edits[0].MissingReturn {
+			if file.Edits[0].StaticNonViable() != "" {
 				t.Error("unexpected static rejection")
 			}
 			fs.Iterate(func(f *token.File) bool {

@@ -360,6 +360,7 @@ type Edit struct {
 	Category            string
 	PkgQualifier        string
 	MissingReturn       bool
+	BodyTypeError       bool
 	Site                *Site
 	Operator            analysis.Operator
 	Pivot               uint64

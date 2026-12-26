@@ -196,7 +196,7 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 		// longer than the budget, as with slow builds of source mutations.
 		// Round zero samples distinct failure sets before any repeats.
 		countReached := limitRepeats && kill.round != 0 && confirmed >= minConfirmCount
-		if !explained && confirmed >= s.cfg.Jobs && (countReached || time.Since(start) >= budget) {
+		if !explained && (countReached || (time.Since(start) >= budget && (kill.round != 0 || confirmed >= s.cfg.Jobs))) {
 			skipped = append(skipped, &results[i])
 			continue // a later kill may still be explained by a known collision
 		}
@@ -520,8 +520,6 @@ func (s *session) confirmKill(ctx context.Context, r *sourceResult, job recheckJ
 		narrowed := s.serialSession()
 		narrowed.cfg.TestRun = exactTestsPattern(names)
 		confirmed := job.confirm(narrowed)
-		r.replays += confirmed.replays
-		r.runs += confirmed.runs
 		if ctx.Err() != nil {
 			return nil
 		}
