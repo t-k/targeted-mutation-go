@@ -199,3 +199,62 @@ func TestSignalDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestBinarySpaceName(t *testing.T) {
+	var o commandOutput
+	o.recordBinary("\x16=== RUN   has space")
+	o.recordBinary("\x16--- PASS: has space (0.00s)")
+	if !sameInventory([]string{"run:has space", "pass:has space"}, o.events) {
+		t.Fatal(o.events)
+	}
+}
+
+func TestLeadingNewlinePanic(t *testing.T) {
+	if _, ok := isCrashLine("panic: \n"); !ok {
+		t.Error("missing panic header")
+	}
+	dir := t.TempDir()
+	fixture(t, dir, "go.mod", "module example.org/crash\n\ngo 1.26.0\n")
+	fixture(t, dir, "rule.go", `package crash
+func Allow(n int) bool { return n > 0 }
+`)
+	fixture(t, dir, "rule_test.go", `package crash
+import "testing"
+func TestAllow(t *testing.T) {
+ if Allow(0) { go func(){panic("\nboom")}(); select{} }
+}
+`)
+	for _, source := range []bool{false, true} {
+		r, err := Run(t.Context(), Config{Dir: dir, Patterns: []string{"."}, Jobs: 1, SourceOnly: source})
+		if err != nil || r.Killed == 0 || r.Incomplete != 0 {
+			t.Errorf("source=%v err=%v killed=%d findings=%+v", source, err, r.Killed, r.Findings)
+		}
+	}
+}
+
+func TestBinaryParenthesizedName(t *testing.T) {
+	var o commandOutput
+	for _, name := range []string{"has space", "has (x)", "TestFoo/bar_(baz)"} {
+		o.recordBinary("\x16=== RUN   " + name)
+		o.recordBinary("\x16--- PASS: " + name + " (0.00s)")
+	}
+	if !sameInventory([]string{"run:has space", "pass:has space", "run:has (x)", "pass:has", "run:TestFoo/bar_(baz)", "pass:TestFoo/bar_(baz)"}, o.events) {
+		t.Fatal(o.events)
+	}
+}
+
+func TestInitNewlinePanic(t *testing.T) {
+	var o commandOutput
+	o.direct = true
+	o.recordBinary("panic:\r\n")
+	if o.crashed {
+		t.Error("bare panic label classified as crash")
+	}
+	o = commandOutput{direct: true}
+	o.recordBinary("panic: \n")
+	o.recordBinary("boom")
+	o.recordBinary("example.org/crash.init.0()")
+	if !o.crashed || len(o.initPanics[""]) != 1 {
+		t.Fatal(o.crashReason, o.initPanics)
+	}
+}

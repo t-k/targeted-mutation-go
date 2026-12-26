@@ -171,7 +171,7 @@ func batchControlOK(run commandResult, tests []string) bool {
 // environment must stay empty for ordinary source mutations.
 func (s *session) runBatchBinary(ctx context.Context, c batchCase) commandResult {
 	args := []string{"-test.v=test2json", "-test.timeout=" + s.cfg.Timeout.String()}
-	if c.id != 0 {
+	if c.id != 0 && s.useFailfast(c.bin.pkg) {
 		args = append(args, "-test.failfast")
 	}
 	if s.cfg.TestRun != "" {

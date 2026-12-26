@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -586,7 +588,7 @@ func TestIsolationLateCollision(t *testing.T) {
 }
 
 func TestLateCollisionBudget(t *testing.T) {
-	s := session{cfg: Config{Jobs: 3, RerunLimit: time.Nanosecond}, collisions: &collisionLog{isolatedPkgs: map[string]bool{"p": true}}}
+	s := session{cfg: Config{Jobs: 3, RerunLimit: 10 * time.Millisecond}, collisions: &collisionLog{isolatedPkgs: map[string]bool{"p": true}}}
 	rs := make([]sourceResult, 3)
 	for i, p := range []string{"p", "p", "other"} {
 		rs[i].finding = Finding{Status: "killed", Packages: []string{p}, Tests: []string{"TestA"}}
@@ -595,6 +597,7 @@ func TestLateCollisionBudget(t *testing.T) {
 	err := s.recheckParallelResults(t.Context(), 0, rs, func(int) recheckJob {
 		return recheckJob{rerun: func(*session) sourceResult {
 			calls++
+			time.Sleep(20 * time.Millisecond)
 			var r sourceResult
 			r.finding.Status = "source-survivor"
 			return r
@@ -602,5 +605,66 @@ func TestLateCollisionBudget(t *testing.T) {
 	})
 	if err != nil || calls != 2 || rs[1].finding.Status != "unstable" {
 		t.Fatalf("calls=%d status=%s err=%v", calls, rs[1].finding.Status, err)
+	}
+}
+
+func TestParallelSignalRecheck(t *testing.T) {
+	for _, status := range []string{"killed", "error"} {
+		s := session{cfg: Config{Jobs: 2}, collisions: &collisionLog{}}
+		rs := make([]sourceResult, 2)
+		rs[0].finding.Status = "error"
+		rs[0].signalKilled = true
+		rs[1].finding.Status = "error"
+		calls := 0
+		err := s.recheckParallelResults(t.Context(), 0, rs, func(i int) recheckJob {
+			return recheckJob{rerun: func(serial *session) sourceResult {
+				calls++
+				if i != 0 || serial.cfg.Jobs != 1 {
+					t.Fatalf("index=%d jobs=%d", i, serial.cfg.Jobs)
+				}
+				var r sourceResult
+				r.finding.Status = status
+				r.signalKilled = status == "error"
+				return r
+			}}
+		})
+		if err != nil || calls != 1 || rs[0].finding.Status != status || !rs[0].serial {
+			t.Fatalf("err=%v calls=%d status=%s", err, calls, rs[0].finding.Status)
+		}
+	}
+}
+
+func TestRealSignalRecheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX signals")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "killed")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nkill -KILL $$\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := session{cfg: Config{Jobs: 2, Timeout: time.Second}, scratch: dir, collisions: &collisionLog{}}
+	run := func(worker *session, i int) sourceResult {
+		if i == 0 {
+			r := runCommand(t.Context(), time.Second, dir, nil, path)
+			return sourceResult{jobResult: worker.sourceVerdict(jobResult{}, sourceJob{}, commandResult{}, r, nil, time.Second)}
+		}
+		return sourceResult{jobResult: worker.executeReplay(t.Context(), probeJob{consumers: []*consumer{{pkg: "p", dir: dir, binary: path}}}, "mutation", nil)}
+	}
+	rs := parallel(t.Context(), 2, 2, func(i int) sourceResult { return run(&s, i) })
+	calls := 0
+	err := s.recheckParallelResults(t.Context(), 0, rs, func(i int) recheckJob {
+		return recheckJob{rerun: func(serial *session) sourceResult {
+			calls++
+			if serial.cfg.Jobs != 1 {
+				t.Fatal(serial.cfg.Jobs)
+			}
+			return run(serial, i)
+		}}
+	})
+	for i, r := range rs {
+		if err != nil || calls != 2 || !r.serial || r.finding.Status != "error" || !r.signalKilled || cacheableResult(r.jobResult, true) {
+			t.Errorf("index=%d err=%v calls=%d result=%+v", i, err, calls, r)
+		}
 	}
 }

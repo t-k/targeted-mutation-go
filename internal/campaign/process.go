@@ -591,6 +591,10 @@ func isCrashLine(line string) (string, bool) {
 	if trimmed == "" || strings.HasPrefix(trimmed, limitPanicPrefix) {
 		return "", false
 	}
+	// A newline at the start of a panic value leaves only the runtime separator.
+	if trimmed == "panic:" && strings.HasPrefix(strings.TrimLeft(strings.TrimRight(line, "\r\n"), " \t"), "panic: ") {
+		return "panic: ", true
+	}
 	switch trimmed {
 	case "signal: segmentation fault",
 		"signal: aborted",
@@ -1140,7 +1144,10 @@ func (o *commandOutput) recordBinary(line string) {
 		if !ok {
 			continue
 		}
-		test, _, _ = strings.Cut(test, " ")
+		if i := strings.Index(test, " ("); i >= 0 {
+			test = test[:i]
+		}
+		test = strings.TrimSpace(test)
 		o.markFinished("", test)
 		o.noteTestAction("", test, strings.ToLower(status), time.Now(), nil)
 		o.events = append(o.events, strings.ToLower(status)+":"+test)

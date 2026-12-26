@@ -275,7 +275,7 @@ mutants = {
     ),
     "parallel recheck covers inconclusive verdicts": (
         "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckPICT$",
-        "case inconclusiveInParallel(r.finding.Status) && !r.resumed:", "case false:",
+        "case !r.resumed && (inconclusiveInParallel(r.finding.Status) || r.finding.Status == \"error\" && r.signalKilled):", "case false:",
     ),
     "parallel recheck confirms provisional kills of an interrupted run": (
         "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestParallelRecheckPICT$",
@@ -673,11 +673,11 @@ mutants = {
     ),
     "verdicts of shorter limits stay apart": (
         "internal/campaign/campaign.go", "./internal/campaign", "^TestShortenedLimitsInCheckpoints$/^serial_first,probe$",
-        "s.verdictKey(canonicalBaselineKey(base.packages, base.inventory))", "canonicalBaselineKey(base.packages, base.inventory)",
+        "s.verdictKey(stableHash(canonicalBaselineKey(base.packages, base.inventory), s.noFailfastPkgs))", "stableHash(canonicalBaselineKey(base.packages, base.inventory), s.noFailfastPkgs)",
     ),
     "an audit uses the limit of the kill": (
         "internal/campaign/audit.go", "./internal/campaign", "^TestShortenedLimitsInCheckpoints$/^parallel_first,comparison$",
-        "s.focusedOn(candidate.focus).runSource(", "s.runSource(",
+        "s.focusedOn(candidate.focus).runIndividualSource(", "s.runIndividualSource(",
     ),
     "an audit after a resumed run uses the limit of the kill": (
         "internal/campaign/campaign.go", "./internal/campaign", "^TestShortenedLimitsInCheckpoints$/^parallel_first,probe$",

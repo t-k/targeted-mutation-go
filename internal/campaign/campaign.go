@@ -215,8 +215,68 @@ func (s *session) cachedSnapshot(f Finding) checkpointFinding {
 	return entry
 }
 
+// Without a probe baseline, avoid changing the behavior of nested test runners.
+// Use the same test overlay as the baseline, including helpers outside the package.
+func (s *session) checkFailfastControl(ctx context.Context, overlay string, base commandResult) {
+	control := *s
+	control.noFailfastPkgs = nil
+	control.workerProcs = 0
+	if s.baselineTimeout > 0 {
+		control.cfg.Timeout = s.baselineTimeout
+		control.cfg.BuildTimeout = max(control.cfg.BuildTimeout, s.baselineTimeout)
+	}
+	run := control.goTestMode(ctx, overlay, true, control.testPatterns()...)
+	if s.noFailfastPkgs == nil {
+		s.noFailfastPkgs = make(map[string]bool)
+	}
+	for pkg, status := range base.packages {
+		if run.kind != "passed" && run.kind != "failed" || run.packages[pkg] != status || !sameInventory(base.inventory[pkg], run.inventory[pkg]) {
+			s.noFailfastPkgs[pkg] = true
+		}
+	}
+}
+
+func (s *session) detectUnprobedFailfast(base commandResult) {
+	if s.noFailfastPkgs == nil {
+		s.noFailfastPkgs = make(map[string]bool)
+	}
+	for _, pkg := range s.testPackages {
+		if len(s.sites) > 0 && base.packages[pkg.Path] != "skip" && len(base.inventory[pkg.Path]) > 0 {
+			continue
+		}
+		files := s.activeTestFiles[pkg.Path]
+		if len(files) == 0 {
+			files, _ = filepath.Glob(filepath.Join(s.testDirectory(pkg), "*_test.go"))
+		}
+		for _, file := range files {
+			data, err := os.ReadFile(file)
+			if err != nil || bytes.Contains(data, []byte("RunTests")) || bytes.Contains(data, []byte("MainStart")) || bytes.Contains(data, []byte("testing.Main")) || bytes.Contains(data, []byte("test.failfast")) {
+				s.noFailfastPkgs[pkg.Path] = true
+				break
+			}
+		}
+	}
+}
+
+// A single go test command shares flags across all matched packages.
+// For unresolved patterns, conservatively assume they include an affected package.
+func (s *session) useFailfastForPatterns(patterns []string) bool {
+	if len(s.noFailfastPkgs) == 0 {
+		return true
+	}
+	for _, pattern := range patterns {
+		if !s.useFailfast(pattern) || !slices.ContainsFunc(s.testPackages, func(pkg target.Package) bool { return pkg.Path == pattern }) {
+			return false
+		}
+	}
+	return len(patterns) > 0
+}
+
+func (s *session) useFailfast(pkg string) bool { return !s.noFailfastPkgs[pkg] }
+
 type session struct {
-	replayCache *replayCache
+	noFailfastPkgs map[string]bool
+	replayCache    *replayCache
 	// hiddenFindings holds verdicts the live report omits but the final
 	// checkpoint generation needs.
 	hiddenFindings       []Finding
@@ -714,9 +774,6 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 		fmt.Fprintf(s.cfg.Warn, "warning: baseline took %s, meeting or exceeding --timeout %s\n",
 			baselineTestElapsed.Round(time.Millisecond), s.cfg.Timeout)
 	}
-	if s.journal != nil {
-		s.baselineKey = s.verdictKey(canonicalBaselineKey(base.packages, base.inventory))
-	}
 	if err := s.validateSnapshots(); err != nil {
 		return report, err
 	}
@@ -780,6 +837,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 		if s.unsupportedGoVersion() != nil {
 			report.Evaluation = EvaluationUnsupportedGo
 		}
+		s.warnEmptyAudit(&report)
 		if err := s.finish(&report, finishOptions{}); err != nil {
 			return report, err
 		}
@@ -805,6 +863,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 				hint = fmt.Sprintf("check --skip-test %q, or %s", s.cfg.SkipTest, hint)
 			}
 			if s.cfg.RequireTests || s.cfg.RequireReached {
+				s.warnEmptyAudit(&report)
 				return report, fmt.Errorf("0 tests ran for %d target site(s)/candidate(s); %s", targetCount, hint)
 			}
 			if s.cfg.Warn != nil {
@@ -864,12 +923,14 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 				}
 				// Current tests did not run, so ignore comments cannot be
 				// matched against current verdicts; skip that warning only.
+				s.warnEmptyAudit(&report)
 				if err := s.finish(&report, finishOptions{}); err != nil {
 					return report, err
 				}
 				return report, ctx.Err()
 			}
 			report.Evaluation = "no-tests"
+			s.warnEmptyAudit(&report)
 			if err := s.finish(&report, finishOptions{}); err != nil {
 				return report, err
 			}
@@ -893,6 +954,15 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 		if err := s.prepare(ctx, base, instrTimeout, &report); err != nil {
 			return report, err
 		}
+	}
+	if cfg.SourceOnly || len(s.sites) == 0 && slices.ContainsFunc(s.sources, func(job sourceJob) bool {
+		return (job.edit == nil || job.edit.StaticNonViable() == "") && !s.compileOnlySource(job)
+	}) {
+		s.checkFailfastControl(ctx, "", base)
+	}
+	s.detectUnprobedFailfast(base)
+	if s.journal != nil {
+		s.baselineKey = s.verdictKey(stableHash(canonicalBaselineKey(base.packages, base.inventory), s.noFailfastPkgs))
 	}
 	clock.enter(nil)
 	reached := s.reachedConsumers()
@@ -2944,6 +3014,7 @@ func (s *session) collect(reverts map[string][]target.Replacement) []target.Repl
 }
 
 type prepareOutcome struct {
+	noFailfast         bool
 	pkg                string
 	status             string
 	kind               string
@@ -3025,20 +3096,27 @@ func (s *session) prepare(ctx context.Context, base commandResult, instrTimeout 
 		}
 		var trace string
 		var traceErr error
-		run := s.runWithInfraRetries(ctx, "instrumented baseline "+bin.pkg, func() commandResult {
-			traceErr = nil
-			if trace != "" {
-				_ = os.Remove(trace)
-				trace = ""
-			}
-			tpath, err := newTrace(s.scratch, len(s.sites))
-			if err != nil {
-				traceErr = err
-				return commandResult{kind: "error", detail: err.Error()}
-			}
-			trace = tpath
-			return s.runBinaryOptionsWithTimeout(ctx, bin, trace, "", s.cfg.TestRun, false, instrTimeout)
-		})
+		baseline := func(failfast bool) commandResult {
+			return s.runWithInfraRetries(ctx, "instrumented baseline "+bin.pkg, func() commandResult {
+				traceErr = nil
+				if trace != "" {
+					_ = os.Remove(trace)
+					trace = ""
+				}
+				tpath, err := newTrace(s.scratch, len(s.sites))
+				if err != nil {
+					traceErr = err
+					return commandResult{kind: "error", detail: err.Error()}
+				}
+				trace = tpath
+				return s.runBinaryOptionsWithTimeout(ctx, bin, trace, "", s.cfg.TestRun, failfast, instrTimeout)
+			})
+		}
+		run := baseline(true)
+		noFailfast := run.kind == "failed" || run.kind == "passed" && !sameInventory(base.inventory[bin.pkg], run.events)
+		if noFailfast && ctx.Err() == nil && traceErr == nil {
+			run = baseline(false)
+		}
 		if trace != "" {
 			defer os.Remove(trace)
 		}
@@ -3123,10 +3201,11 @@ func (s *session) prepare(ctx context.Context, base commandResult, instrTimeout 
 			}
 		}
 		return prepareOutcome{
-			pkg:     bin.pkg,
-			status:  "passed",
-			kind:    "passed",
-			elapsed: run.elapsed,
+			noFailfast: noFailfast,
+			pkg:        bin.pkg,
+			status:     "passed",
+			kind:       "passed",
+			elapsed:    run.elapsed,
 		}
 	}
 	outcomes := parallel(ctx, s.cfg.Jobs, len(s.consumers), func(i int) prepareOutcome {
@@ -3155,6 +3234,12 @@ func (s *session) prepare(ctx context.Context, base commandResult, instrTimeout 
 			return fmt.Errorf("%s: %w", msg, ctxErr)
 		}
 		return fmt.Errorf("%s", msg)
+	}
+	s.noFailfastPkgs = make(map[string]bool)
+	for _, outcome := range outcomes {
+		if outcome.noFailfast {
+			s.noFailfastPkgs[outcome.pkg] = true
+		}
 	}
 	report.Builds = len(s.consumers)
 	return nil
@@ -3726,7 +3811,7 @@ func (s *session) runBinaryOptions(ctx context.Context, bin *consumer, trace, mu
 
 func (s *session) runBinaryOptionsWithTimeout(ctx context.Context, bin *consumer, trace, mutation, pattern string, failfast bool, timeout time.Duration) commandResult {
 	args := []string{"-test.v=test2json", "-test.timeout=" + timeout.String()}
-	if failfast {
+	if failfast && s.useFailfast(bin.pkg) {
 		args = append(args, "-test.failfast")
 	}
 	if pattern != "" {
@@ -3736,7 +3821,7 @@ func (s *session) runBinaryOptionsWithTimeout(ctx context.Context, bin *consumer
 		args = append(args, "-test.skip="+s.cfg.SkipTest)
 	}
 	run := runCommandWatched(ctx, timeout+2*time.Second, s.killGrace(), s.cfg.Network == "none", s.newHangWatch(bin.pkg), bin.dir, s.testMemoryEnv(binaryEnv(s.env, trace, mutation)), bin.binary, args...)
-	if failfast { // only mutant runs stop at the first failure
+	if failfast && (mutation != "" || trace == "") {
 		s.attributeInitPanic(&run)
 	}
 	return s.recordTestResult(run)
@@ -4040,7 +4125,7 @@ func (s *session) goTestMode(ctx context.Context, overlay string, failfast bool,
 
 func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bool, patterns ...string) commandResult {
 	args := []string{"test", "-json", "-count=1", "-timeout=" + s.cfg.Timeout.String(), "-p=" + strconv.Itoa(s.cfg.Jobs)}
-	if failfast {
+	if failfast && s.useFailfastForPatterns(patterns) {
 		args = append(args, "-failfast")
 	}
 	args = append(args, s.testFilterFlags()...)
@@ -4073,7 +4158,7 @@ func (s *session) goTestCommand(ctx context.Context, overlay string, failfast bo
 	if watch != nil {
 		cleanup.removeGoWorkDir(run.workDir)
 	}
-	if failfast { // only mutant runs stop at the first failure
+	if failfast {
 		s.attributeInitPanic(&run)
 	}
 	return s.recordTestResult(run)
@@ -4295,6 +4380,7 @@ func (s *session) executeReplay(ctx context.Context, job probeJob, mode string, 
 			return result
 		}
 		if run.kind != "passed" && run.kind != "failed" {
+			result.signalKilled = run.signalKilled
 			result.activatedChanged = flags&24 == 24
 			if run.kind == "timeout" {
 				result.timedOutPkg = bin.pkg

@@ -416,6 +416,7 @@ func (s *session) runIndividualSource(ctx context.Context, job sourceJob, baseli
 func (s *session) sourceVerdict(result jobResult, job sourceJob, baseline, run commandResult, selectedTests []string, limit time.Duration) jobResult {
 	f := &result.finding
 	f.Evidence = "source-replay"
+	result.signalKilled = run.signalKilled
 	if transientBuildFailure(baseline, run) {
 		if len(run.failed) != 0 {
 			run.kind = "failed"
@@ -434,7 +435,6 @@ func (s *session) sourceVerdict(result jobResult, job sourceJob, baseline, run c
 			f.Status = "source-survivor"
 		}
 	case run.kind == "failed":
-		result.signalKilled = run.signalKilled
 		result.blame(run, singleFailedPackage(run))
 		f.Status, f.Tests = "killed", run.failed
 		if run.crashed {

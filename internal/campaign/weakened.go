@@ -307,6 +307,7 @@ func (s *session) precheckPreviousTests(ctx context.Context, report *Report, fil
 		}
 	}()
 	prior := *s
+	prior.noFailfastPkgs = nil
 	prior.scratch, prior.consumers, prior.testOverlays, prior.journal, prior.coverage, prior.testPkgsForTarget, prior.virtualDirs = dir, nil, files, nil, coverageIndex{}, nil, nil
 	prior.subprocessTestedPkgs = s.withPreviousSubprocessPackages(files)
 	baselineOverlay, err := makeOverlay(dir, files)
@@ -543,6 +544,10 @@ func (s *session) comparePrevious(ctx context.Context, report *Report, changed t
 			return nil
 		}
 		priorReached = prior.reachedConsumers()
+	}
+	if slices.ContainsFunc(candidates, func(c previousCandidate) bool { return c.source != nil }) {
+		prior.checkFailfastControl(ctx, prechecked.baselineOverlay, base)
+		report.PreviousRuns++
 	}
 	cmpProgress := startProgress(s.cfg.Warn, "weakened-test comparisons", len(candidates))
 	results := parallel(ctx, s.cfg.Jobs, len(candidates), func(i int) evalAttempt {

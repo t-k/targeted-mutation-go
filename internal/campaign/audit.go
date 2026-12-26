@@ -136,8 +136,12 @@ func (s *session) auditProbes(ctx context.Context, report *Report, sample []audi
 		s.identify(&f)
 		report.add(f, s.cfg.KilledFindings)
 	}
+	s.warnEmptyAudit(report)
+	return nil
+}
+
+func (s *session) warnEmptyAudit(report *Report) {
 	if s.cfg.Audit > 0 && report.Audited == 0 && s.cfg.Warn != nil {
 		fmt.Fprintf(s.cfg.Warn, "note: --audit %d matched 0 auditable candidate(s)\n", s.cfg.Audit)
 	}
-	return nil
 }

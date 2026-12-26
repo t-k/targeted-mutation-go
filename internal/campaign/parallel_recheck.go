@@ -147,7 +147,7 @@ func inconclusiveInParallel(status string) bool {
 
 // recheckParallelResults reruns, one at a time, the verdicts of a parallel
 // phase that a collision between workers can explain: every unstable or
-// build-error verdict, every kill made only by tests known to collide, and,
+// build-error verdict, every signal-killed error, every kill made only by tests known to collide, and,
 // within count and time limits, the failing tests of the other kills. Kills are sampled
 // so that each failing test is confirmed once before any of them is confirmed
 // again; the tests of kills the budget does not reach are checked together by
@@ -309,7 +309,7 @@ func (s *session) selectRechecks(results []sourceResult) (inconclusive, kills []
 			fresh++
 		}
 		switch {
-		case inconclusiveInParallel(r.finding.Status) && !r.resumed:
+		case !r.resumed && (inconclusiveInParallel(r.finding.Status) || r.finding.Status == "error" && r.signalKilled):
 			inconclusive = append(inconclusive, i)
 		case r.finding.Status == "killed" && !r.timedOutKilled && (!r.resumed || r.provisional):
 			kills = append(kills, i)
