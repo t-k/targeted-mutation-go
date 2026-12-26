@@ -561,3 +561,75 @@ func TestPlanSiteFloatAndMargin(t *testing.T) {
 		t.Fatalf("unexpected hole-jumping plan: %+v", cands)
 	}
 }
+
+func TestSameOnObservedOrders(t *testing.T) {
+	for _, floating := range []bool{false, true} {
+		for subset := 1; subset < 16; subset++ {
+			flags := uint64(subset&7) | uint64(subset>>3)*Unordered
+			if !floating && flags&Unordered != 0 {
+				continue
+			}
+			for a := LT; a <= AlwaysTrue; a++ {
+				for b := LT; b <= AlwaysTrue; b++ {
+					want := true
+					for _, order := range []uint64{Less, Equal, Greater, Unordered} {
+						if flags&order == 0 {
+							continue
+						}
+						value := func(op Operator) bool {
+							if order == Unordered {
+								return op == NE || op == AlwaysTrue
+							}
+							return Evaluate(op, order, Equal)
+						}
+						want = want && value(a) == value(b)
+					}
+					if SameOnObserved(LT, Candidate{Op: a, Float: floating}, Candidate{Op: b, Float: floating}, Summary{Flags: flags}) != want {
+						t.Fatalf("%v %v %v %d", floating, a, b, flags)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestSameOnObservedThresholds(t *testing.T) {
+	for _, pivot := range []uint64{1, RankSigned(0), ^uint64(0) - 1} {
+		a := Candidate{Op: LT, Pivot: pivot - 1, Shift: -1}
+		b := Candidate{Op: LT, Pivot: pivot}
+		for _, x := range []uint64{0, pivot - 1, pivot, pivot + 1, ^uint64(0)} {
+			var seen Summary
+			seen.Observe(x, pivot)
+			want := Evaluate(LT, x, a.Pivot) == Evaluate(LT, x, b.Pivot)
+			if SameOnObserved(LT, a, b, seen) != want || SameOnObserved(LT, b, a, seen) != want {
+				t.Fatalf("pivot=%d x=%d", pivot, x)
+			}
+		}
+	}
+}
+
+func TestSameOnObservedRankIntervals(t *testing.T) {
+	for _, pivot := range []uint64{2, RankSigned(-1), RankSigned(0), ^uint64(0) - 2} {
+		for _, delta := range []int{-1, 1} {
+			a := Candidate{Op: EQ, Pivot: pivot + uint64(delta), Shift: delta}
+			b := Candidate{Op: AlwaysFalse}
+			var seen Summary
+			seen.Observe(pivot-2, pivot)
+			seen.Observe(pivot+2, pivot)
+			seen.Observe(pivot, pivot)
+			if !SameOnObserved(EQ, a, b, seen) {
+				t.Fatalf("unseen neighbor %d", a.Pivot)
+			}
+			seen.Observe(a.Pivot, pivot)
+			if SameOnObserved(EQ, a, b, seen) {
+				t.Fatalf("seen neighbor %d", a.Pivot)
+			}
+			// Both extrema are outside the difference, but the interval
+			// contains a possible distinguishing rank.
+			a.Pivot = pivot + 2*uint64(delta)
+			if SameOnObserved(EQ, a, b, seen) {
+				t.Fatalf("interior rank %d", a.Pivot)
+			}
+		}
+	}
+}

@@ -489,3 +489,58 @@ func Evaluate(op Operator, lhs, rhs uint64) bool {
 		return op.Mask()&Equal != 0
 	}
 }
+
+// SameOnObserved compares candidates from one site. A zero shift uses the
+// original right operand, even when Pivot is unset in a source edit.
+func SameOnObserved(orig Operator, a, b Candidate, seen Summary) bool {
+	if a.Float != b.Float || a.Op < LT || b.Op < LT || a.Op > AlwaysTrue || b.Op > AlwaysTrue {
+		return false
+	}
+	if a.Op == b.Op && a.Pivot == b.Pivot && a.Shift == b.Shift && (a.Kind == "margin") == (b.Kind == "margin") {
+		return true
+	}
+	if seen.Flags&(Less|Equal|Greater|Unordered) == 0 {
+		return false
+	}
+	if a.Shift == 0 && b.Shift == 0 {
+		return (a.Op.FloatMask()^b.Op.FloatMask())&seen.Flags == 0
+	}
+	if a.Float || seen.Flags&Unordered != 0 || a.Kind == "margin" || b.Kind == "margin" || orig < LT || orig > NE {
+		return false
+	}
+	// At equality, the shift direction determines the order against the
+	// replacement threshold. Elsewhere the summary bounds entire intervals.
+	atEqual := func(c Candidate) bool {
+		if c.Shift < 0 {
+			return c.Op.Mask()&Greater != 0
+		}
+		if c.Shift > 0 {
+			return c.Op.Mask()&Less != 0
+		}
+		return c.Op.Mask()&Equal != 0
+	}
+	if seen.Flags&Equal != 0 && atEqual(a) != atEqual(b) {
+		return false
+	}
+	agree := func(order, lo, hi uint64) bool {
+		value := func(c Candidate, x uint64) bool {
+			if c.Shift == 0 {
+				return c.Op.Mask()&order != 0
+			}
+			return Evaluate(c.Op, x, c.Pivot)
+		}
+		// Each predicate is constant between a pivot and its successor
+		// and the next such breakpoint. Guard the successor against wrap.
+		check := func(x uint64) bool { return x < lo || x > hi || value(a, x) == value(b, x) }
+		if !check(lo) {
+			return false
+		}
+		for _, p := range []uint64{a.Pivot, b.Pivot} {
+			if !check(p) || p < hi && !check(p+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return (seen.Flags&Less == 0 || agree(Less, 0, seen.Below)) && (seen.Flags&Greater == 0 || agree(Greater, seen.Above, ^uint64(0)))
+}

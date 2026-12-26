@@ -62,8 +62,9 @@ type recheckJob struct {
 
 // collisionLog collects the tests that failed only while other workers ran.
 type collisionLog struct {
-	mu      sync.Mutex
-	changed int
+	isolatedPkgs map[string]bool
+	mu           sync.Mutex
+	changed      int
 	// crashed counts changed verdicts from crashes that no test can be blamed for.
 	crashed int
 	tests   map[string]bool
@@ -168,6 +169,9 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 		}
 		progress.record(results[i].finding.Status)
 	}
+	if len(kills) > 0 {
+		s.prepareIsolation()
+	}
 	budget := max(minConfirmBudget, phase/confirmBudgetShare)
 	start := time.Now()
 	rerunLimit, rerunSpent := s.rerunBudget(phase), time.Duration(0)
@@ -175,8 +179,15 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 	confirmed := 0
 	limitRepeats := !strings.Contains(s.cfg.TestRun, "/")
 	var skipped []*sourceResult
+	var isolated []int
 	for _, kill := range killConfirmationOrder(results, kills) {
 		i := kill.index
+		// Leave these provisional until the final settlement loop so that
+		// collisions discovered later can still trigger a serial rerun.
+		if s.isKillIsolated(&results[i]) {
+			isolated = append(isolated, i)
+			continue
+		}
 		explained := s.collisions.explains(results[i].accused())
 		if explained && rerunSpent >= rerunLimit {
 			continue // reported below
@@ -206,6 +217,22 @@ func (s *session) recheckParallelResults(ctx context.Context, phase time.Duratio
 	}
 	// Collisions found late also cast doubt on kills that were skipped or
 	// passed over earlier.
+	for _, i := range isolated {
+		if !s.isKillIsolated(&results[i]) {
+			if rerunSpent >= rerunLimit {
+				for _, test := range failingTests(&results[i]) {
+					unchecked[test] = true
+				}
+				continue
+			}
+			began := time.Now()
+			if err := s.confirmKill(ctx, &results[i], job(i)); err != nil || ctx.Err() != nil {
+				return err
+			}
+			rerunSpent += time.Since(began)
+		}
+		progress.record(results[i].finding.Status)
+	}
 	for again := true; again; {
 		again = false
 		for _, i := range kills {
@@ -493,6 +520,8 @@ func (s *session) confirmKill(ctx context.Context, r *sourceResult, job recheckJ
 		narrowed := s.serialSession()
 		narrowed.cfg.TestRun = exactTestsPattern(names)
 		confirmed := job.confirm(narrowed)
+		r.replays += confirmed.replays
+		r.runs += confirmed.runs
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -611,16 +640,16 @@ func (s *session) probeRecheck(ctx context.Context, job probeJob, result sourceR
 		// The replay stops at the package that kills the mutant.
 		narrowed := job
 		narrowed.consumers = consumersOf(job.consumers, pkgs[len(pkgs)-1])
-		recheck.confirm = func(s *session) sourceResult { return sourceResult{jobResult: s.replay(ctx, narrowed)} }
+		recheck.confirm = func(s *session) sourceResult { return probeResult(s.replay(ctx, narrowed)) }
 	}
 	return recheck
 }
 
 func (s *session) sourceRecheck(ctx context.Context, job sourceJob, reached [][]*consumer, result sourceResult, base commandResult) recheckJob {
-	runSource := func(s *session) sourceResult { return sourceResult{jobResult: s.runSource(ctx, job, base)} }
+	runSource := func(s *session) sourceResult { return s.runSourceCounted(ctx, job, base) }
 	recheck := recheckJob{finding: job.finding, rerun: runSource}
 	recheck.jointly = func(ctx context.Context, s *session) sourceResult {
-		return sourceResult{jobResult: s.runSource(ctx, job, base)}
+		return s.runSourceCounted(ctx, job, base)
 	}
 	recheck.confirm = func(s *session) sourceResult { return runSource(s.withTestPackage(job.pkgPath, result.failedPkg)) }
 	if job.edit == nil || job.edit.Site == nil {

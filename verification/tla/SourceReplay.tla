@@ -3,6 +3,7 @@ EXTENDS Naturals
 
 SkipViability == FALSE
 FalseReject == FALSE
+SkipBatchControl == FALSE
 
 VARIABLES sourceViable, phase, builds, probes, cleanBaseline, compiled, evidence, outcome
 vars == <<sourceViable, phase, builds, probes, cleanBaseline, compiled, evidence, outcome>>
@@ -90,7 +91,23 @@ Interrupt ==
     /\ outcome' = "error"
     /\ UNCHANGED <<builds, probes, cleanBaseline, compiled, evidence>>
 
+BatchBuild(valid) ==
+    /\ phase = "plan" /\ sourceViable
+    /\ phase' = "control"
+    /\ evidence' = IF valid THEN "batch-valid" ELSE "batch-broken"
+    /\ UNCHANGED <<builds, probes, cleanBaseline, compiled, outcome>>
+
+BatchControl ==
+    /\ phase = "control"
+    /\ compiled' = (evidence = "batch-valid" \/ SkipBatchControl)
+    /\ phase' = IF compiled' THEN "testing" ELSE "building"
+    /\ evidence' = IF compiled' THEN evidence ELSE "none"
+    /\ builds' = IF compiled' THEN 0 ELSE 1
+    /\ UNCHANGED <<probes, cleanBaseline, outcome>>
+
 Step ==
+    \/ \E v \in BOOLEAN : BatchBuild(v)
+    \/ BatchControl
     \/ \E p \in BOOLEAN : Baseline(p)
     \/ PlanSource
     \/ Reject
@@ -110,6 +127,7 @@ Spec == Init /\ [][Next]_vars
 BoundedAttempts == builds \in 0..2 /\ probes \in 0..1
 NoFalseVerdict == outcome \in {"survived", "killed"} =>
     /\ sourceViable
+    /\ evidence # "batch-broken"
     /\ cleanBaseline /\ phase = "done"
     /\ compiled \/ evidence = "probe-applied" \/ (outcome = "survived" /\ evidence = "observed-equivalent")
 RejectedDoesNotRun == outcome = "non-viable" => ~sourceViable /\ ~compiled /\ phase = "done"

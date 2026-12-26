@@ -108,10 +108,14 @@ jobs:
           }
           check_neg SourceReplayFalseReject SourceReplay RejectedDoesNotRun
           check_neg SourceReplaySkipViability SourceReplay NoFalseVerdict
+          check_neg SourceReplayNoBatchControl SourceReplay NoFalseVerdict
           check_neg ProcessSignalsStartRace ProcessSignals ForcedExitNoSurvivor
           check_neg CheckpointNoFirstSync Checkpoint CommittedBatchComplete
           check_neg CheckpointEarlyAck Checkpoint AcknowledgedPublishSurvives
           check_neg SnapshotSinceOnly Snapshot Parity
+          sed 's/ControlOnly = TRUE/ControlOnly = FALSE/' verification/tla/IsolationControlOnly.cfg >"$RUNNER_TEMP/Isolation.cfg"
+          java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-Isolation" -config "$RUNNER_TEMP/Isolation.cfg" verification/tla/Isolation.tla
+          check_neg IsolationControlOnly Isolation NoFalseKill
           check_neg ParallelRecheckNoConfirm ParallelRecheck SerialVerdicts
           check_neg ParallelRecheckDirectSave ParallelRecheck SettledRecordsAreTrue
           check_neg ParallelRecheckTimeoutSave ParallelRecheck SettledRecordsAreTrue

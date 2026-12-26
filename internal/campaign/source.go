@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/t-k/targeted-mutation-go/internal/analysis"
 	"github.com/t-k/targeted-mutation-go/internal/target"
@@ -217,7 +218,54 @@ func (job sourceJob) materialize() target.Replacement {
 	return target.Replacement{Path: e.File, Data: data}
 }
 
+func (s *session) compileOnlySource(job sourceJob) bool {
+	return job.edit != nil && !s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional &&
+		!s.subprocessTestedPkgs[job.pkgPath] &&
+		s.coverage.isUncovered(job.pkgPath, job.edit.File, job.edit.StartLine, job.edit.Column, job.edit.EndLine)
+}
+
+func uncoveredSource(result jobResult) jobResult {
+	result.finding.Evidence = "coverage-unreached"
+	result.finding.Status = "source-survivor"
+	result.finding.Detail = "not executed in baseline coverage; pass --verify-survivors to replay"
+	return result
+}
+
 func (s *session) runSource(ctx context.Context, job sourceJob, baseline commandResult) jobResult {
+	return s.runSourceCounted(ctx, job, baseline).jobResult
+}
+
+func (s *session) runSourceCounted(ctx context.Context, job sourceJob, baseline commandResult) sourceResult {
+	var replays int
+	c, builds := s.sourceBatch(ctx, job, baseline)
+	if c.bin != nil {
+		if s.compileOnlySource(job) {
+			return sourceResult{jobResult: uncoveredSource(jobResult{finding: job.finding, runs: builds})}
+		}
+		run := s.runWithInfraRetries(ctx, "source replay", func() commandResult {
+			replays++
+			return s.runBatchBinary(ctx, c)
+		})
+		// A batch can inhibit inlining and exceed the deadline on its own.
+		// Only the individually compiled edit can confirm a timeout.
+		if run.kind == "failed" || run.kind == "passed" && sameInventory(c.bin.tests, run.events) {
+			run.packages = map[string]string{job.pkgPath: "pass"}
+			run.inventory = map[string][]string{job.pkgPath: run.events}
+			if run.kind == "failed" {
+				run.packages[job.pkgPath] = "fail"
+			}
+			if run.testTimedOut {
+				run.timedOutPkgs = map[string]bool{job.pkgPath: true}
+			}
+			return sourceResult{replays: replays, jobResult: s.sourceVerdict(jobResult{finding: job.finding, runs: builds}, job, baseline, run, []string{job.pkgPath}, s.cfg.Timeout)}
+		}
+	}
+	result := s.runIndividualSource(ctx, job, baseline)
+	result.runs += builds
+	return sourceResult{jobResult: result, replays: replays}
+}
+
+func (s *session) runIndividualSource(ctx context.Context, job sourceJob, baseline commandResult) jobResult {
 	result := jobResult{finding: job.finding}
 	if !s.cfg.SourceOnly && job.edit != nil && job.edit.StaticNonViable() != "" {
 		result.finding.Status, result.finding.Evidence, result.finding.Detail = "non-viable", "static", job.edit.StaticNonViable()
@@ -243,9 +291,7 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 
 	// If baseline coverage proves this AST edit lies entirely inside uncovered code,
 	// verify compilation without starting TestMain / external test dependencies.
-	if job.edit != nil && !s.cfg.SourceOnly && !s.cfg.VerifySurvivors && !s.cfg.Conventional &&
-		!s.subprocessTestedPkgs[job.pkgPath] &&
-		s.coverage.isUncovered(job.pkgPath, job.edit.File, job.edit.StartLine, job.edit.Column, job.edit.EndLine) {
+	if s.compileOnlySource(job) {
 		check := serial.compilePackageOverlay(ctx, dir, overlay, job.pkgPath)
 		result.runs++
 		if check.kind == "build-error" {
@@ -261,10 +307,7 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 			}
 		}
 		if check.kind == "passed" {
-			result.finding.Evidence = "coverage-unreached"
-			result.finding.Status = "source-survivor"
-			result.finding.Detail = "not executed in baseline coverage; pass --verify-survivors to replay"
-			return result
+			return uncoveredSource(result)
 		}
 		result.finding.Evidence = "source-replay"
 		if reason, ok := nonViableReason(check); ok {
@@ -359,6 +402,10 @@ func (s *session) runSource(ctx context.Context, job sourceJob, baseline command
 			result.runs += nRuns
 		}
 	}
+	return s.sourceVerdict(result, job, baseline, run, selectedTests, limit)
+}
+
+func (s *session) sourceVerdict(result jobResult, job sourceJob, baseline, run commandResult, selectedTests []string, limit time.Duration) jobResult {
 	f := &result.finding
 	f.Evidence = "source-replay"
 	if transientBuildFailure(baseline, run) {

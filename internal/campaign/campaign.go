@@ -214,6 +214,7 @@ func (s *session) cachedSnapshot(f Finding) checkpointFinding {
 }
 
 type session struct {
+	replayCache *replayCache
 	// hiddenFindings holds verdicts the live report omits but the final
 	// checkpoint generation needs.
 	hiddenFindings       []Finding
@@ -325,14 +326,14 @@ func DefaultJobs() int {
 
 func Run(ctx context.Context, cfg Config) (Report, error) {
 	clock := newPhaseClock()
-	report, err := run(ctx, cfg, clock)
+	report, err := run(ctx, cfg, clock, &replayCache{})
 	if !cfg.ReportOnly { // rendering a checkpoint runs none of the phases
 		report.Timings = clock.finish()
 	}
 	return report, err
 }
 
-func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
+func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache) (Report, error) {
 	if cfg.Quiet {
 		cfg.Warn = nil
 	} else if cfg.Warn != nil {
@@ -989,6 +990,8 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 	clock.enterIf(scopedProbeReplays+weakenedProbeReplays != 0, &clock.timings.Probe)
 	probeStart := time.Now()
 	watching := s.watchingHangs()
+	// Only the initial dispatch shares results. Rechecks use s itself.
+	watching.replayCache = cache
 	results := parallel(ctx, cfg.Jobs, len(probeJobs), func(i int) sourceResult {
 		job := probeJobs[i]
 		if len(job.consumers) == 0 {
@@ -1099,7 +1102,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 			})
 		} else {
 			res = s.cachedEdit(job.finding, nil, nil, func() sourceResult {
-				return sourceResult{jobResult: watching.runSource(ctx, job, base)}
+				return watching.runSourceCounted(ctx, job, base)
 			})
 		}
 		sourceProgress.recordScoped(res.finding.Status, inScope)
@@ -1157,7 +1160,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 					item.signalKilled = rechecked.signalKilled
 					item.blameLike(rechecked.jobResult)
 				} else {
-					rechecked := serialSession.runSource(ctx, job, base)
+					rechecked := serialSession.runSourceCounted(ctx, job, base)
 					if ctx.Err() != nil {
 						sourceRecheckProgress.stop()
 						s.finalizePartial(&report, partialState{reached: reached, observed: allObserved, sourceJobs: s.sources[i:], sourceResults: sourceResults[i:]})
@@ -1171,7 +1174,8 @@ func run(ctx context.Context, cfg Config, clock *phaseClock) (Report, error) {
 					item.finding = rechecked.finding
 					item.deadlineExceeded = rechecked.deadlineExceeded
 					item.signalKilled = rechecked.signalKilled
-					item.blameLike(rechecked)
+					item.replays += rechecked.replays
+					item.blameLike(rechecked.jobResult)
 				}
 			}
 			if sourceTimeoutIsKill(item.jobResult) {
@@ -4197,12 +4201,19 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 	if len(job.consumers) == 0 {
 		return jobResult{}
 	}
-	result := jobResult{finding: job.finding}
-	f := &result.finding
 	mode := selector(job.site, job.candidate)
 	if job.site.IsSchemata() {
 		mode = fmt.Sprintf("%d:%d:0:0", job.site.ID, job.arithOp)
 	}
+	if s.canShareReplay(job) {
+		return s.replayCache.do(ctx, s, job, mode)
+	}
+	return s.executeReplay(ctx, job, mode, nil)
+}
+
+func (s *session) executeReplay(ctx context.Context, job probeJob, mode string, entry *replayEntry) jobResult {
+	result := jobResult{finding: job.finding}
+	f := &result.finding
 	f.Evidence = "replayed"
 	replay := func(s *session, bin *consumer) (commandResult, uint64, error) {
 		var trace string
@@ -4248,6 +4259,12 @@ func (s *session) replay(ctx context.Context, job probeJob) jobResult {
 			return result
 		}
 		run, flags, err := replay(s, bin)
+		if entry != nil {
+			entry.orders = append(entry.orders, flags)
+			if !shareableCommand(run) || result.runs != len(entry.orders) {
+				entry.unsafe = true
+			}
+		}
 		if err != nil {
 			result.err = err
 			return result

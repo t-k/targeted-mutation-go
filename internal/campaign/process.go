@@ -178,6 +178,7 @@ func cleanEnvFrom(base []string, caseInsensitive bool, overrides ...string) []st
 	remove := map[string]bool{
 		envKeyLookup("TMT_GO_TRACE", caseInsensitive):           true,
 		envKeyLookup("TMT_GO_MUTATION", caseInsensitive):        true,
+		envKeyLookup("TMT_GO_BATCH_MUTANT", caseInsensitive):    true,
 		envKeyLookup(sourceWitnessEnvironment, caseInsensitive): true,
 	}
 	for _, value := range overrides {

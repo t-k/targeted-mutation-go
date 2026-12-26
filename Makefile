@@ -65,10 +65,15 @@ check-tla:
 	}; \
 	check_neg SourceReplayFalseReject SourceReplay RejectedDoesNotRun; \
 	check_neg SourceReplaySkipViability SourceReplay NoFalseVerdict; \
+	check_neg SourceReplayNoBatchControl SourceReplay NoFalseVerdict; \
 	check_neg CheckpointNoFirstSync Checkpoint CommittedBatchComplete; \
 	check_neg CheckpointEarlyAck Checkpoint AcknowledgedPublishSurvives; \
 	check_neg ProcessSignalsStartRace ProcessSignals ForcedExitNoSurvivor; \
 	check_neg SnapshotSinceOnly Snapshot Parity; \
+	sed 's/ControlOnly = TRUE/ControlOnly = FALSE/' verification/tla/IsolationControlOnly.cfg >"$$dir/Isolation.cfg"; \
+	$(TLA2TOOLS) -workers 2 -metadir "$$dir/Isolation" -config "$$dir/Isolation.cfg" verification/tla/Isolation.tla >"$$dir/Isolation.log" 2>&1 || { cat "$$dir/Isolation.log"; exit 1; }; \
+	echo "Isolation: ok"; \
+	check_neg IsolationControlOnly Isolation NoFalseKill; \
 	check_neg ParallelRecheckNoConfirm ParallelRecheck SerialVerdicts; \
 	check_neg ParallelRecheckDirectSave ParallelRecheck SettledRecordsAreTrue; \
 	check_neg ParallelRecheckTimeoutSave ParallelRecheck SettledRecordsAreTrue; \

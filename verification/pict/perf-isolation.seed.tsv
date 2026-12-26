@@ -1,0 +1,13 @@
+Verdict	Proof	Collision	Crash	Subprocess
+killed	all	none	none	no
+killed	mixed	none	none	no
+killed	empty	none	none	no
+killed	nil	none	none	no
+killed	all	suspect	none	no
+killed	all	changed	none	no
+killed	all	none	attributed	no
+killed	all	none	unknown	no
+killed	all	none	none	yes
+unstable	all	none	none	no
+build-error	all	none	none	no
+timeout	all	none	none	no

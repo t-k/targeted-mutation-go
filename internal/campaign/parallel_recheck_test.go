@@ -530,3 +530,77 @@ func TestParallelRecheckExplainedPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestIsolationPICT(t *testing.T) {
+	for _, row := range loadPICTTable(t, "perf-isolation.tsv", "Verdict", "Proof", "Collision", "Crash", "Subprocess") {
+		t.Run(strings.Join(row, "/"), func(t *testing.T) {
+			c := &collisionLog{isolatedPkgs: map[string]bool{"a": true, "b": row[1] == "all"}}
+			s := &session{cfg: Config{Jobs: 2, TimeoutRecheck: TimeoutRecheckSerial}, collisions: c, subprocessTestedPkgs: map[string]bool{"b": row[4] == "yes"}}
+			pkgs := []string{"a", "b"}
+			if row[1] == "nil" {
+				c.isolatedPkgs = nil
+			}
+			if row[1] == "empty" {
+				pkgs = nil
+			}
+			if row[2] == "suspect" {
+				c.suspect([]string{"TestOther"})
+			}
+			if row[2] == "changed" {
+				c.add(nil, false)
+			}
+			r := sourceResult{jobResult: jobResult{finding: Finding{Status: row[0], Packages: pkgs, Tests: []string{"TestX"}}}}
+			r.provisional = row[0] == "killed"
+			if row[3] == "attributed" {
+				r.culprits = []string{"TestX"}
+			}
+			r.unattributed = row[3] == "unknown"
+			results := []sourceResult{r, {jobResult: jobResult{finding: Finding{Status: "assertion-gap"}}}}
+			calls := 0
+			err := s.recheckParallelResults(t.Context(), 0, results, func(int) recheckJob { return recheckJob{rerun: func(*session) sourceResult { calls++; return r }} })
+			skip := strings.Join(row, "/") == "killed/all/none/none/no"
+			if err != nil || results[0].provisional || (calls == 0) != (skip || row[0] == "timeout") || (s.countTimeoutRechecks(results) == 1) != (row[0] == "timeout") {
+				t.Fatalf("calls=%d result=%+v err=%v", calls, results[0], err)
+			}
+		})
+	}
+}
+
+func TestIsolationLateCollision(t *testing.T) {
+	s := &session{cfg: Config{Jobs: 2}, collisions: &collisionLog{isolatedPkgs: map[string]bool{"pure": true}}}
+	results := make([]sourceResult, 2)
+	for i, pkg := range []string{"pure", "other"} {
+		results[i].finding = Finding{Status: "killed", Packages: []string{pkg}, Tests: []string{"Test" + pkg}}
+		results[i].provisional = true
+	}
+	var order []int
+	err := s.recheckParallelResults(t.Context(), 0, results, func(i int) recheckJob {
+		return recheckJob{rerun: func(*session) sourceResult {
+			order = append(order, i)
+			return sourceResult{jobResult: jobResult{finding: Finding{Status: "assertion-gap"}}}
+		}}
+	})
+	if err != nil || !slices.Equal(order, []int{1, 0}) {
+		t.Fatalf("order=%v err=%v", order, err)
+	}
+}
+
+func TestLateCollisionBudget(t *testing.T) {
+	s := session{cfg: Config{Jobs: 3, RerunLimit: time.Nanosecond}, collisions: &collisionLog{isolatedPkgs: map[string]bool{"p": true}}}
+	rs := make([]sourceResult, 3)
+	for i, p := range []string{"p", "p", "other"} {
+		rs[i].finding = Finding{Status: "killed", Packages: []string{p}, Tests: []string{"TestA"}}
+	}
+	calls := 0
+	err := s.recheckParallelResults(t.Context(), 0, rs, func(int) recheckJob {
+		return recheckJob{rerun: func(*session) sourceResult {
+			calls++
+			var r sourceResult
+			r.finding.Status = "source-survivor"
+			return r
+		}}
+	})
+	if err != nil || calls != 2 || rs[1].finding.Status != "unstable" {
+		t.Fatalf("calls=%d status=%s err=%v", calls, rs[1].finding.Status, err)
+	}
+}

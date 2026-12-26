@@ -1,0 +1,5 @@
+Verdict: killed, unstable, build-error, timeout
+Proof: all, mixed, empty, nil
+Collision: none, suspect, changed
+Crash: none, attributed, unknown
+Subprocess: no, yes
