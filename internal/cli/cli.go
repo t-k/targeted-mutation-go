@@ -758,12 +758,14 @@ func (f reportFile) write(render func(io.Writer, string) error) error {
 		if err != nil {
 			return false, err
 		}
-		if !info.Mode().IsRegular() || f.initial == nil || !os.SameFile(info, f.initial) {
+		if !info.Mode().IsRegular() || f.initial == nil || !os.SameFile(info, f.initial) ||
+			info.Size() != f.initial.Size() || !info.ModTime().Equal(f.initial.ModTime()) {
 			return false, errors.New("report destination changed or aliases another output")
 		}
 		return true, nil
 	}
-	if _, err := check(); err != nil {
+	initialExists, err := check()
+	if err != nil {
 		return err
 	}
 	perm := os.FileMode(0644)
@@ -786,6 +788,13 @@ func (f reportFile) write(render func(io.Writer, string) error) error {
 	exists, err := check()
 	if err != nil {
 		return err
+	}
+	if !initialExists {
+		if exists {
+			return errors.New("report destination changed or aliases another output")
+		}
+		// Link publishes the complete file only if the name is still free.
+		return root.Link(name, base)
 	}
 	if !exists {
 		// Link publishes the complete file only if the name is still free.
