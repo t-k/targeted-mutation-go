@@ -132,7 +132,7 @@ func jointCandidates(results []sourceResult) (pkgs []string, timeouts map[string
 		if r.err != nil {
 			return nil, nil
 		}
-		if r.finding.Status != "timeout" || r.resumed || r.serial || r.stoppedHung || r.timedOutPkg == "" {
+		if r.finding.Status != "timeout" || r.resumed || r.serial || r.stoppedHung || r.signalKilled || r.timedOutPkg == "" {
 			continue
 		}
 		timeouts[r.timedOutPkg] = append(timeouts[r.timedOutPkg], i)
@@ -205,7 +205,7 @@ func (j *jointRun) confirm(ctx context.Context, workers int, timeouts []int, res
 			r, again := &results[i], reruns[at]
 			r.runs += again.runs
 			r.replays += again.replays
-			if !steady || again.err != nil || again.timedOutPkg != j.pkg || !again.timedOutKilled && !j.isKill(again.jobResult) {
+			if !steady || again.err != nil || again.signalKilled || again.timedOutPkg != j.pkg || !again.timedOutKilled && !j.isKill(again.jobResult) {
 				continue
 			}
 			again.runs, again.replays, again.skipped = r.runs, r.replays, r.skipped

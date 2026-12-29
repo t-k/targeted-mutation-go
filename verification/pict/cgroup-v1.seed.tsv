@@ -1,0 +1,5 @@
+Controller	Root	Parent	Child
+memory	unlimited	missing	200
+combined	600	300	800
+other	unlimited	300	200
+memory	unlimited	missing	unlimited

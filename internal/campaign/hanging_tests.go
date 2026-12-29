@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/t-k/targeted-mutation-go/internal/target"
 )
 
 // The limit of a test package follows from the duration of all its tests, so one fast
@@ -462,32 +464,107 @@ type controlResult struct {
 
 // serialRecheck returns the session that evaluates the timeout r without other workers.
 // It is not safe for concurrent use.
-func (s *session) serialRecheck(ctx context.Context, r jobResult, inventory map[string][]string) *session {
+func (s *session) serialRecheck(ctx context.Context, r jobResult, inventory map[string][]string, source *sourceJob) *session {
 	serial := s.serialSession()
-	serial.focus = s.focusOn(r, inventory, func(pkg string, names []string, limit time.Duration) (time.Duration, bool) {
+	if r.finding.Evidence != "source-replay" {
+		source = nil
+	}
+	control := s.serialControl(ctx, inventory, source)
+	serial.focus = s.focusOn(r, inventory, control)
+	// The measured control may have lengthened the adaptive timeout.
+	if f := serial.focus; f != nil {
+		if _, ok := control(f.pkg, topLevelTests(r.finding.Tests), f.limit); !ok {
+			serial.focus = nil
+		}
+	}
+	return serial
+}
+
+// serialControl is shared by serial kill and timeout rechecks. A control that
+// skipped a test or ran different subtests cannot justify a narrower replay.
+func (s *session) serialControl(ctx context.Context, inventory map[string][]string, source *sourceJob) focusControl {
+	return func(pkg string, names []string, limit time.Duration) (time.Duration, bool) {
+		if pkg == "" || len(s.virtualDirs) != 0 {
+			return 0, false
+		}
 		pattern := exactTestsPattern(names)
-		key := pkg + "\x00" + pattern
+		failfast := s.useFailfast(pkg)
+		var path string
+		var propagate bool
+		if source != nil {
+			failfast = s.useFailfastForPatterns([]string{pkg})
+			propagate = s.subprocessTestedPkgs[source.pkgPath]
+			switch {
+			case source.edit == nil:
+				path = source.replacement.Path
+			case propagate || len(s.testOverlays) != 0 || source.pkgPath == "":
+				path = source.edit.File
+			default:
+				// Plain edits overlay the original bytes. No child build can
+				// observe which file of this package carried the overlay.
+				path = "package:" + source.pkgPath
+			}
+		}
+		key := fmt.Sprintf("%s\x00%s\x00%t\x00%d\x00%t\x00%t\x00%s", pkg, pattern, failfast, limit, source != nil, propagate, path)
 		if known, ok := s.controls.results[key]; ok {
 			return known.elapsed, known.ok
 		}
-		bin, known := s.controls.binaries[pkg]
-		if !known {
-			// The scratch directory goes away with the campaign. Without a binary the
-			// whole package decides, which also reports what is wrong with it.
-			bin, _, _ = s.unmutatedTestBinary(ctx, pkg)
-			s.controls.binaries[pkg] = bin
+		expected := inventoryOf(inventory[pkg], names)
+		for _, name := range names {
+			if !slices.Contains(expected, "pass:"+name) {
+				return 0, false
+			}
 		}
-		if bin == nil {
-			return 0, false
-		}
-		alone := *serial
+		alone := s.serialSession()
 		alone.cfg.Timeout = limit
-		run := alone.runBinaryOptions(ctx, bin, "", "", pattern, false)
-		result := controlResult{run.elapsed, run.kind == "passed" && sameInventory(run.events, inventoryOf(inventory[pkg], names))}
+		alone.cfg.TestRun = pattern
+		var result controlResult
+		if source != nil {
+			result = alone.sourceControl(ctx, *source, pkg, expected)
+		} else {
+			bin, known := s.controls.binaries[pkg]
+			if !known {
+				// The campaign owns the scratch directory and the binary.
+				bin, _, _ = s.unmutatedTestBinary(ctx, pkg)
+				s.controls.binaries[pkg] = bin
+			}
+			if bin == nil {
+				return 0, false
+			}
+			run := alone.runBinaryOptions(ctx, bin, "", "", pattern, failfast)
+			result = controlResult{run.elapsed, run.kind == "passed" && !run.signalKilled && sameInventory(run.events, expected)}
+		}
 		s.controls.results[key] = result
 		return result.elapsed, result.ok
-	})
-	return serial
+	}
+}
+
+// Match the source replay's go test flags, overlay and child-build
+// environment, replacing the edited file with its original contents.
+func (s *session) sourceControl(ctx context.Context, job sourceJob, pkg string, expected []string) controlResult {
+	dir, err := os.MkdirTemp(s.scratch, "source-control-")
+	if err != nil {
+		return controlResult{}
+	}
+	defer os.RemoveAll(dir)
+	files := s.testOverlays
+	if job.edit != nil {
+		files = slices.Concat(files, []target.Replacement{{Path: job.edit.File, Data: job.source}})
+	} else if path := job.replacement.Path; path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return controlResult{}
+		}
+		files = slices.Concat(files, []target.Replacement{{Path: path, Data: data}})
+	}
+	overlay, err := makeOverlay(dir, files)
+	if err != nil {
+		return controlResult{}
+	}
+	serial := s.individualSession()
+	serial.propagateOverlay = s.subprocessTestedPkgs[job.pkgPath]
+	run := serial.runWithInfraRetries(ctx, "source control", func() commandResult { return serial.goTestMutant(ctx, overlay, pkg) })
+	return controlResult{run.pkgElapsed[pkg], run.kind == "passed" && !run.signalKilled && run.packages[pkg] == "pass" && sameInventory(run.inventory[pkg], expected)}
 }
 
 // replayFocused runs only the tests that hung, if this session has such a focus. ran is
@@ -502,7 +579,7 @@ func (s *session) replayFocused(job probeJob, replay func(*session, *consumer) (
 		return commandResult{}, false, nil
 	}
 	run, flags, err := replay(s.focus.narrow(s), job.consumers[at])
-	return run, err == nil && run.kind == "timeout" && (run.deadlineExceeded || run.usedUp("", s.focus.limit)) && flags&24 == 24, err
+	return run, err == nil && !run.signalKilled && run.kind == "timeout" && (run.deadlineExceeded || run.usedUp("", s.focus.limit)) && flags&24 == 24, err
 }
 
 // goTestFocused does the same for a source edit. runs is the number of runs.
@@ -511,7 +588,7 @@ func (s *session) goTestFocused(ctx context.Context, overlay string, selected []
 		return commandResult{}, 0, false
 	}
 	run = s.focus.narrow(s).goTestMutant(ctx, overlay, s.focus.pkg)
-	return run, 1, run.kind == "timeout" && run.testTimedOut && run.usedUp(s.focus.pkg, s.focus.limit)
+	return run, 1, !run.signalKilled && run.kind == "timeout" && run.testTimedOut && run.usedUp(s.focus.pkg, s.focus.limit)
 }
 
 // A note about timeouts needs at least this much waiting, and this share of the run.

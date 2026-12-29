@@ -103,7 +103,7 @@ func (s *session) probeSourceJob(job probeJob, f Finding) (sourceJob, bool) {
 	if job.candidate.Kind == "margin" || !ok {
 		return sourceJob{}, false
 	}
-	edit := target.Edit{File: site.File, Start: site.Start, End: site.End, Before: site.Expression, After: "(" + f.Mutation + ")"}
+	edit := target.Edit{Site: site, File: site.File, Start: site.Start, End: site.End, Before: site.Expression, After: "(" + f.Mutation + ")"}
 	return sourceJob{source: data, edit: &edit, finding: f, pkgPath: s.sitePkgs[site.ID]}, true
 }
 

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,31 +30,41 @@ func cgroupLimit(root, proc fs.FS) int64 {
 		}
 		return n
 	}
-	dir := "/"
+	v1, v2 := "/", "/"
 	data, _ := fs.ReadFile(proc, "self/cgroup")
 	for line := range strings.SplitSeq(string(data), "\n") {
-		if value, ok := strings.CutPrefix(line, "0::/"); ok {
-			dir = path.Clean("/" + value)
-			break
+		id, rest, _ := strings.Cut(line, ":")
+		controllers, dir, ok := strings.Cut(rest, ":")
+		if !ok || !path.IsAbs(dir) {
+			continue
+		}
+		if id == "0" && controllers == "" {
+			v2 = path.Clean(dir)
+		}
+		if slices.Contains(strings.Split(controllers, ","), "memory") {
+			v1 = path.Clean(dir)
 		}
 	}
-	var limit int64
-	for {
-		n := read(path.Join(strings.TrimPrefix(dir, "/"), "memory.max"))
-		if n > 0 && (limit == 0 || n < limit) {
-			limit = n
+	minimum := func(dir, root, file string) int64 {
+		var limit int64
+		for {
+			n := read(path.Join(root, strings.TrimPrefix(dir, "/"), file))
+			if n > 0 && (limit == 0 || n < limit) {
+				limit = n
+			}
+			if dir == "/" {
+				return limit
+			}
+			dir = path.Dir(dir)
 		}
-		if dir == "/" {
-			break
-		}
-		dir = path.Dir(dir)
 	}
-	if limit == 0 {
-		limit = read("memory/memory.limit_in_bytes")
-		// cgroup v1 reports an unlimited value near MaxInt64.
-		if limit >= 1<<60 {
-			return 0
-		}
+	if limit := minimum(v2, "", "memory.max"); limit != 0 {
+		return limit
+	}
+	limit := minimum(v1, "memory", "memory.limit_in_bytes")
+	// cgroup v1 reports an unlimited value near MaxInt64.
+	if limit >= 1<<60 {
+		return 0
 	}
 	return limit
 }

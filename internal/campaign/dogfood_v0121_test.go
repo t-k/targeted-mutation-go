@@ -251,8 +251,8 @@ func TestLeakedCrashIsConfirmedWithItsLauncher(t *testing.T) {
 		var pattern string
 		survived := sourceResult{jobResult: jobResult{finding: Finding{ID: "leak", Status: "assertion-gap"}}}
 		if err := (&session{cfg: Config{Jobs: 2}, collisions: s.collisions}).confirmKill(t.Context(), &r, recheckJob{
-			confirm: func(s *session) sourceResult { pattern = s.cfg.TestRun; return survived },
-			rerun:   func(*session) sourceResult { return survived },
+			control: passingControl, confirm: func(s *session) sourceResult { pattern = s.cfg.TestRun; return survived },
+			rerun: func(*session) sourceResult { return survived },
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -322,7 +322,7 @@ func TestCrashDoesNotIncriminateWaitingTests(t *testing.T) {
 					serial = passes
 				}
 				return recheckJob{finding: Finding{ID: results[i].finding.ID, File: "a.go", Line: 1},
-					confirm: func(*session) sourceResult { return sourceResult{jobResult: jobResult{finding: serial}} },
+					control: passingControl, confirm: func(*session) sourceResult { return sourceResult{jobResult: jobResult{finding: serial}} },
 					rerun: func(*session) sourceResult {
 						reruns++
 						return sourceResult{jobResult: jobResult{finding: serial}}
@@ -389,7 +389,7 @@ func TestExplainedKillsHaveARerunLimit(t *testing.T) {
 			began := time.Now()
 			if err := s.recheckParallelResults(t.Context(), 0, results, func(i int) recheckJob {
 				return recheckJob{finding: candidates[i],
-					confirm: func(*session) sourceResult {
+					control: passingControl, confirm: func(*session) sourceResult {
 						if tests[i] == "TestSlow" {
 							time.Sleep(minConfirmBudget)
 							return killedBy("", "", "TestSlow")
@@ -513,7 +513,7 @@ func TestKilledFindingsDoNotNameColliders(t *testing.T) {
 	results := []sourceResult{both, killedBy("crash", ""), killedBy("alone", "", "TestShared")}
 	if err := s.recheckParallelResults(t.Context(), time.Minute, results, func(i int) recheckJob {
 		confirmed := []sourceResult{killedBy("both", "", "TestSplit", "TestSplit/x"), killedBy("crash", ""), killedBy("alone", "", "TestShared")}[i]
-		return recheckJob{finding: Finding{ID: confirmed.finding.ID, File: "a.go", Line: 1}, confirm: func(*session) sourceResult { return confirmed }}
+		return recheckJob{finding: Finding{ID: confirmed.finding.ID, File: "a.go", Line: 1}, control: passingControl, confirm: func(*session) sourceResult { return confirmed }}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +531,7 @@ func TestKilledFindingsDoNotNameColliders(t *testing.T) {
 	s.collisions.suspect([]string{"TestShared"})
 	results = []sourceResult{killedBy("a", "", "TestA"), killedBy("b", "", "TestB"), killedBy("both", "", "TestShared/y", "TestSplit")}
 	if err := s.recheckParallelResults(t.Context(), 0, results, func(i int) recheckJob {
-		return recheckJob{confirm: func(*session) sourceResult {
+		return recheckJob{control: passingControl, confirm: func(*session) sourceResult {
 			time.Sleep(minConfirmBudget)
 			return results[i]
 		}}

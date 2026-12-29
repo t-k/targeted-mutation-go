@@ -29,7 +29,7 @@ type batchKey struct{ scratch, pkg string }
 var sourceBatches sync.Map
 
 func (s *session) sourceBatch(ctx context.Context, job sourceJob, base commandResult) (batchCase, int) {
-	if s.cfg.SourceOnly || job.edit == nil || job.edit.Site != nil || job.edit.StaticNonViable() != "" || s.subprocessTestedPkgs[job.pkgPath] || len(s.sources) == 0 || s.scratch == "" || s.focus != nil || len(s.testOverlays) != 0 || s.weakenedActive {
+	if s.requiresIndividual(job.finding) || s.cfg.SourceOnly || job.edit == nil || job.edit.Site != nil || job.edit.StaticNonViable() != "" || s.subprocessTestedPkgs[job.pkgPath] || len(s.sources) == 0 || s.scratch == "" || s.focus != nil || len(s.testOverlays) != 0 || s.weakenedActive {
 		return batchCase{}, 0
 	}
 	tests := s.relevantTestPackages(job.pkgPath, base)
@@ -68,7 +68,7 @@ func (s *session) buildBatch(ctx context.Context, pkg string, base commandResult
 	}
 	var jobs []sourceJob
 	for _, j := range s.sources {
-		if j.pkgPath == pkg && j.edit != nil && j.edit.Site == nil && j.edit.StaticNonViable() == "" && !s.hasCachedEdit(j.finding, nil, nil) {
+		if j.pkgPath == pkg && j.edit != nil && j.edit.Site == nil && j.edit.StaticNonViable() == "" && !s.requiresIndividual(j.finding) && !s.hasCachedEdit(j.finding, nil, nil) {
 			jobs = append(jobs, j)
 		}
 	}

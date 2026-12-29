@@ -4,6 +4,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/t-k/targeted-mutation-go/internal/campaign"
@@ -153,6 +155,10 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	baselinePath := options.String("baseline", "", "suppress known findings from this baseline file")
 	writeBaselinePath := options.String("write-baseline", "", "save findings from a complete campaign as a baseline")
 	emitTodosPath := options.String("emit-todos", "", "write a Go test skeleton with TODO stubs for unsuppressed gaps (refuses to overwrite)")
+	var reportFiles []reportFile
+	for _, kind := range []string{"json", "jsonl", "sarif", "markdown"} {
+		reportFiles = append(reportFiles, reportFile{format: kind, path: options.String(kind+"-out", "", "also write a "+kind+" report to this file")})
+	}
 	var baselineOutPath *string
 	if isBaselineCmd {
 		baselineOutPath = options.String("out", "", "path to write the baseline file (required for baseline)")
@@ -305,17 +311,19 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		fmt.Fprintln(safeErr, "--baseline, --write-baseline, and --emit-todos require an evaluated campaign")
 		return 1
 	}
+	baselineFlag := "--write-baseline"
 	if isBaselineCmd {
 		if setFlags["baseline"] {
 			fmt.Fprintln(safeErr, "--baseline cannot be used with the baseline command")
 			return 1
 		}
 		*baselinePath = ""
-		if baselineOutPath != nil && *baselineOutPath != "" {
+		if *baselineOutPath != "" {
 			if *writeBaselinePath != "" && *writeBaselinePath != *baselineOutPath {
 				fmt.Fprintln(safeErr, "--out and --write-baseline specify different paths")
 				return 1
 			}
+			baselineFlag = "--out"
 			*writeBaselinePath = *baselineOutPath
 		}
 		if *writeBaselinePath == "" {
@@ -323,6 +331,35 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 			return 1
 		}
 	}
+	cachePath, _ := cachedReportPath(cfg.Dir)
+	paths := []namedPath{
+		{flag: "--config", path: &loadedConfigPath},
+		{flag: "report cache", path: &cachePath},
+		{flag: "--baseline", path: baselinePath},
+		{flag: "--checkpoint", path: &cfg.Checkpoint},
+		{flag: baselineFlag, path: writeBaselinePath},
+		{flag: "--emit-todos", path: emitTodosPath},
+	}
+	for i := range reportFiles {
+		file := &reportFiles[i]
+		paths = append(paths, namedPath{flag: "--" + file.format + "-out", path: file.path, report: file})
+	}
+	if err := validatePaths(paths, out, errOut); err != nil {
+		fmt.Fprintln(safeErr, err)
+		return 1
+	}
+	for _, file := range reportFiles {
+		if *file.path != "" {
+			cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, *file.path)
+		}
+	}
+	defer func() {
+		for _, file := range reportFiles {
+			if file.initial != nil && !file.published {
+				fmt.Fprintf(safeErr, "warning: --%s-out %q was not updated and may contain a previous report\n", file.format, *file.path)
+			}
+		}
+	}()
 	cfg.Patterns = options.Args()
 	if len(cfg.Patterns) == 0 && loadedConfig.hasPatterns {
 		cfg.Patterns = loadedConfig.Patterns
@@ -357,12 +394,10 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		}
 		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, *emitTodosPath)
 	}
-	if !cfg.List && !cfg.ReportOnly {
-		if cachePath, cacheErr := cachedReportPath(cfg.Dir); cacheErr == nil {
-			cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, filepath.Dir(cachePath))
-		}
-	}
 	refreshesReportCache := !cfg.List && !cfg.ReportOnly
+	if refreshesReportCache && cachePath != "" {
+		cfg.ExcludeCheckpointPaths = append(cfg.ExcludeCheckpointPaths, filepath.Dir(cachePath))
+	}
 	if refreshesReportCache {
 		// Drop the previous report before running: if this run fails, is
 		// interrupted before reporting, or cannot be cached, explain must not
@@ -372,6 +407,39 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		}
 	}
 	report, err := run(ctx, cfg)
+	render := func(w io.Writer, kind string) error {
+		switch kind {
+		case "json", "jsonl":
+			return writeStructuredReport(w, kind, report)
+		case "markdown":
+			return reporting.WriteMarkdownWithOptions(w, report, reporting.MarkdownOptions{Summary: *markdownSummary})
+		case "sarif":
+			dir := cfg.Dir
+			if report.ProjectDir != "" {
+				dir = report.ProjectDir
+			}
+			return reporting.WriteSARIF(w, report, findingID, buildSARIFPaths(dir, report.WorkspaceDirs))
+		default:
+			return writeText(w, report, *showNonViable)
+		}
+	}
+	writeReports := func() error {
+		var result error
+		if report.Evaluation != "baseline-failed" || *format != "text" {
+			result = render(out, *format)
+		}
+		for i := range reportFiles {
+			file := &reportFiles[i]
+			if *file.path != "" {
+				if err := file.write(render); err != nil {
+					result = errors.Join(result, fmt.Errorf("--%s-out %q: %w", file.format, *file.path, err))
+				} else {
+					file.published = true
+				}
+			}
+		}
+		return result
+	}
 	// Losing only the final checkpoint leaves a complete report. Render it, but
 	// write nothing that later runs would take for the result of a saved one.
 	var finalErr *campaign.FinalCheckpointError
@@ -379,19 +447,8 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 	if err != nil && finalErr == nil {
 		fmt.Fprintln(safeErr, err)
 		if report.Evaluation == "baseline-failed" {
-			switch *format {
-			case "json", "jsonl":
-				if writeErr := writeStructuredReport(out, *format, report); writeErr != nil {
-					fmt.Fprintln(safeErr, writeErr)
-				}
-			case "markdown":
-				if writeErr := reporting.WriteMarkdown(out, report); writeErr != nil {
-					fmt.Fprintln(safeErr, writeErr)
-				}
-			case "sarif":
-				if writeErr := reporting.WriteSARIF(out, report, findingID, buildSARIFPaths(cfg.Dir, report.WorkspaceDirs)); writeErr != nil {
-					fmt.Fprintln(safeErr, writeErr)
-				}
+			if writeErr := writeReports(); writeErr != nil {
+				fmt.Fprintln(safeErr, writeErr)
 			}
 		}
 		return 1
@@ -489,20 +546,7 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 			}
 		}
 	}
-	switch *format {
-	case "json", "jsonl":
-		err = writeStructuredReport(out, *format, report)
-	case "markdown":
-		err = reporting.WriteMarkdownWithOptions(out, report, reporting.MarkdownOptions{Summary: *markdownSummary})
-	case "sarif":
-		sarifDir := cfg.Dir
-		if report.ProjectDir != "" {
-			sarifDir = report.ProjectDir
-		}
-		err = reporting.WriteSARIF(out, report, findingID, buildSARIFPaths(sarifDir, report.WorkspaceDirs))
-	default:
-		err = writeText(out, report, *showNonViable)
-	}
+	err = writeReports()
 	if err != nil {
 		fmt.Fprintln(safeErr, err)
 	}
@@ -517,6 +561,237 @@ func executeWithRunner(ctx context.Context, args []string, in io.Reader, out, er
 		return 0
 	}
 	return code
+}
+
+type namedPath struct {
+	report *reportFile
+	flag   string
+	path   *string
+}
+
+// Resolve the parent before cleaning the path: link/.. refers to the
+// target's parent. Keep the final component for the no-symlink check.
+func resolveDestination(path string, allowMissingDirs bool) (string, error) {
+	dir, name := filepath.Split(path)
+	if name == "" || name == "." || name == ".." {
+		return "", fmt.Errorf("expected a file path, got %q", path)
+	}
+	if !filepath.IsAbs(dir) && filepath.VolumeName(dir) == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		dir = cwd + string(filepath.Separator) + dir
+	}
+	parent, err := filepath.EvalSymlinks(dir)
+	if allowMissingDirs && errors.Is(err, os.ErrNotExist) {
+		// --emit-todos creates missing directories. Resolve the existing
+		// prefix without cleaning across any symlink.
+		parent, err = resolveDestination(strings.TrimRight(filepath.FromSlash(dir), string(filepath.Separator)), true)
+	}
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, name), nil
+}
+
+func outputInfo(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to replace symlink %q", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %q is not a regular file", path)
+	}
+	return info, nil
+}
+
+// Probe only ambiguous missing names. Case sensitivity can differ between
+// directories on the same host, so an OS-wide default is insufficient.
+func caseAlias(a, b string) (bool, error) {
+	if !strings.EqualFold(a, b) {
+		return false, nil
+	}
+	dir := filepath.Dir(a)
+	probe, err := os.CreateTemp(dir, ".tmt-case-*")
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) || errors.Is(err, os.ErrNotExist) {
+		// The parent cannot be probed. Publication also checks for new aliases.
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(probe.Name())
+	if err := probe.Close(); err != nil {
+		return false, err
+	}
+	other := filepath.Join(filepath.Dir(b), strings.ToUpper(filepath.Base(probe.Name())))
+	info, err := os.Lstat(other)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	original, err := os.Lstat(probe.Name())
+	return err == nil && os.SameFile(original, info), err
+}
+
+// Use the checked paths for both publication and checkpoint exclusions.
+func validatePaths(paths []namedPath, out, errOut io.Writer) error {
+	type destination struct {
+		flag, path string
+		info       os.FileInfo
+	}
+	var seen []destination
+	// Shell redirection may use a different name for the same inode.
+	// Allow stdout and stderr to share a file with one another.
+	for _, stream := range []struct {
+		name   string
+		writer io.Writer
+	}{{"stdout", out}, {"stderr", errOut}} {
+		if file, ok := stream.writer.(*os.File); ok {
+			if info, err := file.Stat(); err == nil && info.Mode().IsRegular() {
+				seen = append(seen, destination{flag: stream.name, info: info})
+			}
+		}
+	}
+	for _, item := range paths {
+		if *item.path == "" {
+			continue
+		}
+		cache := item.flag == "report cache"
+		path, err := resolveDestination(*item.path, item.flag == "--emit-todos" || cache)
+		// An unavailable cache is only a warning.
+		if cache && err != nil {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", item.flag, err)
+		}
+		var info os.FileInfo
+		if item.flag == "--baseline" || item.flag == "--config" || cache || item.flag == "--emit-todos" {
+			// The baseline is read-only. TODO files have their own
+			// no-overwrite check, including dangling symlinks.
+			info, err = os.Stat(path)
+			if cache && err != nil && !errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				err = nil
+			}
+		} else {
+			info, err = outputInfo(path)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", item.flag, err)
+		}
+		for _, prior := range seen {
+			if prior.flag == "--baseline" && item.flag == "--write-baseline" || prior.flag == "--config" && item.flag == "--baseline" {
+				continue
+			}
+			same := prior.path == path || prior.info != nil && info != nil && os.SameFile(prior.info, info)
+			if !same && prior.info == nil && info == nil {
+				same, err = caseAlias(prior.path, path)
+				if err != nil {
+					return fmt.Errorf("%s and %s: %w", prior.flag, item.flag, err)
+				}
+			}
+			if same {
+				return fmt.Errorf("%s and %s refer to the same file %q", prior.flag, item.flag, *item.path)
+			}
+		}
+		if item.report != nil {
+			item.report.initial = info
+			item.report.parent, err = os.Stat(filepath.Dir(path))
+			if err != nil {
+				return fmt.Errorf("%s: %w", item.flag, err)
+			}
+		}
+		*item.path = path
+		seen = append(seen, destination{item.flag, path, info})
+	}
+	return nil
+}
+
+type reportFile struct {
+	format          string
+	path            *string
+	parent, initial os.FileInfo
+	published       bool
+}
+
+// Anchor both the temporary file and publication to the checked directory.
+// A path replacement during rendering cannot redirect either operation.
+func (f reportFile) write(render func(io.Writer, string) error) error {
+	dir, base := filepath.Dir(*f.path), filepath.Base(*f.path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	parent, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if f.parent == nil || !os.SameFile(parent, f.parent) {
+		return errors.New("report parent directory changed")
+	}
+	check := func() (exists bool, err error) {
+		current, err := os.Stat(dir)
+		if err != nil {
+			return false, err
+		}
+		if !os.SameFile(current, parent) {
+			return false, errors.New("report parent directory changed")
+		}
+		info, err := root.Lstat(base)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.Mode().IsRegular() || f.initial == nil || !os.SameFile(info, f.initial) {
+			return false, errors.New("report destination changed or aliases another output")
+		}
+		return true, nil
+	}
+	if _, err := check(); err != nil {
+		return err
+	}
+	perm := os.FileMode(0644)
+	if f.initial != nil {
+		perm = f.initial.Mode().Perm()
+	}
+	name := ".tmt-report-" + rand.Text()
+	tmp, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(name)
+	err = render(tmp, f.format)
+	if err == nil && f.initial != nil {
+		err = tmp.Chmod(perm)
+	}
+	if err := errors.Join(err, tmp.Close()); err != nil {
+		return err
+	}
+	exists, err := check()
+	if err != nil {
+		return err
+	}
+	if !exists {
+		// Link publishes the complete file only if the name is still free.
+		return root.Link(name, base)
+	}
+	return root.Rename(name, base)
 }
 
 // relativeTo returns path relative to dir, or path itself if that is impossible.

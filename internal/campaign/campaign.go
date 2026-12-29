@@ -195,7 +195,8 @@ type checkpointFinding struct {
 	ProvisionalUnchanged bool   `json:"provisional_unchanged,omitempty"`
 	// ParallelKill marks a kill seen while other workers were running and not
 	// settled yet. A run that resumes it still has to confirm it serially.
-	ParallelKill bool `json:"parallel_kill,omitempty"`
+	ParallelKill bool   `json:"parallel_kill,omitempty"`
+	FailedPkg    string `json:"failed_pkg,omitempty"`
 	// Unattributed and Leaked keep what is known about the crash behind a
 	// ParallelKill for the run that confirms it.
 	Unattributed bool     `json:"unattributed,omitempty"`
@@ -280,6 +281,7 @@ type session struct {
 	// hiddenFindings holds verdicts the live report omits but the final
 	// checkpoint generation needs.
 	hiddenFindings       []Finding
+	auditCorrections     map[string]Finding
 	cfg                  Config
 	env                  goEnvironment
 	scratch              string
@@ -1082,7 +1084,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 		res := s.cachedEdit(job.finding, job.site, job.consumers, func() sourceResult {
 			return watching.confirmSubprocessSurvivor(ctx, job, probeResult(watching.replay(ctx, job)), base)
 		})
-		probeProgress.recordScoped(res.finding.Status, inScope)
+		probeProgress.recordEvaluation(res, inScope)
 		return res
 	})
 	probeProgress.stop()
@@ -1116,7 +1118,8 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 		}
 		if item.finding.Status == "timeout" && !item.resumed && s.cfg.rechecksTimeouts() {
 			if s.cfg.Jobs > 1 && !item.serial {
-				serialSession := s.serialRecheck(ctx, item.jobResult, base.inventory)
+				edit, _ := s.probeSourceJob(probeJobs[i], item.finding)
+				serialSession := s.serialRecheck(ctx, item.jobResult, base.inventory, &edit)
 				confirmed := serialSession.confirmSubprocessSurvivor(ctx, probeJobs[i], probeResult(serialSession.replay(ctx, probeJobs[i])), base)
 				rechecked := confirmed.jobResult
 				item.replays += confirmed.replays
@@ -1133,6 +1136,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 				}
 				item.jobResult = rechecked
 			}
+			item.rejectSignal()
 			if probeTimeoutIsKill(item.jobResult) {
 				item.finding.killByTimeout()
 				item.timedOutKilled = true
@@ -1186,7 +1190,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 				return watching.runSourceCounted(ctx, job, base)
 			})
 		}
-		sourceProgress.recordScoped(res.finding.Status, inScope)
+		sourceProgress.recordEvaluation(res, inScope)
 		return res
 	})
 	sourceProgress.stop()
@@ -1221,7 +1225,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 		job := s.sources[i]
 		if item.finding.Status == "timeout" && !item.resumed && s.cfg.rechecksTimeouts() {
 			if s.cfg.Jobs > 1 && !item.serial {
-				serialSession := s.serialRecheck(ctx, item.jobResult, base.inventory)
+				serialSession := s.serialRecheck(ctx, item.jobResult, base.inventory, &job)
 				if job.edit != nil && job.edit.Site != nil {
 					rechecked := serialSession.runSourceComparison(ctx, job, reached[job.edit.Site.ID], base)
 					if ctx.Err() != nil {
@@ -1261,6 +1265,7 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 					item.blameLike(rechecked.jobResult)
 				}
 			}
+			item.rejectSignal()
 			if sourceTimeoutIsKill(item.jobResult) {
 				item.finding.killByTimeout()
 				item.timedOutKilled = true
@@ -1297,15 +1302,15 @@ func run(ctx context.Context, cfg Config, clock *phaseClock, cache *replayCache)
 		sample := auditSample(s.auditCandidates(probeJobs, results, sourceResults), cfg.Audit)
 		clock.enterIf(len(sample) != 0, &clock.timings.Audit)
 		beforeAuditLen := len(report.Findings)
-		if err := s.auditProbes(ctx, &report, sample, base); err != nil {
+		auditErr := s.auditProbes(ctx, &report, sample, base)
+		allObserved = append(allObserved, report.Findings[beforeAuditLen:]...)
+		s.applyAuditCorrections(&report, allObserved)
+		if auditErr != nil {
 			if ctx.Err() != nil {
 				s.finalizePartial(&report, partialState{reached: reached, observed: allObserved})
 				return report, nil
 			}
-			return report, err
-		}
-		for _, added := range report.Findings[beforeAuditLen:] {
-			allObserved = append(allObserved, added)
+			return report, auditErr
 		}
 	}
 	if len(previous) != 0 {
@@ -1760,14 +1765,14 @@ func (s *session) finalizeWeakenedMidDispatch(report *Report, reached [][]*consu
 // mutant only if the activated value actually changed (activatedChanged);
 // otherwise the slowdown came from elsewhere and the verdict stays timeout.
 func probeTimeoutIsKill(r jobResult) bool {
-	return r.finding.Status == "timeout" && r.activatedChanged && r.deadlineExceeded
+	return r.activatedChanged && sourceTimeoutIsKill(r)
 }
 
 // sourceTimeoutIsKill decides the same for a serial source replay. The source
 // edit is compiled into the binary and is the only difference from the passing
 // baseline, so exceeding the deadline is attributed to the mutant.
 func sourceTimeoutIsKill(r jobResult) bool {
-	return r.finding.Status == "timeout" && r.deadlineExceeded
+	return r.finding.Status == "timeout" && r.deadlineExceeded && !r.signalKilled
 }
 
 type finishOptions struct {
@@ -2771,7 +2776,14 @@ func (s *session) markInterrupted(report *Report) {
 	if s.journal == nil || s.journal.OnlyEarlierRuns() {
 		return
 	}
-	if err := s.journal.MarkGenerationWithMeta(checkpointReportMeta(report)); err != nil && s.cfg.Warn != nil {
+	var err error
+	if len(s.auditCorrections) > 0 {
+		// Invalidated cache records can no longer reconstruct this report.
+		err = s.publishFinalCheckpoint(report)
+	} else {
+		err = s.journal.MarkGenerationWithMeta(checkpointReportMeta(report))
+	}
+	if err != nil && s.cfg.Warn != nil {
 		fmt.Fprintf(s.cfg.Warn, "warning: could not save the number of unevaluated candidates to checkpoint %s: %v\n", s.cfg.Checkpoint, err)
 	}
 }
@@ -3027,6 +3039,7 @@ type prepareOutcome struct {
 	kind               string
 	elapsed            time.Duration
 	failedTests        []string
+	failureLines       []string
 	timedOutTests      []string
 	panicLines         []string
 	onlyInBaseline     []string
@@ -3168,6 +3181,7 @@ func (s *session) prepare(ctx context.Context, base commandResult, instrTimeout 
 				kind:          kind,
 				elapsed:       run.elapsed,
 				failedTests:   slices.Clone(run.failed),
+				failureLines:  slices.Clone(run.pkgFailureLines[""]),
 				timedOutTests: timedOutTests,
 				panicLines:    slices.Clone(run.pkgPanicLines[""]),
 				detail:        run.detail,
@@ -3657,6 +3671,7 @@ func (s *session) buildInstrumentedBaselineFailure(outcomes []prepareOutcome, li
 			Detail:             detailSummary,
 			Hint:               hint,
 			FailedTests:        slices.Clone(o.failedTests),
+			FailureLines:       slices.Clone(o.failureLines),
 			TimedOutTests:      slices.Clone(o.timedOutTests),
 			PanicLines:         slices.Clone(o.panicLines),
 			OnlyInBaseline:     slices.Clone(o.onlyInBaseline),
@@ -4218,6 +4233,15 @@ func (s *session) plan(report *Report, consumers [][]*consumer, allObserved *[]F
 			if !s.enabled(job.finding) {
 				continue
 			}
+			if s.requiresIndividual(job.finding) {
+				edit, ok := s.probeSourceJob(job, job.finding)
+				if !ok {
+					return nil, fmt.Errorf("cannot replay rejected probe %s as a source edit", job.finding.ID)
+				}
+				edit.finding.Status, edit.finding.Evidence, edit.finding.Detail, edit.finding.Witness = "", "", "", nil
+				s.sources = append(s.sources, edit)
+				continue
+			}
 			if job.predicted && !s.cfg.VerifySurvivors && !s.cfg.Conventional && !s.siteSubprocessTested(site) {
 				if len(reached) > 0 {
 					pkgs := make([]string, 0, len(reached))
@@ -4384,6 +4408,12 @@ func (s *session) executeReplay(ctx context.Context, job probeJob, mode string, 
 		}
 		if err != nil {
 			result.err = err
+			return result
+		}
+		if run.kind == "failed" && run.signalKilled {
+			result.signalKilled = true
+			f.Tests = run.failed
+			result.rejectSignal()
 			return result
 		}
 		if run.kind != "passed" && run.kind != "failed" {

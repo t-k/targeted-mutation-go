@@ -44,18 +44,24 @@ func probeResult(replayed jobResult) sourceResult {
 
 func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reached []*consumer, baseline commandResult) sourceResult {
 	site := job.edit.Site
+	if s.requiresIndividual(job.finding) {
+		return sourceResult{jobResult: s.runIndividualSource(ctx, job, baseline)}
+	}
+	runEdit := func(result sourceResult) sourceResult {
+		result.jobResult = s.runSource(ctx, job, baseline)
+		if s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != TimeoutRecheckNone && sourceTimeoutIsKill(result.jobResult) {
+			result.finding.killByTimeout()
+			result.timedOutKilled = true
+		}
+		return result
+	}
 	if len(reached) == 0 {
 		if site != nil && site.IsSchemata() && !s.cfg.VerifySurvivors && !s.cfg.Conventional && !s.subprocessTestedPkgs[job.pkgPath] {
 			f := job.finding
 			f.Status, f.Evidence = "source-survivor", "observed"
 			return sourceResult{jobResult: jobResult{finding: f}, skipped: 1}
 		}
-		res := sourceResult{jobResult: s.runSource(ctx, job, baseline)}
-		if res.finding.Status == "timeout" && res.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			res.finding.killByTimeout()
-			res.timedOutKilled = true
-		}
-		return res
+		return runEdit(sourceResult{})
 	}
 	var probe probeJob
 	var result sourceResult
@@ -117,41 +123,27 @@ func (s *session) runSourceComparison(ctx context.Context, job sourceJob, reache
 			result.finding.Detail = appendDetail(result.finding.Detail, subprocessSurvivorNote+" (not source-verified: GOFLAGS cannot carry the overlay path)")
 			return result
 		}
-		replays := result.replays
-		result.jobResult = s.runSource(ctx, job, baseline)
-		result.replays = replays
-		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			result.finding.killByTimeout()
-			result.timedOutKilled = true
-		}
-		return result
+		return runEdit(result)
 	}
 	switch result.finding.Status {
 	case "source-survivor", "killed":
 	case "timeout":
-		if s.cfg.TimeoutRecheck == "none" {
+		if replayed.signalKilled {
+			result.rejectSignal()
 			return result
 		}
-		if replayed.activatedChanged && replayed.deadlineExceeded && s.cfg.Jobs == 1 {
+		if s.cfg.TimeoutRecheck == TimeoutRecheckNone || s.cfg.Jobs > 1 {
+			return result
+		}
+		if probeTimeoutIsKill(replayed) {
 			result.finding.killByTimeout()
 			result.timedOutKilled = true
 			return result
 		}
-		if s.cfg.Jobs > 1 {
-			return result
-		}
-		result.jobResult = s.runSource(ctx, job, baseline)
-		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 {
-			result.finding.killByTimeout()
-			result.timedOutKilled = true
-		}
+		return runEdit(result)
 	default:
 		// An unconfirmed probe verdict must be resolved using the actual edit.
-		result.jobResult = s.runSource(ctx, job, baseline)
-		if result.finding.Status == "timeout" && result.deadlineExceeded && s.cfg.Jobs == 1 && s.cfg.TimeoutRecheck != "none" {
-			result.finding.killByTimeout()
-			result.timedOutKilled = true
-		}
+		return runEdit(result)
 	}
 	return result
 }
@@ -417,6 +409,13 @@ func (s *session) sourceVerdict(result jobResult, job sourceJob, baseline, run c
 	f := &result.finding
 	f.Evidence = "source-replay"
 	result.signalKilled = run.signalKilled
+	// Reject external termination before a transient build failure can be
+	// reclassified as a test failure or a timeout can become a kill.
+	if run.signalKilled && (run.kind == "failed" || run.kind == "build-error" || run.kind == "timeout") {
+		f.Tests = run.failed
+		result.rejectSignal()
+		return result
+	}
 	if transientBuildFailure(baseline, run) {
 		if len(run.failed) != 0 {
 			run.kind = "failed"

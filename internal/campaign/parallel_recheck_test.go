@@ -96,7 +96,7 @@ func TestParallelRecheckPICT(t *testing.T) {
 				}
 			}
 			if err := s.recheckParallelResults(t.Context(), time.Second, results, func(int) recheckJob {
-				return recheckJob{finding: candidate, confirm: serially(&confirms), rerun: serially(&reruns)}
+				return recheckJob{finding: candidate, control: passingControl, confirm: serially(&confirms), rerun: serially(&reruns)}
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -206,7 +206,7 @@ func TestNotSelected(t *testing.T) { t.Fatal("only the tests in question may run
 			var confirmed, rerun []int
 			err = s.recheckParallelResults(t.Context(), 0, results, func(i int) recheckJob {
 				return recheckJob{
-					confirm: func(*session) sourceResult {
+					control: passingControl, confirm: func(*session) sourceResult {
 						confirmed = append(confirmed, i)
 						time.Sleep(minConfirmBudget) // the first one uses the budget up
 						return sourceResult{jobResult: jobResult{finding: results[i].finding}}
@@ -260,7 +260,7 @@ func learnsFromUnchangedVerdict(t *testing.T, passed string) {
 	}
 	if err := s.recheckParallelResults(t.Context(), 0, results, func(i int) recheckJob {
 		return recheckJob{
-			confirm: func(*session) sourceResult {
+			control: passingControl, confirm: func(*session) sourceResult {
 				time.Sleep(minConfirmBudget)
 				return sourceResult{jobResult: jobResult{finding: Finding{Status: passed}}} // TestShared alone passes
 			},
@@ -286,7 +286,7 @@ func TestParallelRecheckReportsUncheckedTests(t *testing.T) {
 		results = append(results, sourceResult{jobResult: jobResult{finding: Finding{ID: test, Status: "killed", Tests: []string{test}}, failedPkg: "example.org/missing"}})
 	}
 	if err := s.recheckParallelResults(t.Context(), 0, results, func(i int) recheckJob {
-		return recheckJob{confirm: func(*session) sourceResult {
+		return recheckJob{control: passingControl, confirm: func(*session) sourceResult {
 			time.Sleep(minConfirmBudget)
 			return sourceResult{jobResult: jobResult{finding: results[i].finding}}
 		}}
@@ -364,7 +364,7 @@ func TestParallelRecheckSettlesOnlyCheckedKills(t *testing.T) {
 					time.Sleep(minConfirmBudget)
 					return sourceResult{jobResult: jobResult{finding: results[i].finding}}
 				}
-				return recheckJob{finding: candidates[i], confirm: confirm, rerun: confirm}
+				return recheckJob{finding: candidates[i], control: passingControl, confirm: confirm, rerun: confirm}
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -491,7 +491,7 @@ func TestParallelRecheckCount(t *testing.T) {
 		}
 		count := 0
 		err := s.recheckParallelResults(t.Context(), time.Hour, results, func(i int) recheckJob {
-			return recheckJob{confirm: func(*session) sourceResult {
+			return recheckJob{control: passingControl, confirm: func(*session) sourceResult {
 				count++
 				return results[i]
 			}}
@@ -668,3 +668,6 @@ func TestRealSignalRecheck(t *testing.T) {
 		}
 	}
 }
+
+// Synthetic recheck jobs model a selection that passes without a mutant.
+func passingControl(string, []string, time.Duration) (time.Duration, bool) { return 0, true }

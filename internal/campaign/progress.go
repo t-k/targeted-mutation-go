@@ -149,6 +149,11 @@ func (c *progressCounters) add(status string) {
 }
 
 type progressTracker struct {
+	measured atomic.Int64
+	// Only the ticker goroutine updates the moving average.
+	lastSample    time.Time
+	lastCount     int64
+	rate          float64
 	out           io.Writer
 	phase         string
 	total         int
@@ -164,6 +169,7 @@ type progressTracker struct {
 
 func newProgressTracker(out io.Writer, phase string, scopedTotal, weakenedTotal int) *progressTracker {
 	return &progressTracker{
+		lastSample:    time.Now(),
 		out:           out,
 		phase:         phase,
 		total:         scopedTotal + weakenedTotal,
@@ -189,6 +195,43 @@ func startSplitProgress(out io.Writer, phase string, scopedTotal, weakenedTotal 
 
 func (p *progressTracker) record(status string) {
 	p.recordScoped(status, true)
+	if p != nil {
+		p.measured.Add(1)
+	}
+}
+
+func (p *progressTracker) recordEvaluation(res sourceResult, inScope bool) {
+	p.recordScoped(res.finding.Status, inScope)
+	// Checkpoint hits and shared probe replays cost no new test runs.
+	if p != nil && !res.resumed && (res.runs > 0 || res.replays > 0) {
+		p.measured.Add(1)
+	}
+}
+
+func (p *progressTracker) lineAt(now time.Time) string {
+	line := p.formatLine()
+	completed := p.measured.Load()
+	// Include the wait for the first real completion in the initial rate.
+	if completed == 0 {
+		return line
+	}
+	if elapsed := now.Sub(p.lastSample).Seconds(); elapsed > 0 {
+		sample := float64(completed-p.lastCount) / elapsed
+		if p.rate == 0 {
+			p.rate = sample
+		} else {
+			p.rate += 0.25 * (sample - p.rate)
+		}
+		p.lastCount, p.lastSample = completed, now
+	}
+	remaining := int64(p.total) - p.all.completed.Load()
+	if remaining > 0 && p.rate > 0 {
+		eta := float64(remaining) / p.rate * float64(time.Second)
+		if eta < float64(1<<63) {
+			line += "; ETA ~" + formatETA(time.Duration(eta))
+		}
+	}
+	return line
 }
 
 func (p *progressTracker) recordScoped(status string, inScope bool) {
@@ -255,8 +298,8 @@ func (p *progressTracker) loop() {
 		select {
 		case <-p.done:
 			return
-		case <-ticker.C:
-			fmt.Fprintln(p.out, p.formatLine())
+		case now := <-ticker.C:
+			fmt.Fprintln(p.out, p.lineAt(now))
 		}
 	}
 }

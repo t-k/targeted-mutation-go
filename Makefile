@@ -42,7 +42,7 @@ check-mutants:
 # Needs a tla2tools wrapper (java -jar tla2tools.jar "$$@") on PATH.
 check-tla:
 	@set -e; dir="$$(mktemp -d)"; trap 'rm -rf "$$dir"' EXIT; \
-	for model in Campaign SourceReplay Checkpoint Snapshot ProcessCleanup ProcessSignals ReviewV099Witness Suggestion SourceWitness Weakened ParallelRecheck FocusedRecheck DeferredBaseline; do \
+	for model in Campaign SourceReplay Checkpoint Snapshot ProcessCleanup ProcessSignals ReviewV099Witness Suggestion SourceWitness Weakened ParallelRecheck FocusedRecheck KillRecovery DeferredBaseline; do \
 		$(TLA2TOOLS) -workers 2 -metadir "$$dir/$$model" verification/tla/$$model.tla >"$$dir/$$model.log" 2>&1 || { cat "$$dir/$$model.log"; echo "TLC failed: $$model"; exit 1; }; \
 		echo "$$model: ok"; \
 	done; \
@@ -86,6 +86,13 @@ check-tla:
 	check_neg ParallelRecheckMeanControl ParallelRecheck LoadNeverKills; \
 	check_neg ParallelRecheckJointByDefault ParallelRecheck SerialVerdicts; \
 	check_neg ParallelRecheckJointSave ParallelRecheck SettledRecordsAreTrue; \
+	check_neg KillRecoveryNoControl KillRecovery NoFalseConfirmation; \
+	check_neg KillRecoveryNoFirstInvalidation KillRecovery NoRejectedReuse; \
+	check_neg KillRecoveryNoInvalidation KillRecovery NoRejectedReuse; \
+	check_neg KillRecoveryConflatedDeadline KillRecovery OwnDeadlineDecides; \
+	check_neg KillRecoveryExternalTimeout KillRecovery NoSignalConfirmation; \
+	check_neg KillRecoveryNoSourceControl KillRecovery CorrectedVerdict; \
+	check_neg KillRecoveryStaleReport KillRecovery NoStaleCompletion; \
 	check_neg FocusedRecheckNoControl FocusedRecheck NoFalseTimeoutKill; \
 	check_neg FocusedRecheckNoFallback FocusedRecheck NoMissedHang; \
 	check_neg FocusedRecheckParallelKill FocusedRecheck NoFalseTimeoutKill; \

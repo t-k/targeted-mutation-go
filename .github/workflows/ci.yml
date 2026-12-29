@@ -90,7 +90,7 @@ jobs:
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum --check
           java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc" verification/tla/Campaign.tla
           java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-source" verification/tla/SourceReplay.tla
-          for model in Checkpoint Snapshot ProcessCleanup ProcessSignals ReviewV099Witness Suggestion SourceWitness Weakened ParallelRecheck FocusedRecheck DeferredBaseline; do
+          for model in Checkpoint Snapshot ProcessCleanup ProcessSignals ReviewV099Witness Suggestion SourceWitness Weakened ParallelRecheck FocusedRecheck KillRecovery DeferredBaseline; do
             java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-$model" "verification/tla/$model.tla"
           done
           java -Xmx1g -jar "$RUNNER_TEMP/tla2tools.jar" -workers 2 -metadir "$RUNNER_TEMP/tlc-one-candidate" -config verification/tla/DeferredBaselineOneCandidate.cfg verification/tla/DeferredBaseline.tla
@@ -128,6 +128,13 @@ jobs:
           check_neg ParallelRecheckMeanControl ParallelRecheck LoadNeverKills
           check_neg ParallelRecheckJointByDefault ParallelRecheck SerialVerdicts
           check_neg ParallelRecheckJointSave ParallelRecheck SettledRecordsAreTrue
+          check_neg KillRecoveryNoControl KillRecovery NoFalseConfirmation
+          check_neg KillRecoveryNoFirstInvalidation KillRecovery NoRejectedReuse
+          check_neg KillRecoveryNoInvalidation KillRecovery NoRejectedReuse
+          check_neg KillRecoveryConflatedDeadline KillRecovery OwnDeadlineDecides
+          check_neg KillRecoveryExternalTimeout KillRecovery NoSignalConfirmation
+          check_neg KillRecoveryNoSourceControl KillRecovery CorrectedVerdict
+          check_neg KillRecoveryStaleReport KillRecovery NoStaleCompletion
           check_neg FocusedRecheckNoControl FocusedRecheck NoFalseTimeoutKill
           check_neg FocusedRecheckNoFallback FocusedRecheck NoMissedHang
           check_neg FocusedRecheckParallelKill FocusedRecheck NoFalseTimeoutKill

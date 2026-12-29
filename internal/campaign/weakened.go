@@ -950,6 +950,7 @@ func (s *session) previousCandidates(allObserved []Finding, changed target.Scope
 		}
 	}
 	var result []previousCandidate
+	seenSource := make(map[string]bool)
 	for _, site := range s.sites {
 		if site.String || site.IsSchemata() || changed.Contains(site.File, site.StartLine, site.EndLine) {
 			continue
@@ -974,13 +975,21 @@ func (s *session) previousCandidates(allObserved []Finding, changed target.Scope
 				}
 				f = job.finding
 			}
+			if s.requiresIndividual(f) {
+				// An audit can reject a probe after planning, before a resumed
+				// campaign has added its source form to s.sources.
+				if edit, ok := s.probeSourceJob(job, f); ok {
+					seenSource[f.ID] = true
+					result = append(result, previousCandidate{finding: f, source: &edit})
+				}
+				continue
+			}
 			result = append(result, previousCandidate{finding: f, probe: &job})
 		}
 	}
-	seenSource := make(map[string]bool)
 	for i := range s.sources {
 		job := &s.sources[i]
-		if job.edit == nil {
+		if job.edit == nil || seenSource[job.finding.ID] {
 			continue
 		}
 		if f, ok := survivors[job.finding.ID]; ok {

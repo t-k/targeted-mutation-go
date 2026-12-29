@@ -8,6 +8,7 @@ tests that must kill it, so the check stays fast without running whole packages.
 Pass mutant names as arguments to check only those. $GO selects the go command.
 """
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -18,8 +19,55 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 
+
+def check_mutant_names():
+    """Check the literal before Python silently overwrites duplicate entries."""
+    tree = ast.parse(Path(__file__).read_text())
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "mutants" for t in stmt.targets):
+            names = {}
+            for key in stmt.value.keys:
+                name = ast.literal_eval(key)
+                if name in names:
+                    raise SystemExit(f"duplicate mutant {name!r} on lines {names[name]} and {key.lineno}")
+                names[name] = key.lineno
+            return
+    raise SystemExit("mutant registry not found")
+
+
+check_mutant_names()
+
+
 # name: (file, package, -run pattern or None for every test, before, after)
 mutants = {
+    "serial kill: a failing control requires the full selection": (
+        "internal/campaign/parallel_recheck.go", "./internal/campaign", "^TestConfirmKillNeedsStandaloneControl$",
+        "if !ok {\n\t\t\treturn s.rerunSerially(ctx, r, job)", "if !ok && false {\n\t\t\treturn s.rerunSerially(ctx, r, job)",
+    ),
+    "audit: a disagreement invalidates the cached verdict": (
+        "internal/campaign/audit.go", "./internal/campaign", "^TestAuditDisagreementResume$",
+        "if s.journal != nil {", "if false {",
+    ),
+    "audit: comparison edits are auditable": (
+        "internal/campaign/audit.go", "./internal/campaign", "^TestAuditComparisonEdits$",
+        "(!sourceCompleted[i].batched && job.edit.Site == nil)", "(!sourceCompleted[i].batched && (job.edit.Site == nil || !job.edit.Site.IsSchemata()))",
+    ),
+    "memory: v1 checks the process hierarchy": (
+        "internal/campaign/memory_limit.go", "./internal/campaign", "^TestCgroupV1Hierarchy$",
+        'v1 = path.Clean(dir)', 'v1 = "/"',
+    ),
+    "progress: smooth measured throughput": (
+        "internal/campaign/progress.go", "./internal/campaign", "^TestProgressMeasuredETA$",
+        "0.25 * (sample - p.rate)", "sample - p.rate",
+    ),
+    "baseline: retain instrumented failure lines": (
+        "internal/campaign/campaign.go", "./internal/campaign", "^TestInstrumentedFailureLines$",
+        "slices.Clone(o.failureLines)", "nil",
+    ),
+    "outputs: detect hard link aliases": (
+        "internal/cli/cli.go", "./internal/cli", "^TestOutputPathCollisions$",
+        "os.SameFile(prior.info, info)", "false",
+    ),
     "profile: neutral operands are left out": (
         "internal/target/targeted_edits.go", "./internal/target", "^TestTargetedCatalogue$",
         "return e.isNumericConstant(y, 0) && (", "return false && (",
@@ -527,7 +575,7 @@ mutants = {
         "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
         "run.kind == \"passed\" && ", "",
     ),
-    "the control runs the tests of the baseline": (
+    "joint: the control runs the tests of the baseline": (
         "internal/campaign/joint_recheck.go", "./internal/campaign", "^TestJointRecheckPICT$",
         " && sameInventory(run.events, j.inventory)", "",
     ),
@@ -583,17 +631,17 @@ mutants = {
         "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedRecheckPICT$",
         "if len(names) >= len(", "if len(names) > len(",
     ),
-    "the control runs the tests of the baseline": (
+    "focused: the control runs the tests of the baseline": (
         "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^skips_alone,probe$",
-        "run.kind == \"passed\" && sameInventory(", "run.kind == \"passed\" || sameInventory(",
+        "run.kind == \"passed\" && !run.signalKilled && sameInventory(", "run.kind == \"passed\" && !run.signalKilled || sameInventory(",
     ),
     "a focused replay that ends decides nothing": (
         "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^hangs_after_another_test,comparison$",
-        "return run, err == nil && run.kind == \"timeout\" && (run.deadlineExceeded", "return run, err == nil && (true || run.deadlineExceeded",
+        "return run, err == nil && !run.signalKilled && run.kind == \"timeout\" && (run.deadlineExceeded", "return run, err == nil && !run.signalKilled && (true || run.deadlineExceeded",
     ),
     "a focused source run that ends decides nothing": (
         "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedTimeoutRecheck$/^hangs_after_another_test,source$",
-        "return run, 1, run.kind == \"timeout\" && run.testTimedOut &&", "return run, 1, true || run.testTimedOut &&",
+        "return run, 1, !run.signalKilled && run.kind == \"timeout\" && run.testTimedOut &&", "return run, 1, !run.signalKilled || run.testTimedOut &&",
     ),
     "only rechecked timeouts stop early": (
         "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestWatchingHangs$",
@@ -645,7 +693,7 @@ mutants = {
     ),
     "a test that printed its result does not hang": (
         "internal/campaign/process.go", "./internal/campaign", "^TestWatchedGoTest$",
-        "o.noteReport(testID{event.Package, event.Test}, trimmed)", "",
+        "o.noteReport(testID{event.Package, event.Test}, strings.TrimSpace(event.Output))", "",
     ),
     "a shorter limit does not undercut --timeout": (
         "internal/campaign/hanging_tests.go", "./internal/campaign", "^TestFocusedRecheckPICT$",
@@ -677,7 +725,7 @@ mutants = {
     ),
     "an audit uses the limit of the kill": (
         "internal/campaign/audit.go", "./internal/campaign", "^TestShortenedLimitsInCheckpoints$/^parallel_first,comparison$",
-        "s.focusedOn(candidate.focus).runIndividualSource(", "s.runIndividualSource(",
+        "audit = s.focusedOn(focus)", "audit = s",
     ),
     "an audit after a resumed run uses the limit of the kill": (
         "internal/campaign/campaign.go", "./internal/campaign", "^TestShortenedLimitsInCheckpoints$/^parallel_first,probe$",

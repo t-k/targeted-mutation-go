@@ -1,0 +1,4 @@
+Control: pass, fail
+Signal: no, yes
+Package: same, unknown, other
+Full: survive, killed, signal

@@ -55,6 +55,7 @@ type recheckJob struct {
 	site    *target.Site
 	reached []*consumer
 	rerun   func(*session) sourceResult
+	control focusControl
 	confirm func(*session) sourceResult
 	// jointly is rerun with a context of its own, for a run that may be given up.
 	jointly func(context.Context, *session) sourceResult
@@ -510,15 +511,24 @@ func (s *session) serialSession() *session {
 	return &serial
 }
 
-// confirmKill runs only the tests that killed the candidate. If some of them fail
-// again without other workers, the kill stands and rests on those; otherwise the
-// whole candidate is evaluated again.
+// confirmKill narrows a serial replay only after the same selection has
+// passed without a mutant. Otherwise it repeats the original selection.
 func (s *session) confirmKill(ctx context.Context, r *sourceResult, job recheckJob) error {
 	names := r.accused()
 	// A --test filter with subtests cannot be narrowed to top-level names.
-	if job.confirm != nil && !strings.Contains(s.cfg.TestRun, "/") && !s.collisions.explains(names) {
+	if job.confirm != nil && job.control != nil && !strings.Contains(s.cfg.TestRun, "/") && !s.collisions.explains(names) {
+		_, ok := job.control(r.failedPkg, names, s.cfg.Timeout)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !ok {
+			return s.rerunSerially(ctx, r, job)
+		}
 		narrowed := s.serialSession()
 		narrowed.cfg.TestRun = exactTestsPattern(names)
+		// Source replay falls back to testPatterns without a dependency
+		// map. A broader pattern can disable failfast for this package.
+		narrowed.resolvedTestPatterns = []string{r.failedPkg}
 		confirmed := job.confirm(narrowed)
 		if ctx.Err() != nil {
 			return nil
@@ -526,7 +536,12 @@ func (s *session) confirmKill(ctx context.Context, r *sourceResult, job recheckJ
 		if confirmed.err != nil {
 			return confirmed.err
 		}
-		if confirmed.finding.Status == "killed" {
+		// A signal can interrupt the process after a failure was printed.
+		// Only the full replay can settle this verdict.
+		if confirmed.signalKilled {
+			return s.rerunSerially(ctx, r, job)
+		}
+		if confirmed.finding.Status == "killed" && (confirmed.failedPkg == "" || confirmed.failedPkg == r.failedPkg) {
 			r.serial = true
 			if len(confirmed.finding.Tests) != 0 {
 				r.finding.Tests = confirmed.finding.Tests
@@ -554,6 +569,15 @@ func exactTestsPattern(names []string) string {
 	return "^(" + strings.Join(quoted, "|") + ")$"
 }
 
+// A process may print a test failure before it is killed. Its exit
+// cannot confirm a mutation or disprove an earlier verdict.
+func (r *jobResult) rejectSignal() {
+	if r.signalKilled && r.finding.Status != "error" {
+		r.finding.Status = "error"
+		r.finding.Detail = appendDetail(r.finding.Detail, "test process terminated by signal during replay")
+	}
+}
+
 // rerunSerially evaluates the candidate again and adopts the result.
 func (s *session) rerunSerially(ctx context.Context, r *sourceResult, job recheckJob) error {
 	again := job.rerun(s.serialSession())
@@ -563,6 +587,7 @@ func (s *session) rerunSerially(ctx context.Context, r *sourceResult, job rechec
 	if again.err != nil {
 		return again.err
 	}
+	again.rejectSignal()
 	if collided(r.finding, again.finding) {
 		// A test that also fails serially is evidence against the mutant.
 		s.collisions.add(slices.DeleteFunc(slices.Clone(r.colliders()), func(name string) bool {
@@ -628,11 +653,12 @@ func (s *session) probeRecheck(ctx context.Context, job probeJob, result sourceR
 	replay := func(ctx context.Context, s *session) sourceResult {
 		return s.confirmSubprocessSurvivor(ctx, job, probeResult(s.replay(ctx, job)), base)
 	}
-	recheck := recheckJob{finding: job.finding, site: job.site, reached: job.consumers, jointly: replay,
+	recheck := recheckJob{control: s.serialControl(ctx, base.inventory, nil), finding: job.finding, site: job.site, reached: job.consumers, jointly: replay,
 		rerun: func(s *session) sourceResult { return replay(ctx, s) }}
 	if edit, ok := s.probeSourceJob(job, result.finding); ok && result.finding.Evidence == "source-replay" {
+		recheck.control = s.serialControl(ctx, base.inventory, &edit)
 		recheck.confirm = func(s *session) sourceResult {
-			return sourceResult{jobResult: s.withTestPackage(edit.pkgPath, result.failedPkg).runSource(ctx, edit, base)}
+			return sourceResult{jobResult: s.withTestPackage(edit.pkgPath, result.failedPkg).runIndividualSource(ctx, edit, base)}
 		}
 	} else if pkgs := result.finding.Packages; len(pkgs) != 0 {
 		// The replay stops at the package that kills the mutant.
@@ -645,11 +671,13 @@ func (s *session) probeRecheck(ctx context.Context, job probeJob, result sourceR
 
 func (s *session) sourceRecheck(ctx context.Context, job sourceJob, reached [][]*consumer, result sourceResult, base commandResult) recheckJob {
 	runSource := func(s *session) sourceResult { return s.runSourceCounted(ctx, job, base) }
-	recheck := recheckJob{finding: job.finding, rerun: runSource}
+	recheck := recheckJob{control: s.serialControl(ctx, base.inventory, &job), finding: job.finding, rerun: runSource}
 	recheck.jointly = func(ctx context.Context, s *session) sourceResult {
 		return s.runSourceCounted(ctx, job, base)
 	}
-	recheck.confirm = func(s *session) sourceResult { return runSource(s.withTestPackage(job.pkgPath, result.failedPkg)) }
+	recheck.confirm = func(s *session) sourceResult {
+		return sourceResult{jobResult: s.withTestPackage(job.pkgPath, result.failedPkg).runIndividualSource(ctx, job, base)}
+	}
 	if job.edit == nil || job.edit.Site == nil {
 		return recheck
 	}
@@ -659,8 +687,15 @@ func (s *session) sourceRecheck(ctx context.Context, job sourceJob, reached [][]
 	}
 	recheck.rerun = func(s *session) sourceResult { return recheck.jointly(ctx, s) }
 	if pkgs := result.finding.Packages; result.finding.Evidence == "replayed" && len(pkgs) != 0 {
+		recheck.control = s.serialControl(ctx, base.inventory, nil)
 		recheck.confirm = func(s *session) sourceResult {
-			return s.runSourceComparison(ctx, job, consumersOf(recheck.reached, pkgs[len(pkgs)-1]), base)
+			// A probe survivor can still need a source replay for subprocess tests.
+			confirmed := s.withTestPackage(job.pkgPath, result.failedPkg).runSourceComparison(ctx, job, consumersOf(recheck.reached, pkgs[len(pkgs)-1]), base)
+			if confirmed.finding.Evidence == "source-replay" {
+				// The binary control did not cover this change of execution mode.
+				return sourceResult{jobResult: jobResult{err: confirmed.err}}
+			}
+			return confirmed
 		}
 	}
 	return recheck

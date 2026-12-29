@@ -1,0 +1,6 @@
+Mode	Signal	Deadline	Changed
+probe	none	met	yes
+source	none	met	no
+probe	external	met	yes
+source	external	met	yes
+probe	none	met	no

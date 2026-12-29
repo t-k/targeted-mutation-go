@@ -677,3 +677,167 @@ func appendFile(t *testing.T, path, contents string) {
 		t.Fatal(err)
 	}
 }
+
+func TestJournalInvalidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit")
+	j, err := Open[string](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Put("key", "wrong"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Put("key:parallel-kill", "provisional"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Put("key2", "other"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := j.Invalidate("key"); err != nil {
+			t.Fatal(err)
+		}
+		if !j.Invalidated("key") || j.Invalidated("other") {
+			t.Fatal("lost invalidation")
+		}
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open[string](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if !j.Invalidated("key") {
+		t.Fatal("lost invalidation on restart")
+	}
+	if _, ok := j.Get("key:parallel-kill"); ok {
+		t.Fatal("provisional kill survived invalidation")
+	}
+	if _, ok := j.Get("key"); ok {
+		t.Fatal("reused invalidated value")
+	}
+	if got, err := ReadAll[string](path); err != nil || len(got) != 1 || got[0] != "other" {
+		t.Fatal(got, err)
+	}
+	if err := j.Put("key", "corrected"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadAll[string](path); err != nil || len(got) != 2 || got[1] != "corrected" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestJournalInvalidationAfterReplacement(t *testing.T) {
+	for _, key := range []string{"key", "key:parallel-kill"} {
+		t.Run(key, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "journal")
+			j, err := Open[string](path, "fp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			for _, value := range []string{"first", "replacement"} {
+				if err := j.Put(key, value); err != nil {
+					t.Fatal(err)
+				}
+				if err := j.Invalidate("key"); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := j.Get(key); ok {
+					t.Error("retained", value)
+				}
+				size := j.size
+				if err := j.Invalidate("key"); err != nil || j.size != size {
+					t.Fatal("redundant invalidation", err)
+				}
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open[string](path, "fp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			if _, ok := reopened.Get(key); ok || !reopened.Invalidated("key") {
+				t.Fatal("lost second invalidation on restart")
+			}
+		})
+	}
+}
+
+func TestJournalInvalidationOnlyGeneration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checkpoint")
+	j, err := Open[string](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Put("edit:x:1", "old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.PublishFinal([]struct{ Key, Result string }{{"item", "completed"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open[string](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if !j.OnlyEarlierRuns() {
+		t.Fatal("unexpected current work")
+	}
+	if err := j.Touch("edit:x:1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Invalidate("edit:x"); err != nil {
+		t.Fatal(err)
+	}
+	if j.OnlyEarlierRuns() {
+		t.Error("lost the current generation's invalidation")
+	}
+	got, _, status, err := ReadLatestWithStatus[string](path)
+	if err != nil || len(got) != 1 || got[0] != "completed" || status.Committed {
+		t.Fatal(got, status, err)
+	}
+	if err := j.PublishFinal([]struct{ Key, Result string }{{"item", "corrected"}}); err != nil {
+		t.Fatal(err)
+	}
+	got, _, status, err = ReadLatestWithStatus[string](path)
+	if err != nil || len(got) != 1 || got[0] != "corrected" || !status.Committed {
+		t.Fatal(got, status, err)
+	}
+}
+
+func TestJournalInvalidationNested(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checkpoint")
+	j, err := Open[string](path, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	for _, key := range []string{"edit:x:1:parallel", "edit:x:11", "edit:xx", "edit:x:1"} {
+		if err := j.Put(key, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := j.Invalidate("edit:x:1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Put("edit:x:1:parallel", "replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadAll[string](path); err != nil || strings.Join(got, ",") != "edit:x:11,edit:xx,replacement" {
+		t.Fatal(got, err)
+	}
+	if err := j.Invalidate("edit:x"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadAll[string](path); err != nil || strings.Join(got, ",") != "edit:xx" {
+		t.Fatal(got, err)
+	}
+}

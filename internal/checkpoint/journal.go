@@ -56,15 +56,18 @@ type journalWriter interface {
 // Journal owns an exclusive file lock until Close. Values must support a JSON
 // round trip. Get returns independent values and can run concurrently with Put.
 type Journal[T any] struct {
-	mu        sync.RWMutex
-	file      *os.File
-	writer    journalWriter
-	size      int64
-	gen       int
-	results   map[string]json.RawMessage
-	recordGen map[string]int
-	failure   error
-	tornTail  bool
+	mu              sync.RWMutex
+	file            *os.File
+	writer          journalWriter
+	size            int64
+	gen             int
+	results         map[string]json.RawMessage
+	recordGen       map[string]int
+	invalidated     map[string]bool
+	groups          groupIndex
+	invalidationGen int
+	failure         error
+	tornTail        bool
 }
 
 // RecoveredTornTail reports whether opening the journal discarded an
@@ -73,6 +76,46 @@ func (j *Journal[T]) RecoveredTornTail() bool {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	return j.tornTail
+}
+
+func (r record) validInvalidation() bool {
+	return validText(r.Key) && r.Gen > 0 && len(r.Result) == 0 && len(r.Meta) == 0
+}
+
+// Index proper colon-delimited ancestors. Exact keys already have a
+// direct lookup in the result map. Removing a group also unlinks its
+// members from every other ancestor, including after a replacement.
+type groupIndex map[string]map[string]struct{}
+
+func (g groupIndex) add(key string) {
+	for i := range key {
+		if key[i] == ':' {
+			group := key[:i]
+			if g[group] == nil {
+				g[group] = make(map[string]struct{})
+			}
+			g[group][key] = struct{}{}
+		}
+	}
+}
+
+func (g groupIndex) discard(group string, remove func(string)) {
+	drop := func(key string) {
+		remove(key)
+		for i := range key {
+			if key[i] == ':' {
+				members := g[key[:i]]
+				delete(members, key)
+				if len(members) == 0 {
+					delete(g, key[:i])
+				}
+			}
+		}
+	}
+	drop(group)
+	for key := range g[group] {
+		drop(key)
+	}
 }
 
 func (r record) validReport() bool {
@@ -195,6 +238,7 @@ func OpenOrResetWithMetadata[T any](path, fingerprint string, metadata map[strin
 
 func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) error {
 	j.writer = j.file
+	j.groups = make(groupIndex)
 	info, err := j.file.Stat()
 	if err != nil {
 		return err
@@ -270,6 +314,12 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 			if _, err := decodeResult[T](r.Result); err != nil {
 				return fmt.Errorf("%w: result type on line %d: %v", ErrCorrupt, lineNumber, err)
 			}
+		case "invalidate":
+			if !r.validInvalidation() {
+				return fmt.Errorf("%w: malformed invalidation on line %d", ErrCorrupt, lineNumber)
+			}
+			j.discard(r.Key)
+			maxGen = max(maxGen, r.Gen)
 		case "ref":
 			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 || len(r.Meta) != 0 {
 				return fmt.Errorf("%w: malformed ref record on line %d", ErrCorrupt, lineNumber)
@@ -297,6 +347,7 @@ func (j *Journal[T]) restore(fingerprint string, metadata map[string]string) err
 					return fmt.Errorf("%w: more than %d results", ErrCorrupt, maxResults)
 				}
 				j.results[r.Key] = r.Result
+				j.groups.add(r.Key)
 			}
 			if r.Gen > j.recordGen[r.Key] {
 				j.recordGen[r.Key] = r.Gen
@@ -382,6 +433,8 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 	}
 	seen := make(map[string]json.RawMessage)
 	var keyOrder []string
+	groups := make(groupIndex)
+	var lastInvalidation int
 	type reportEntry struct {
 		key  string
 		data json.RawMessage
@@ -391,7 +444,7 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 	records := recordReader{reader: reader}
 	// A newer ref must not hide a key from the last committed cache if
 	// the subsequent publish tears before writing its marker.
-	type keyGeneration struct{ latest, committed int }
+	type keyGeneration struct{ latest, committed, index int }
 	keyGens := make(map[string]keyGeneration)
 	trackKey := func(key string, gen int) {
 		g := keyGens[key]
@@ -426,6 +479,19 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: result type on line %d: %v", path, ErrCorrupt, lineNumber, err)
 			}
 			reportEntries = append(reportEntries, reportEntry{key: r.Key, data: r.Result, gen: r.Gen})
+		case "invalidate":
+			if !r.validInvalidation() {
+				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed invalidation on line %d", path, ErrCorrupt, lineNumber)
+			}
+			groups.discard(r.Key, func(key string) {
+				if g, ok := keyGens[key]; ok {
+					keyOrder[g.index] = "" // Preserve the order of surviving keys.
+					delete(keyGens, key)
+					delete(seen, key)
+				}
+			})
+			lastInvalidation = max(lastInvalidation, r.Gen)
+			maxGen = max(maxGen, r.Gen)
 		case "ref":
 			if !validText(r.Key) || len(r.Result) != 0 || r.Gen <= 0 || len(r.Meta) != 0 {
 				return nil, nil, fmt.Errorf("checkpoint %s: %w: malformed ref record on line %d", path, ErrCorrupt, lineNumber)
@@ -451,6 +517,8 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 					return nil, nil, fmt.Errorf("checkpoint %s: %w: more than %d results", path, ErrCorrupt, maxResults)
 				}
 				seen[r.Key] = r.Result
+				groups.add(r.Key)
+				keyGens[r.Key] = keyGeneration{index: len(keyOrder)}
 				keyOrder = append(keyOrder, r.Key)
 			}
 			trackKey(r.Key, r.Gen)
@@ -465,6 +533,20 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		// Even a complete report line without its marker is an interrupted publish.
 		status.TornTail = records.torn
 		status.Committed = maxGen > 0 && records.lastCommit == maxGen && !records.torn && records.maxReport <= maxGen
+	}
+	// An audit may have discarded the last current ref just before a crash.
+	// Fall back for display only, after computing the latest completion status.
+	if lastInvalidation == maxGen && records.lastCommit > 0 && maxGen > records.lastCommit {
+		hasCurrent := false
+		for _, g := range keyGens {
+			if g.latest == maxGen {
+				hasCurrent = true
+				break
+			}
+		}
+		if !hasCurrent {
+			maxGen = records.lastCommit
+		}
 	}
 	if records.torn && records.lastCommit > 0 {
 		maxGen = records.lastCommit
@@ -497,6 +579,9 @@ func readWithMetadataStatus[T any](path string, latestOnly bool, status *LatestS
 		}
 	}
 	for _, key := range keyOrder {
+		if key == "" {
+			continue
+		}
 		if g := keyGens[key]; latestOnly && g.latest != maxGen && g.committed != maxGen {
 			continue
 		}
@@ -577,6 +662,59 @@ func syncParent(path string) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
+// Invalidated reports whether a group ever lost its original verdict. Later
+// results for the group must still use the independent evaluation path.
+func (j *Journal[T]) Invalidated(key string) bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.invalidated[key]
+}
+
+func (j *Journal[T]) discard(key string) {
+	if j.invalidated == nil {
+		j.invalidated = make(map[string]bool)
+	}
+	j.invalidated[key] = true
+	j.groups.discard(key, func(k string) {
+		delete(j.results, k)
+		delete(j.recordGen, k)
+	})
+}
+
+// Invalidate durably drops key and its colon-delimited descendants. A later
+// Put can replace the rejected result without rewriting a published report.
+func (j *Journal[T]) Invalidate(key string) error {
+	if !validText(key) {
+		return errors.New("invalid checkpoint invalidation key")
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.file == nil {
+		return os.ErrClosed
+	}
+	if j.failure != nil {
+		return j.failure
+	}
+	if _, exact := j.results[key]; j.invalidated[key] && !exact && len(j.groups[key]) == 0 {
+		return nil
+	}
+	line, err := json.Marshal(record{Kind: "invalidate", Key: key, Gen: j.gen})
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	if j.size+int64(len(line)) > maxFileSize {
+		return errors.New("checkpoint capacity exceeded")
+	}
+	if err := j.persist(line); err != nil {
+		j.failure = fmt.Errorf("persist checkpoint invalidation: %w", err)
+		return j.failure
+	}
+	j.discard(key)
+	j.invalidationGen = j.gen
+	return nil
+}
+
 // Get returns a fresh decoding of a completed result.
 func (j *Journal[T]) Get(key string) (T, bool) {
 	j.mu.RLock()
@@ -654,6 +792,7 @@ func (j *Journal[T]) Put(key string, result T) error {
 		return j.failure
 	}
 	j.results[key] = data
+	j.groups.add(key)
 	j.recordGen[key] = j.gen
 	return nil
 }
@@ -694,6 +833,9 @@ func (j *Journal[T]) Touch(key string) error {
 func (j *Journal[T]) OnlyEarlierRuns() bool {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
+	if j.invalidationGen == j.gen {
+		return false
+	}
 	if j.gen == 1 && len(j.results) == 0 {
 		return false // a new journal
 	}
@@ -897,5 +1039,6 @@ func (j *Journal[T]) Close() error {
 	j.file = nil
 	j.writer = nil
 	j.results = nil
+	j.groups = nil
 	return err
 }

@@ -13,3 +13,5 @@ other-tests	hangs	2	runs
 short	hangs	2	runs
 fails-alone	hangs	2	runs
 steady	hangs	1	runs
+steady	signal	2	runs
+steady	promoted-signal	2	runs

@@ -185,7 +185,7 @@ func validMetadataKey(key string) bool {
 	return len(key) <= 256 && utf8.ValidString(key) && !strings.ContainsFunc(key, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
-const checkpointFingerprintVersion = "tmt-go-checkpoint-v6"
+const checkpointFingerprintVersion = "tmt-go-checkpoint-v7"
 
 func (s *session) campaignFingerprint(ctx context.Context, journalPath string) (string, map[string]string, error) {
 	state := sha256.New()
@@ -442,7 +442,14 @@ func (s *session) cachedEditKey(f Finding, site *target.Site, reached []*consume
 		}
 		slices.SortFunc(trace, func(a, b observation) int { return strings.Compare(a.Package, b.Package) })
 	}
-	return stableHash(f.ID, s.baselineKey, trace)
+	return editGroup(f) + ":" + stableHash(f.ID, s.baselineKey, trace)
+}
+
+func editGroup(f Finding) string { return "edit:" + f.ID }
+
+func (s *session) requiresIndividual(f Finding) bool {
+	_, rejected := s.auditCorrections[f.ID]
+	return rejected || s.journal != nil && s.journal.Invalidated(editGroup(f))
 }
 
 // verdictKey separates the verdicts of runs that may confirm a timeout with the limit of
@@ -506,7 +513,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		}
 		// The record does not tell which of several tests crashed.
 		unattributed := saved.Unattributed || strings.HasPrefix(restored.Detail, crashKillDetail) && len(topLevelTests(restored.Tests)) > 1
-		return sourceResult{jobResult: jobResult{finding: restored, leaked: saved.Leaked, unattributed: unattributed, focus: saved.Focus.run()}, batched: saved.Batched, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
+		return sourceResult{jobResult: jobResult{finding: restored, failedPkg: saved.FailedPkg, leaked: saved.Leaked, unattributed: unattributed, focus: saved.Focus.run()}, batched: saved.Batched, resumed: true, provisional: saved.ParallelKill, timedOutKilled: isTimeoutKill(restored)}
 	}
 	result := run()
 	if cacheableResult(result.jobResult, result.timedOutKilled) {
@@ -515,6 +522,7 @@ func (s *session) cachedEdit(f Finding, site *target.Site, reached []*consumer, 
 		entry.Batched = result.batched
 		if s.cfg.Jobs > 1 && result.finding.Status == "killed" {
 			result.provisional, entry.ParallelKill = true, true
+			entry.FailedPkg = result.failedPkg
 			entry.Unattributed, entry.Leaked = result.unattributed, result.leaked
 			key = provisionalKillKey(key)
 		}

@@ -409,7 +409,7 @@ func TestCheckpointInputOptionsNormalizeAndNameTheMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if baseMeta["fingerprint_version"] != "tmt-go-checkpoint-v6" {
+	if baseMeta["fingerprint_version"] != "tmt-go-checkpoint-v7" {
 		t.Errorf("fingerprint_version = %q", baseMeta["fingerprint_version"])
 	}
 	p.cfg.CheckpointInclude = []string{"../outside/more.txt", outside, "../outside/"}

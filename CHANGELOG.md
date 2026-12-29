@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0] - 2026-12-29
+
+- Write JSON, JSONL, SARIF and Markdown reports from one campaign with `--json-out`, `--jsonl-out`, `--sarif-out` and `--markdown-out`. The CLI checks for conflicting destinations and warns when a failed run leaves an earlier report in place.
+- Confirm narrowed replays with unmutated tests under the same execution mode and timeout. A signal during the full replay leaves the verdict incomplete.
+- Correct audited verdicts in the current report and invalidate rejected checkpoint entries. Resumed campaigns evaluate those candidates as individual source edits. Checkpoint fingerprint v7 separates the new per-edit keys from older caches. Use a fresh path or `--checkpoint-reset-on-mismatch` to resume work with the new format. Older versions cannot read checkpoints containing invalidation records.
+- Respect cgroup v1 memory limits inherited from parent groups.
+
 ## [0.14.0] - 2026-12-26
 
 ### Added

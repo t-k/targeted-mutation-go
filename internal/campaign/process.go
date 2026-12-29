@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/t-k/targeted-mutation-go/internal/target"
@@ -311,6 +312,7 @@ func runCommandWatched(ctx context.Context, limit, grace time.Duration, isolateN
 		runCtxErr = outcome.leaderCtxErr
 		parentCtxErr = outcome.leaderParentErr
 	}
+	cancelRan := outcome.cancelRan
 	graceExited := outcome.graceExited
 	forcedKill := outcome.forcedKill
 	graceUnknown := outcome.graceUnknown
@@ -328,8 +330,16 @@ func runCommandWatched(ctx context.Context, limit, grace time.Duration, isolateN
 	deadlineExceeded := stoppedHung || runCtxErr == context.DeadlineExceeded && parentCtxErr == nil
 	testTimedOut := output.timedOut && !output.buildFailed
 	exitCode := 0
+	// Cancellation can itself produce a signaled wait status. Keep independent
+	// evidence from go test, including a child killed before our deadline.
+	stoppedByUs := deadlineExceeded && cancelRan
+	signalKilled := output.signalKilled
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
+		if exitCode < 0 && !stoppedByUs {
+			status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
+			signalKilled = signalKilled || !output.crashed || ok && status.Signal() == syscall.SIGKILL
+		}
 	}
 	observedEnd := endTime
 	if deadlineExceeded && limit > 0 {
@@ -343,7 +353,7 @@ func runCommandWatched(ctx context.Context, limit, grace time.Duration, isolateN
 	result := commandResult{detail: output.detail(), workDir: output.workDir, limitPanics: output.limitPanics, failed: output.failed, tests: output.tests, events: output.events, inventory: output.inventory, packages: output.packages,
 		startedPkgs: output.startedPkgs, timedOutPkgs: output.timedOutPkgs, pkgElapsed: output.pkgElapsed, pkgObservedElapsed: pkgObservedElapsed, pkgFailedTests: output.pkgFailedTests, pkgFailureLines: output.pkgFailureLines, pkgPanicLines: output.pkgPanicLines, inflight: inflight, inflightByPkg: inflightByPkg,
 		initPanics: output.preTestInitPanics(), diagnostics: output.diagnostics, moreDiagnostics: output.moreDiagnostics, failedBuilds: output.failedBuilds, elapsed: elapsed, maxTestElapsed: output.maxTestElapsed, hasTestElapsed: output.hasTestElapsed, deadlineExceeded: deadlineExceeded, testTimedOut: testTimedOut, stoppedHung: stoppedHung, testElapsed: output.testElapsed,
-		graceExited: graceExited, forcedKill: forcedKill, graceUnknown: graceUnknown, exitCode: exitCode, signalKilled: (output.signalKilled || exitCode < 0) && !output.crashed}
+		graceExited: graceExited, forcedKill: forcedKill, graceUnknown: graceUnknown, exitCode: exitCode, signalKilled: signalKilled}
 	classifyCommandResult(&result, err, &output, deadlineExceeded, testTimedOut, runCtxErr, exitCode)
 	if result.kind == "timeout" {
 		result.timeoutWait = output.timeoutWait(elapsed, pkgObservedElapsed)
@@ -364,6 +374,7 @@ func classifyCommandResult(result *commandResult, err error, output *commandOutp
 		result.kind = "cancelled"
 	case err == nil && !output.buildFailed:
 		result.kind = "passed"
+		result.signalKilled = false // Successful commands can only have logged a signal.
 	case output.buildFailed:
 		result.kind = "build-error"
 	case output.timedOut:
@@ -569,17 +580,13 @@ func isExternalSignalLine(line string) (string, bool) {
 	return "", false
 }
 
-// testLogSignal returns the signal if line looks like a t.Log header
-// line that ends with an external signal report (and is not exactly one).
-// Whether it is the test's own log message or unterminated output followed
-// by the go command's report is decided by what the stream does next.
+// A test may print even a bare "signal: killed" before a real panic.
+// Only the end of its event stream distinguishes that log from the go
+// command's report after an unfinished test.
 func testLogSignal(line string) string {
-	if !testingLogLine.MatchString(line) {
-		return ""
-	}
 	trimmed := strings.TrimSpace(line)
 	for _, sig := range externalSignalLines {
-		if trimmed != sig && strings.HasSuffix(trimmed, sig) {
+		if strings.HasSuffix(trimmed, sig) {
 			return sig
 		}
 	}
@@ -637,6 +644,7 @@ type commandOutput struct {
 	pkgPanicLines    map[string][]string
 	pkgFailedTests   map[string][]string
 	pkgFailureLines  map[string][]string
+	binaryTest       string
 	testOutputLines  map[string][]string
 	testStackFrames  map[string]*stackFrames
 	startedTests     []string
@@ -660,12 +668,13 @@ type commandOutput struct {
 	began       time.Time // when the command started
 	// workDir is what go test -work printed, and workLine the line it is in.
 	workDir, workLine string
-	// pendingSignals holds tests whose last output looked like a t.Log header
-	// ending with a signal report. A later test event of the same package,
+	// pendingSignals holds tests whose last output ended with a possible
+	// signal report. A later test event of the same package,
 	// or the package passing, means it was a real log line; otherwise it was
 	// output cut off by an external kill, resolved when the package fails or
 	// the output ends.
 	pendingSignals map[string]string
+	runFinished    map[string]bool // Packages that printed the final m.Run result.
 }
 
 // resolvePendingSignalsFor treats unresolved candidates (for pkg, or all when
@@ -797,6 +806,10 @@ func (o *commandOutput) markFinished(pkg, test string) {
 
 func (o *commandOutput) noteCrash(pkg, text string) {
 	if reason, external := isExternalSignalLine(text); external {
+		// TestMain may log the exit of a child during cleanup after m.Run.
+		if o.runFinished[pkg] {
+			return
+		}
 		if !o.direct || strings.HasPrefix(reason, "SIGQUIT:") {
 			o.signalKilled = true
 			if o.signalReason == "" {
@@ -955,6 +968,16 @@ func (o *commandOutput) finish() {
 			}
 		}
 	}
+	if event.Test == "" && event.Action == "output" {
+		switch strings.TrimRight(event.Output, "\r\n") {
+		case "PASS", "FAIL":
+			if o.runFinished == nil {
+				o.runFinished = make(map[string]bool)
+			}
+			o.runFinished[event.Package] = true
+			o.dropPendingSignalsFor(event.Package)
+		}
+	}
 	if event.Test != "" && len(o.pendingSignals) != 0 {
 		// go test prints its signal report only after the test binary has
 		// died, so any later event from any test of the package proves the
@@ -996,24 +1019,8 @@ func (o *commandOutput) finish() {
 		o.noteTestAction(event.Package, event.Test, event.Action, at, event.Elapsed)
 		switch event.Action {
 		case "output":
-			trimmed := strings.TrimSpace(event.Output)
-			o.noteReport(testID{event.Package, event.Test}, trimmed)
-			if o.noteStackLine(event.Package, event.Test, event.Output) {
-				break // Frames must not push out the test's own messages.
-			}
-			if trimmed != "" && !strings.HasPrefix(trimmed, "=== ") && !strings.HasPrefix(trimmed, "--- ") && !strings.HasPrefix(trimmed, "PASS") && !strings.HasPrefix(trimmed, "FAIL") {
-				key := event.Package + "\x00" + event.Test
-				if o.testOutputLines == nil {
-					o.testOutputLines = make(map[string][]string)
-				}
-				lines := o.testOutputLines[key]
-				if len(lines) >= 3 {
-					lines = append(lines[1:], trimmed)
-				} else {
-					lines = append(lines, trimmed)
-				}
-				o.testOutputLines[key] = lines
-			}
+			o.noteReport(testID{event.Package, event.Test}, strings.TrimSpace(event.Output))
+			o.noteTestOutput(event.Package, event.Test, event.Output)
 		case "run", "pass", "skip", "fail":
 			if o.inventory == nil {
 				o.inventory = make(map[string][]string)
@@ -1039,22 +1046,7 @@ func (o *commandOutput) finish() {
 					if !slices.Contains(o.pkgFailedTests[event.Package], event.Test) {
 						o.pkgFailedTests[event.Package] = append(o.pkgFailedTests[event.Package], event.Test)
 					}
-					key := event.Package + "\x00" + event.Test
-					var frames []string
-					if stack := o.testStackFrames[key]; stack != nil {
-						frames = stack.user
-					}
-					for _, msg := range slices.Concat(frames, o.testOutputLines[key]) {
-						if o.pkgFailureLines == nil {
-							o.pkgFailureLines = make(map[string][]string)
-						}
-						if slices.Contains(o.pkgPanicLines[event.Package], msg) {
-							continue // The summary prints panics separately.
-						}
-						if len(o.pkgFailureLines[event.Package]) < 5 && !slices.Contains(o.pkgFailureLines[event.Package], msg) {
-							o.pkgFailureLines[event.Package] = append(o.pkgFailureLines[event.Package], msg)
-						}
-					}
+					o.noteFailureLines(event.Package, event.Test)
 				}
 			}
 			if event.Action == "pass" || event.Action == "skip" || event.Action == "fail" {
@@ -1070,13 +1062,18 @@ func (o *commandOutput) finish() {
 		}
 		o.notePanicLine(event.Package, event.Output)
 	} else if event.Output != "" {
-		if sig := testLogSignal(event.Output); event.Test != "" && sig != "" {
+		var sig string
+		if event.Test != "" {
+			sig = testLogSignal(event.Output)
+		}
+		if sig != "" {
 			if o.pendingSignals == nil {
 				o.pendingSignals = make(map[string]string)
 			}
 			o.pendingSignals[event.Package+"\x00"+event.Test] = sig
+		} else {
+			o.noteCrash(event.Package, event.Output)
 		}
-		o.noteCrash(event.Package, event.Output)
 		o.noteCrashStack(event.Package, event.Output)
 		if event.Test == "" {
 			o.noteInitFrame(event.Package, event.Output)
@@ -1110,6 +1107,45 @@ func (o *commandOutput) noteStackLine(pkg, test, output string) bool {
 	return o.testStackFrames[key].consume(pkg, output)
 }
 
+func (o *commandOutput) noteTestOutput(pkg, test, line string) {
+	trimmed := strings.TrimSpace(line)
+	if o.noteStackLine(pkg, test, line) {
+		return // Frames must not push out the test's own messages.
+	}
+	if trimmed != "" && !strings.HasPrefix(trimmed, "=== ") && !strings.HasPrefix(trimmed, "--- ") && !strings.HasPrefix(trimmed, "PASS") && !strings.HasPrefix(trimmed, "FAIL") {
+		key := pkg + "\x00" + test
+		if o.testOutputLines == nil {
+			o.testOutputLines = make(map[string][]string)
+		}
+		lines := o.testOutputLines[key]
+		if len(lines) >= 3 {
+			lines = append(lines[1:], trimmed)
+		} else {
+			lines = append(lines, trimmed)
+		}
+		o.testOutputLines[key] = lines
+	}
+}
+
+func (o *commandOutput) noteFailureLines(pkg, test string) {
+	key := pkg + "\x00" + test
+	var frames []string
+	if stack := o.testStackFrames[key]; stack != nil {
+		frames = stack.user
+	}
+	for _, msg := range slices.Concat(frames, o.testOutputLines[key]) {
+		if o.pkgFailureLines == nil {
+			o.pkgFailureLines = make(map[string][]string)
+		}
+		if slices.Contains(o.pkgPanicLines[pkg], msg) {
+			continue // The summary prints panics separately.
+		}
+		if len(o.pkgFailureLines[pkg]) < 5 && !slices.Contains(o.pkgFailureLines[pkg], msg) {
+			o.pkgFailureLines[pkg] = append(o.pkgFailureLines[pkg], msg)
+		}
+	}
+}
+
 func (o *commandOutput) recordBinary(line string) {
 	if strings.HasPrefix(line, limitPanicPrefix) {
 		o.timedOut = true
@@ -1122,11 +1158,19 @@ func (o *commandOutput) recordBinary(line string) {
 	o.noteInitFrame("", line)
 	_, framed, ok := strings.Cut(line, "\x16")
 	if !ok {
+		if o.binaryTest != "" {
+			o.noteTestOutput("", o.binaryTest, line)
+		}
 		return
 	}
 	framed = strings.TrimLeft(framed, " \t")
+	if test, ok := strings.CutPrefix(framed, "=== NAME "); ok {
+		o.binaryTest = strings.TrimSpace(test)
+		return
+	}
 	if test, ok := strings.CutPrefix(framed, "=== RUN   "); ok {
 		test = strings.TrimSpace(test)
+		o.binaryTest = test
 		o.tests = append(o.tests, test)
 		o.startedTests = append(o.startedTests, test)
 		o.events = append(o.events, "run:"+test)
@@ -1135,7 +1179,8 @@ func (o *commandOutput) recordBinary(line string) {
 	}
 	for _, action := range []string{"pause", "cont"} {
 		if test, ok := strings.CutPrefix(framed, "=== "+strings.ToUpper(action)+" "); ok {
-			o.noteTestAction("", strings.TrimSpace(test), action, time.Now(), nil)
+			o.binaryTest = strings.TrimSpace(test)
+			o.noteTestAction("", o.binaryTest, action, time.Now(), nil)
 			return
 		}
 	}
@@ -1153,7 +1198,11 @@ func (o *commandOutput) recordBinary(line string) {
 		o.events = append(o.events, strings.ToLower(status)+":"+test)
 		if status == "FAIL" {
 			o.failed = append(o.failed, test)
+			o.noteFailureLines("", test)
 		}
+		delete(o.testOutputLines, "\x00"+test)
+		delete(o.testStackFrames, "\x00"+test)
+		o.binaryTest = ""
 		return
 	}
 }

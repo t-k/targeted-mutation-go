@@ -166,6 +166,12 @@ func testJointRecheck(t *testing.T, row []string) {
 	reruns := map[string]jobResult{"hangs": hangs, "ends": {finding: Finding{Status: "assertion-gap"}, runs: 1},
 		"other-package": elsewhere, "too-early": early, "error": failure}
 
+	external := hangs
+	external.signalKilled = true
+	reruns["signal"] = external
+	external.finding.Status = "killed"
+	reruns["promoted-signal"] = external
+
 	const workers = 2
 	control, rerun, stops := row[0], row[1], row[3] == "stops-at-error"
 	timeouts, err := strconv.Atoi(row[2])
@@ -212,7 +218,7 @@ func testJointRecheck(t *testing.T, row []string) {
 						t.Error("a steady control ended the joint run")
 					}
 				}
-				return sourceResult{jobResult: reruns[rerun], replays: 2}
+				return sourceResult{jobResult: reruns[rerun], timedOutKilled: rerun == "promoted-signal", replays: 2}
 			}}
 		})
 	}

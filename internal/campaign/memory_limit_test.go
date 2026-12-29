@@ -2,6 +2,7 @@ package campaign
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 	"testing/fstest"
 )
@@ -79,5 +80,32 @@ func TestIndividualMemoryWorkers(t *testing.T) {
 	}
 	if len(memoryEnv(nil, 128<<20, 8)) != 0 {
 		t.Fatal("tiny budget")
+	}
+}
+
+func TestCgroupV1Hierarchy(t *testing.T) {
+	for _, row := range loadPICTTable(t, "cgroup-v1.tsv", "Controller", "Root", "Parent", "Child") {
+		controllers := map[string]string{"memory": "memory", "combined": "cpu,memory,io", "other": "memory_extra,cpu"}[row[0]]
+		proc := fstest.MapFS{"self/cgroup": {Data: []byte("0::/unified\n4:" + controllers + ":/parent/child\n")}}
+		root := fstest.MapFS{}
+		want := int64(0)
+		for i, prefix := range []string{"memory/", "memory/parent/", "memory/parent/child/"} {
+			v := row[i+1]
+			if v == "missing" {
+				continue
+			}
+			if v == "unlimited" {
+				v = "9223372036854771712"
+			}
+			root[prefix+"memory.limit_in_bytes"] = &fstest.MapFile{Data: []byte(v)}
+			if i == 0 || row[0] != "other" {
+				if n, err := strconv.ParseInt(row[i+1], 10, 64); err == nil && (want == 0 || n < want) {
+					want = n
+				}
+			}
+		}
+		if got := cgroupLimit(root, proc); got != want {
+			t.Errorf("%v: got %d, want %d", row, got, want)
+		}
 	}
 }
